@@ -5,14 +5,14 @@
       "name": "wrist_camera",
       "intrinsics": [
         [
-          553.4504505255775,
-          3.1927960528799866,
-          330.7414228639962
+          604.4064331054688,
+          0.0,
+          320.6171875
         ],
         [
           0.0,
-          559.0515726429501,
-          280.06471998965037
+          603.32861328125,
+          250.7830810546875
         ],
         [
           0.0,
@@ -29,22 +29,22 @@
       ],
       "tcp_camera": [
         [
-          0.9978174873172463,
-          -0.056258327259320395,
-          -0.03457257031058322,
-          -0.03520799574860074
+          0.9994593594386744,
+          -0.020636514320941917,
+          -0.025595372767674575,
+          -0.03441450426631199
         ],
         [
-          0.06478962268024742,
-          0.935220573187809,
-          0.3480873227786635,
-          -0.07506149323062086
+          0.02894876359064436,
+          0.9214123134709239,
+          0.3875065388748076,
+          -0.07135019247779903
         ],
         [
-          0.012750168502736723,
-          -0.34956756156750224,
-          0.9368243982214074,
-          0.0153686729286783
+          0.0155871073970651,
+          -0.3880379915173789,
+          0.9215115621749685,
+          0.030854569159933107
         ],
         [
           0.0,
@@ -56,10 +56,33 @@
       "base_camera": null,
       "width": 640,
       "height": 480,
-      "updated": "2026-10-20T18:08:00",
+      "updated": "2026-11-30T21:20:42",
       "meta": {
-        "hand_eye_residual": 0.015021642795277011,
-        "hand_eye_mode": "eye_in_hand"
+        "hand_eye_residual": 5.746819833924348,
+        "hand_eye_mode": "eye_in_hand",
+        "quality_report": "report.json",
+        "independent_verified": false,
+        "serial": "263022075825",
+        "board": {
+          "pattern": "charuco",
+          "squares": [
+            7,
+            10
+          ],
+          "square_size": 0.026,
+          "marker_size": 0.0195,
+          "aruco_dict": "DICT_5X5_100"
+        },
+        "verify_mean_rms_px": 5.746819833924348,
+        "verify_depth_error_mm": 2.031212720216544,
+        "verify_status": "fail",
+        "verify_drift_trans_mm": 13.136626790793883,
+        "verify_drift_angle_deg": 1.6395904695826606,
+        "run": "/home/jz/ws/outputs/robot_tasks/piper_calibrate_auto/20261130_210504_787516",
+        "board_plane_z_mm": 1.4,
+        "reference": "external camera on same ChArUco board: 25.8 mm (previous extrinsic 46.9 mm)",
+        "solution": "offline_resolve/solve_factory (factory intrinsics)",
+        "verify_depth_status": "pass"
       }
     },
     "external_camera": {

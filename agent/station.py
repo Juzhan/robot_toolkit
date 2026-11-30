@@ -11,19 +11,26 @@ station refuses motion until an operator calls ``clear_block``.
 
 from __future__ import annotations
 
+import threading
 import time
 from dataclasses import dataclass, field
 
 import numpy as np
 
-from ..core.mathutils import invert_transform, matrix_to_pose, pose_error, pose_to_matrix
-from ..errors import NotSupported, RobotUnavailable
+from ..core.mathutils import (invert_transform, matrix_to_pose, matrix_to_rotvec, pose_error,
+                              pose_to_matrix, rotvec_to_matrix)
+from ..errors import ConfigurationError, NotSupported, RobotUnavailable
 from ..runtime.robot_platform import RobotPlatform
 from .options import AgentOptions
 
 # Platform reasons that mean nothing was sent to the arm.
 _NOT_SENT = {'not_ready', 'disconnected', 'feedback_unavailable', 'busy',
              'invalid_argument', 'unsupported', 'safety_rejected'}
+# IK is followed along the straight line in samples this fine; a larger joint change
+# between neighbouring samples means the solver switched branch.
+_LINE_SAMPLE_M, _LINE_SAMPLE_RAD, _IK_BRANCH_JUMP_RAD = 0.01, 0.05, 0.3
+# Servo period of every station motion.
+_DT = 0.01
 
 
 class Rejected(ValueError):
@@ -41,6 +48,7 @@ class StationState:
     protective_stop: bool
     fault: bool | None
     timestamp_clock: str
+    extra: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -106,6 +114,17 @@ class Station:
         self.gripper_command = None
         self.last_stillness = None
         self._prepared = False
+        self._abort = threading.Event()
+        # The one motion profile: every station move peaks at this joint speed and accel.
+        self.speed = float(self.options.move_options.get('speed', 0.5))
+        self.accel = float(self.options.move_options.get('accel', 1.0))
+        if self.speed <= 0 or self.accel <= 0:
+            raise ConfigurationError('agent.move_options speed and accel must be positive')
+        guard = getattr(self.robot, 'guard', None)
+        if guard is not None and self.speed > float(np.min(guard.limits.max_velocity)) + 1e-9:
+            raise ConfigurationError(
+                f'agent.move_options.speed {self.speed} rad/s exceeds the robot limit '
+                f'robot.limits.max_velocity {float(np.min(guard.limits.max_velocity))} rad/s')
 
     # ------------------------------------------------------------- building
     @classmethod
@@ -194,6 +213,18 @@ class Station:
             raise RobotUnavailable('station close failed: ' + '; '.join(errors))
 
     # ------------------------------------------------------------- describe
+    def workspace_bounds(self):
+        """Reachable world box as ``(lower_m, upper_m)``, or None when unguarded.
+
+        Perception uses it as a region of interest: background objects of the
+        same colour must not decide which blob is the task target.
+        """
+        box = getattr(getattr(self.robot, 'workspace', None), 'box', None)
+        if box is None:
+            return None
+        return ([float(value) for value in box.lower],
+                [float(value) for value in box.upper])
+
     def describe(self) -> dict:
         spec = self.robot.spec
         cameras = []
@@ -216,8 +247,9 @@ class Station:
                 'min_width_m': self.gripper.min_width, 'max_width_m': self.gripper.max_width},
             'stop_motion_kind': self.robot.capabilities.stop_motion_kind,
             'cameras': cameras,
-            'limits': {'max_step_m': self.options.max_step_m, 'max_step_rad': self.options.max_step_rad,
-                       'max_joint_jump_rad': self.options.max_joint_jump_rad},
+            'limits': {'workspace_m': self.workspace_bounds(),
+                       'joint_speed_rad_s': self.speed, 'joint_accel_rad_s2': self.accel,
+                       'position_tolerance_m': self.options.position_tolerance_m},
         }
 
     # ---------------------------------------------------------------- state
@@ -227,6 +259,18 @@ class Station:
     def _tcp_from_control(self, T_world_control) -> np.ndarray:
         return matrix_to_pose(invert_transform(self.T_world_base) @ T_world_control
                               @ invert_transform(self.T_tcp_control))
+
+    def tcp_pose(self) -> np.ndarray:
+        """Robot TCP in world as a 4x4 matrix.
+
+        ``StationState.T_world_control`` is the *control* point the station steers, which
+        sits at ``T_tcp_control`` beyond the TCP (piper_agent: +120 mm). Camera extrinsics
+        are solved against the TCP, so transform them with this, not with a control pose.
+        """
+        state = self.robot.state()
+        if state.tcp is None:
+            raise RobotUnavailable('robot has no TCP feedback')
+        return self.T_world_base @ pose_to_matrix(state.tcp)
 
     def _gripper_reading(self, sample):
         if self.gripper is not None and self.gripper.connected:
@@ -255,7 +299,8 @@ class Station:
                             T_world_control=self._control_from_tcp(sample.tcp), gripper=opening,
                             gripper_width=width, gripper_measured=measured,
                             protective_stop=bool(sample.protective_stop), fault=sample.fault,
-                            timestamp_clock=sample.timestamp_clock)
+                            timestamp_clock=sample.timestamp_clock,
+                            extra=dict(getattr(sample, 'extra', None) or {}))
 
     def capture(self, names=None) -> dict[str, StationFrame]:
         if self.cameras is None:
@@ -283,10 +328,80 @@ class Station:
             T = None if base_optical is None else self.T_world_base @ np.asarray(base_optical, float)
             if T is None:
                 source = 'uncalibrated'
-            result[name] = StationFrame(rgb=np.asarray(frame.rgb, np.uint8), depth_m=_depth_m(frame.depth),
+            depth = _depth_m(frame.depth)
+            if name in self.options.stereo_depth:
+                depth = self._stereo_depth(name, K, np.asarray(frame.rgb).shape)
+            result[name] = StationFrame(rgb=np.asarray(frame.rgb, np.uint8), depth_m=depth,
                                         K=None if K is None else np.asarray(K, float), T_world_optical=T,
                                         t=float(frame.t), calibration_source=source)
         return result
+
+    def _stereo_depth(self, name, K, shape) -> np.ndarray:
+        """Network stereo depth from the camera's IR pair, registered into its colour image."""
+        from pathlib import Path
+
+        from ..perception.external_tools import ToolRuntime
+        from ..perception.perception import StereoDepthClient, register_depth
+
+        if K is None:
+            raise RobotUnavailable(f'camera {name!r} has no colour intrinsics for stereo depth')
+        clients = self.__dict__.setdefault('_stereo_clients', {})
+        if name not in clients:
+            runtime = ToolRuntime('fast_foundationstereo',
+                                  root=Path.home() / '.local/share/robot-toolkit-tools',
+                                  endpoint=str(self.options.stereo_depth[name]), enabled=True,
+                                  timeout_s=20.0)
+            clients[name] = StereoDepthClient(runtime)
+        pair = self.stereo_pair(name)
+        calibration = pair['calibration']
+        result = clients[name].depth(pair['left'], pair['right'], calibration['K_left'],
+                                     baseline_m=calibration['baseline_m'])
+        return register_depth(result.depth, result.intrinsics, np.asarray(K, float),
+                              np.asarray(calibration['T_color_left'], float), shape)
+
+    def capture_fresh(self, names=None, *, timeout_s: float = 3.0,
+                      warmup: int = 0) -> dict[str, StationFrame]:
+        """Capture only after every camera publishes a new frame.
+
+        A threaded camera keeps the newest buffer, so two immediate captures can
+        return the same image; exposure also needs a few frames after the stream
+        opens. ``warmup`` frames are discarded before the returned capture.
+        """
+        names = list(self.cameras.names) if names is None else list(names)
+        last = {name: None for name in names}
+        for _ in range(max(0, int(warmup)) + 1):
+            deadline = time.monotonic() + float(timeout_s)
+            while True:
+                try:
+                    frames = self.cameras.snapshot(strict=True)
+                except RobotUnavailable:
+                    if time.monotonic() > deadline:
+                        raise
+                    time.sleep(0.02)
+                    continue
+                if all(last[name] is None or frames[name].t != last[name] for name in names):
+                    for name in names:
+                        last[name] = frames[name].t
+                    break
+                if time.monotonic() > deadline:
+                    raise RobotUnavailable(
+                        f'cameras did not publish a new frame within {timeout_s} s')
+                time.sleep(0.004)
+        return self.capture(names)
+
+    def stereo_pair(self, name: str = 'wrist_camera') -> dict:
+        """Latest left/right IR images and their calibration, for stereo depth."""
+        if self.cameras is None:
+            raise RobotUnavailable('this station has no cameras')
+        reader = getattr(self.cameras[name], 'stereo_pair', None)
+        if not callable(reader):
+            raise Rejected(f'camera {name!r} does not publish an IR pair')
+        value = reader()
+        if value is None:
+            raise RobotUnavailable(f'camera {name!r} has not published an IR pair yet')
+        left, right, calibration = value
+        return {'left': np.asarray(left), 'right': np.asarray(right),
+                'calibration': dict(calibration)}
 
     def stationary(self) -> bool | None:
         """True once fresh feedback shows the joints still within ``settle_timeout_s``.
@@ -359,35 +474,48 @@ class Station:
         return Receipt(accepted, outcome, stop, operator, reason, state, diagnostics)
 
     def _joint_target(self, T_world_control, state: StationState) -> np.ndarray:
+        """IK followed along the straight line, so the goal stays on the current branch."""
         T = _matrix(T_world_control, 'target')
-        dp, angle = pose_error(matrix_to_pose(state.T_world_control), matrix_to_pose(T))
-        if dp > self.options.max_step_m or angle > self.options.max_step_rad:
-            raise Rejected(f'step of {dp:.3f} m / {angle:.3f} rad exceeds the '
-                           f'{self.options.max_step_m} m / {self.options.max_step_rad} rad limit')
-        joints = self.robot.inverse_kinematics(self._tcp_from_control(T), seed=state.q)
-        if joints is None or len(joints) != len(state.q):
-            raise Rejected('no inverse-kinematics solution for the target pose')
-        return np.asarray(joints, float)
+        start = state.T_world_control
+        dp, angle = pose_error(matrix_to_pose(start), matrix_to_pose(T))
+        samples = max(1, int(np.ceil(max(dp / _LINE_SAMPLE_M, angle / _LINE_SAMPLE_RAD))))
+        turn = matrix_to_rotvec(T[:3, :3] @ start[:3, :3].T)
+        joints = np.asarray(state.q, float)
+        for index in range(1, samples + 1):
+            s = index / samples
+            step = np.eye(4)
+            step[:3, :3] = rotvec_to_matrix(turn * s) @ start[:3, :3]
+            step[:3, 3] = start[:3, 3] + (T[:3, 3] - start[:3, 3]) * s
+            solved = self.robot.inverse_kinematics(self._tcp_from_control(step), seed=joints)
+            if solved is None or len(solved) != len(state.q):
+                raise Rejected('no inverse-kinematics solution along the path to the target')
+            solved = np.asarray(solved, float)
+            if float(np.max(np.abs(solved - joints))) > _IK_BRANCH_JUMP_RAD:
+                raise Rejected(f'inverse kinematics switches branch {s:.0%} of the way to the target')
+            joints = solved
+        return joints
 
     def _run(self, joints, state: StationState, gripper, target_pose=None) -> Receipt:
         joints = np.asarray(joints, float)
         if joints.shape != state.q.shape or not np.all(np.isfinite(joints)):
             raise Rejected(f'joint target must contain {state.q.size} finite values')
         jump = float(np.max(np.abs(joints - state.q)))
-        if jump > self.options.max_joint_jump_rad:
-            raise Rejected(f'joint target jumps {jump:.3f} rad (limit {self.options.max_joint_jump_rad})')
         if gripper is not None and not 0.0 <= float(gripper) <= 1.0:
             raise Rejected('gripper opening must be in [0, 1]')
         self._prepare()
         diagnostics = {'joint_jump_rad': jump}
         if jump > 1e-6:
+            self._abort.clear()
             record = self.platform.move_j(joints, joint_tolerance=self.options.joint_tolerance_rad,
-                                          timeout=self.options.move_timeout_s, **self.options.move_options)
+                                          timeout=self.options.move_timeout_s, abort_event=self._abort,
+                                          speed=self.speed, accel=self.accel, use_native=False,
+                                          rate_hz=1.0 / _DT)
             report = record.to_report()
             diagnostics['execution'] = report
             if not record.ok:
                 sent = report.get('command_ok') is not None or report['reason'] not in _NOT_SENT
-                outcome = ('none' if not sent else 'partial' if report['reason'] == 'tolerance_not_met'
+                outcome = ('none' if not sent else
+                           'partial' if report['reason'] in ('tolerance_not_met', 'aborted')
                            else 'unknown')
                 return self._receipt(False, outcome, report['reason'], stop=self.stationary(), **diagnostics)
         if gripper is not None:
@@ -427,14 +555,93 @@ class Station:
         state = self.read()
         joints = self._joint_target(_matrix(T_world_control, 'target'), state)
         jump = float(np.max(np.abs(joints - state.q)))
-        if jump > self.options.max_joint_jump_rad:
-            raise Rejected(f'joint target jumps {jump:.3f} rad (limit {self.options.max_joint_jump_rad})')
         guard = getattr(self.robot, 'guard', None)
         if guard is not None and guard.limits.violates(joints):
             raise Rejected('target violates hardware joint limits')
         if hasattr(self.robot, 'check_workspace_path'):
             self.robot.check_workspace_path(state.q, joints)
         return {'joints': joints, 'joint_jump_rad': jump}
+
+    # --------------------------------------------------- planning primitives
+    # Motion planners run on either a local or a served station through these.
+    def prepare(self) -> bool:
+        """Re-assert control even after an earlier prepare (a manual drag disables the arm)."""
+        self._prepared = False
+        self._prepare()
+        return True
+
+    def freedrive(self, enabled: bool) -> dict:
+        """Hand the arm to the operator for dragging, or take it back.
+
+        Dragging is how a person shows the limits they actually trust, so this is the one
+        motion-mode change the station exposes; ``prepare()`` leaves freedrive again.
+        """
+        if not self.execute:
+            raise Rejected('freedrive needs an executing station')
+        self._abort.set()          # a drag starts from rest, not mid-stream
+        self._prepared = False
+        inspect = getattr(self.robot, 'inner', self.robot)
+        toggle = getattr(inspect, 'freedrive', None)
+        if not callable(toggle):
+            raise NotSupported('this robot backend does not support freedrive')
+        return {'enabled': bool(enabled), 'ok': bool(toggle(bool(enabled)))}
+
+    def joint_limits(self) -> dict:
+        guard = getattr(self.robot, 'guard', None)
+        if guard is None:
+            return {'lower': None, 'upper': None}
+        return {'lower': np.asarray(guard.limits.lower, float),
+                'upper': np.asarray(guard.limits.upper, float)}
+
+    def control_pose(self, joints) -> np.ndarray:
+        """Control point in world for one joint vector, from forward kinematics alone."""
+        joints = np.asarray(joints, float).ravel()
+        tcp = pose_to_matrix(np.asarray(self.robot.forward_kinematics(joints), float))
+        return self.T_world_base @ tcp @ self.T_tcp_control
+
+    def solve(self, T_world_control, seed=None) -> np.ndarray:
+        joints = self.robot.inverse_kinematics(self._tcp_from_control(_matrix(T_world_control, 'target')),
+                                              seed=seed)
+        if joints is None or len(joints) != self.robot.spec.dof:
+            raise Rejected('no inverse-kinematics solution for the target pose')
+        return np.asarray(joints, float).ravel()
+
+    def check_joint_path(self, path) -> dict:
+        """Refuse a joint path that breaks the joint limits or the workspace box."""
+        path = [np.asarray(joints, float).ravel() for joints in path]
+        guard = getattr(self.robot, 'guard', None)
+        for joints in path:
+            if guard is not None and guard.limits.violates(joints):
+                raise Rejected('path violates hardware joint limits')
+        if hasattr(self.robot, 'check_workspace_path'):
+            for index in range(1, len(path)):
+                if index % 10 == 0 or index == len(path) - 1:
+                    self.robot.check_workspace_path(path[max(0, index - 10)], path[index])
+        return {'samples': len(path)}
+
+    def move_path(self, waypoints) -> dict:
+        """Follow joint waypoints from the current joints, timed by the station profile.
+
+        The caller gives geometry only (e.g. IK along a straight line); the station
+        owns the timing, so every path runs at the same speed and acceleration.
+        """
+        from ..control.trajectory import run_trajectory, time_path
+
+        refusal = self._admit()
+        if refusal is not None:
+            return {'ok': False, 'reason': refusal.reason}
+        state = self.read()
+        waypoints = np.atleast_2d(np.asarray(waypoints, float))
+        if waypoints.shape[1] != state.q.size:
+            raise Rejected(f'waypoints must have {state.q.size} joints')
+        path = time_path(np.vstack([state.q, waypoints]), _DT, self.speed, self.accel)
+        self.check_joint_path(path)
+        self._prepare()
+        self._abort.clear()
+        result = run_trajectory(self.robot, path, _DT, wait=True, abort_event=self._abort,
+                                timeout=len(path) * _DT + self.options.move_timeout_s,
+                                stream_limits=getattr(self.robot, 'stream_limits', None))
+        return result.as_dict()
 
     def move_pose(self, T_world_control, gripper: float | None = None) -> Receipt:
         refusal = self._admit()
@@ -448,7 +655,8 @@ class Station:
         refusal = self._admit()
         if refusal is not None:
             return refusal
-        return self._run(joints, self.read(), gripper)
+        state = self.read()
+        return self._run(joints, state, gripper)
 
     def hold(self, gripper: float | None = None) -> Receipt:
         refusal = self._admit()
@@ -459,6 +667,7 @@ class Station:
 
     def stop(self) -> dict:
         """Best-effort software stop plus observed stillness; never a certified E-stop."""
+        self._abort.set()
         command_ok, error = None, None
         if self.execute:
             try:

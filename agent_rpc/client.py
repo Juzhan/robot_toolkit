@@ -16,9 +16,12 @@ from .codec import dumps, loads
 class RpcError(RuntimeError):
     """A remote call returned ``ok=false`` or the transport failed."""
 
-    def __init__(self, method: str, message: str, *, traceback: str | None = None):
+    def __init__(self, method: str, message: str, *, traceback: str | None = None,
+                 error_type: str | None = None):
         super().__init__(f'{method}: {message}')
         self.method = method
+        self.message = message
+        self.error_type = error_type
         self.server_traceback = traceback
 
 
@@ -31,9 +34,10 @@ def _direct_opener(url: str):
 
 class RpcClient:
     def __init__(self, base_url: str, *, timeout_s: float = 30.0,
-                 enable_sessions: bool = False):
+                 enable_sessions: bool = False, token: str | None = None):
         self.base_url = base_url.rstrip('/')
         self.timeout_s = float(timeout_s)
+        self._token = token or None
         self._session_id = f'rpc_{uuid.uuid4().hex}' if enable_sessions else None
         self._opener = _direct_opener(self.base_url)
         self._closed = False
@@ -48,9 +52,12 @@ class RpcClient:
             'kwargs': kwargs or {},
             'session_id': self._session_id,
         }
+        headers = {'Content-Type': 'application/json'}
+        if self._token is not None:
+            headers['Authorization'] = f'Bearer {self._token}'
         request = urllib.request.Request(
             f'{self.base_url}/call', data=dumps(payload).encode('utf-8'),
-            headers={'Content-Type': 'application/json'}, method='POST')
+            headers=headers, method='POST')
         opener = self._opener.open if self._opener is not None else urllib.request.urlopen
         try:
             with opener(request, timeout=timeout_s or self.timeout_s) as response:
@@ -67,7 +74,8 @@ class RpcClient:
             raise RpcError(method, 'response is not a JSON object')
         if not envelope.get('ok'):
             raise RpcError(method, str(envelope.get('error', 'unknown error')),
-                           traceback=envelope.get('traceback'))
+                           traceback=envelope.get('traceback'),
+                           error_type=envelope.get('type'))
         return envelope.get('result')
 
     def healthz(self, *, timeout_s: float = 1.0) -> Any:
@@ -103,10 +111,10 @@ def parse_endpoint(endpoint: str) -> tuple[str, str, int]:
 
 
 def make_client(endpoint: str, *, timeout_s: float = 30.0,
-                enable_sessions: bool = False) -> RpcClient:
+                enable_sessions: bool = False, token: str | None = None) -> RpcClient:
     _, host, port = parse_endpoint(endpoint)
     return RpcClient(f'http://{host}:{port}', timeout_s=timeout_s,
-                     enable_sessions=enable_sessions)
+                     enable_sessions=enable_sessions, token=token)
 
 
 def wait_for_ready(client: RpcClient, *, timeout_s: float = 30.0,

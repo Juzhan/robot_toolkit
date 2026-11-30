@@ -93,7 +93,13 @@ class AgxPiperConfig:
     limits_upper: list = field(default_factory=lambda: [2.617994, 3.141593, 0.0,
                                                          1.553344, 1.553344, 2.967060])
     max_joint_speed: float = 1.0
+    # Native planner: measured 2026-11-27 (wrist roll 0.4 rad) 10 % -> 0.365, 20 % -> 0.74 rad/s peak.
+    native_full_speed_rad_s: float = 3.6
+    # Below 5 % the joints stick-slip (3 %: two mid-move stalls, 54 ms feedback gaps).
+    native_min_speed_percent: int = 5
     command_hz: float = 100.0
+    # The host trajectory sets the pace; a lower firmware cap made move_j lag (20 %: 0.15 rad at 0.5 rad/s).
+    servo_speed_percent: int = 100
     connect_timeout: float = 8.0
     servo_timeout: float = 2.0
     tcp_offset: list = field(default_factory=lambda: [0.0] * 6)
@@ -102,6 +108,17 @@ class AgxPiperConfig:
 
 class AgxPiperRobot(RobotBackend):
     """RobotBackend implementation for AgileX Piper/Piper X."""
+
+    # Host min-jerk streaming is the default: smooth, monitored every tick. The native
+    # planner stays available with use_native=True (one target, firmware interpolates).
+    prefers_native_move_j = False
+
+    @property
+    def stream_limits(self):
+        # Camera threads in the same process delay servo ticks past the 40 ms default;
+        # at <= 0.3 rad/s a 120 ms gap is ~36 mrad while the controller holds its target.
+        from ..control.stream import StreamLimits
+        return StreamLimits(max_servo_gap_s=0.12, stale_state_s=0.2)
 
     def __init__(self, config: AgxPiperConfig | None = None,
                  spec: RobotSpec | None = None, mock: bool | None = None):
@@ -130,6 +147,7 @@ class AgxPiperRobot(RobotBackend):
         self._last_q = None
         self._last_stamp = None
         self._last_servo_at = 0.0
+        self._sdk_speed_percent = None
         self._last_gripper_width = 0.0
         self._last_gripper_force = 0.0
         self._leader_seen = {}
@@ -292,6 +310,12 @@ class AgxPiperRobot(RobotBackend):
 
     def prepare_motion(self):
         super().prepare_motion()
+        if self._freedrive:
+            # A leader-mode session ignores joint targets even though enable() reports success.
+            try:
+                self.freedrive(False)
+            except Exception:
+                pass
         if not self.enable():
             return False
         self.set_speed_percent(self.config.speed_percent)
@@ -371,6 +395,7 @@ class AgxPiperRobot(RobotBackend):
                 # the motion-mode frame so that frame carries the new value.
                 try:
                     self._robot.set_speed_percent(int(np.clip(self.config.speed_percent, 0, 100)))
+                    self._sdk_speed_percent = int(np.clip(self.config.speed_percent, 0, 100))
                 except Exception:
                     pass
                 # ``move_j`` otherwise sends the motion-mode command on every
@@ -396,6 +421,7 @@ class AgxPiperRobot(RobotBackend):
         self._connected = False
         self._enabled = False
         self._freedrive = False
+        self._sdk_speed_percent = None
         self._motion_mode = ''
         self._auto_motion_mode = True
 
@@ -633,17 +659,44 @@ class AgxPiperRobot(RobotBackend):
             return True
         if self._robot is None:
             raise RobotUnavailable('Piper SDK is not connected')
+        if self._joints_enabled():
+            # Already powered: re-sending enable is not harmless.  A joint parked near its
+            # limit stops reporting enabled, so enable() returns False and every later call
+            # raises even though the arm is holding perfectly well.
+            self._enabled = True
+            return True
         deadline = time.monotonic() + float(timeout if timeout is not None else 5.0)
+        refused = ''
         while time.monotonic() < deadline:
             try:
                 if bool(self._robot.enable()):
                     self._enabled = True
                     self._freedrive = False
                     return True
+                refused = self._disabled_joints() or refused
             except Exception:
                 pass
             time.sleep(0.05)
+        if refused:
+            raise ConnectionFailed(
+                f'Piper 使能失败：关节 {refused} 没有上电。控制器会拒绝使能停在限位附近的关节，'
+                '先断电、把该关节拖到中位再试（其余关节都已就绪）')
         raise ConnectionFailed('Piper 使能失败（检查急停、供电和 CAN 通信）')
+
+    def _joints_enabled(self) -> bool:
+        try:
+            status = list(self._robot.get_joints_enable_status_list())
+        except Exception:
+            return False
+        return bool(status) and all(status)
+
+    def _disabled_joints(self) -> str:
+        """1-based numbers of the joints that did not report enabled, e.g. ``'4'``."""
+        try:
+            status = list(self._robot.get_joints_enable_status_list())
+        except Exception:
+            return ''
+        return ', '.join(str(index) for index, ok in enumerate(status, start=1) if not ok)
 
     def disable(self, timeout: float | None = None) -> bool:
         """Disable all motors; retry because the status feedback lags the command.
@@ -675,13 +728,20 @@ class AgxPiperRobot(RobotBackend):
 
     def set_speed_percent(self, percent: int) -> None:
         self.config.speed_percent = int(np.clip(percent, 0, 100))
-        if not self.mock and self._robot is not None:
-            self._robot.set_speed_percent(self.config.speed_percent)
-            # The SDK implements this by sending a temporary move_mode=255
-            # mode frame and only restoring its local field. Force the next
-            # motion command to re-send the real mode, otherwise changing
-            # speed after connect can leave the controller ignoring moves.
-            self._motion_mode = ''
+        self._apply_speed_percent(self.config.speed_percent, force=True)
+
+    def _apply_speed_percent(self, percent: int, force: bool = False) -> None:
+        """Set the firmware cap without changing the configured native default."""
+        percent = int(np.clip(percent, 0, 100))
+        if self.mock or self._robot is None or (percent == self._sdk_speed_percent and not force):
+            return
+        self._robot.set_speed_percent(percent)
+        self._sdk_speed_percent = percent
+        # The SDK implements this by sending a temporary move_mode=255
+        # mode frame and only restoring its local field. Force the next
+        # motion command to re-send the real mode, otherwise changing
+        # speed after connect can leave the controller ignoring moves.
+        self._motion_mode = ''
 
     def _set_native_speed_from_rad_s(self, speed) -> None:
         """Map a generic rad/s speed onto the Piper speed percentage.
@@ -691,14 +751,19 @@ class AgxPiperRobot(RobotBackend):
         clipped to 1..100 and ``accel`` remains host-only.
         """
         if self.mock or speed is None:
+            if not self.mock:
+                self._apply_speed_percent(self.config.speed_percent)
             return
         speed = float(speed)
         if speed <= 0:
             raise ValueError('speed must be positive')
-        maximum = max(float(self.config.max_joint_speed), 1e-6)
-        percent = int(np.clip(round(speed / maximum * 100.0), 1, 100))
+        full = max(float(self.config.native_full_speed_rad_s), 1e-6)
+        percent = int(np.clip(round(speed / full * 100.0),
+                              max(1, int(self.config.native_min_speed_percent)), 100))
         if percent != self.config.speed_percent:
             self.set_speed_percent(percent)
+        else:
+            self._apply_speed_percent(percent)
 
     def _ensure_motion_mode(self, mode: str) -> None:
         """Set the Piper motion mode once, not on every servo frame."""
@@ -728,12 +793,11 @@ class AgxPiperRobot(RobotBackend):
         target = np.asarray(joints, dtype=float).reshape(-1)
         if target.shape != (self.spec.dof,):
             raise ValueError(f'expected {self.spec.dof} joints, got {target.shape}')
-        self._ensure_motion_mode('j')
-        # The SDK's move_j overwrites the latest target and smooths internally.
-        # Limit the command rate; a 125 Hz caller does not need 125 CAN frames/s.
         now = time.monotonic()
         if self.config.command_hz > 0 and now - self._last_servo_at < 1.0 / self.config.command_hz:
             return True
+        self._apply_speed_percent(self.config.servo_speed_percent)
+        self._ensure_motion_mode('j')
         self._last_servo_at = now
         try:
             self._robot.move_j([float(value) for value in target])
@@ -742,7 +806,9 @@ class AgxPiperRobot(RobotBackend):
         return True
 
     def move_j(self, joints, speed=None, accel=None, wait=True, rate_hz=100.0,
-               timeout=None, abort_event=None, use_native: bool = True) -> bool:
+               timeout=None, abort_event=None, use_native: bool | None = None) -> bool:
+        if use_native is None:
+            use_native = self.prefers_native_move_j
         if self.mock or not use_native:
             return RobotBackend.move_j(self, joints, speed=speed, accel=accel, wait=wait,
                                        rate_hz=rate_hz, timeout=timeout,
@@ -916,9 +982,20 @@ class AgxPiperRobot(RobotBackend):
         if not wait:
             return True
         deadline = time.monotonic() + float(timeout if timeout is not None else 5.0)
+        started = time.monotonic()
+        last_width, last_change = None, started
         while time.monotonic() < deadline:
-            if abs(self.gripper_width - target) <= 0.003:
+            width = float(self.gripper_width)
+            if abs(width - target) <= 0.003:
                 return True
+            now = time.monotonic()
+            if last_width is None or abs(width - last_width) > 0.001:
+                last_width, last_change = width, now
+            elif now - started > 0.35 and now - last_change >= 0.2:
+                # The jaws stopped without reaching the target: something is between them.
+                # Only waiting for the target burned the full timeout (5 s) on every grasp,
+                # which is exactly the pause seen after closing on the block.
+                return False
             time.sleep(0.05)
         return False
 

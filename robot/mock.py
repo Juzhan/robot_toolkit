@@ -102,6 +102,11 @@ class MockRobot(RobotBackend):
         joints = np.asarray(self._ik(np.asarray(pose, dtype=float)), dtype=float)
         return self.servo_j(joints, dt)
 
+    def forward_kinematics(self, joints):
+        if self._fk is None:
+            raise NotSupported('MockRobot needs forward_kinematics for TCP poses')
+        return np.asarray(self._fk(np.asarray(joints, dtype=float)), dtype=float)
+
     def inverse_kinematics(self, pose, seed=None):
         if self._ik_solver is not None:
             return self._ik_solver.solve(pose, seed=seed)

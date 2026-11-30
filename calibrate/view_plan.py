@@ -57,7 +57,8 @@ def predict(state, tcp, image_margin_px=24):
 
 
 def generate(state, anchor, fk, joint_limits, workspace, *, count=27, verify_count=8,
-             candidate_count=4096, delta_rad=.25, clearance_m=.01, image_margin_px=24):
+             candidate_count=4096, delta_rad=.25, clearance_m=.01, image_margin_px=24,
+             joint_margin_rad=.09, q_bounds=None):
     from scipy.stats import qmc
     if count < 12 or verify_count < 8 or candidate_count < count+verify_count:
         raise ValueError('need >=12 training, >=8 verification and enough candidates')
@@ -66,13 +67,20 @@ def generate(state, anchor, fk, joint_limits, workspace, *, count=27, verify_cou
     anchor = np.asarray(anchor, float)
     if joint_limits.violates(anchor):
         raise SafetyViolation('anchor violates joint limits')
+    # The Piper controller clamps or refuses targets a few degrees short of the limit, so the
+    # move never settles (view_008 at j4 88.4 deg vs the 89 deg limit).
+    lower = np.asarray(joint_limits.lower, float) + joint_margin_rad
+    upper = np.asarray(joint_limits.upper, float) - joint_margin_rad
+    if q_bounds is not None:
+        lower = np.maximum(lower, np.asarray(q_bounds[0], float))
+        upper = np.minimum(upper, np.asarray(q_bounds[1], float))
     workspace.check_path(anchor, anchor, clearance_m=clearance_m)
     sampler = qmc.Halton(len(anchor), scramble=False)
     # Deterministic joint-space proposals; selection is in camera-view space.
     qs = anchor + (sampler.random(candidate_count)*2-1)*delta_rad
     candidates, rejected = [], dict(joint=0, visibility=0, workspace=0)
     for q in qs:
-        if joint_limits.violates(q):
+        if joint_limits.violates(q) or np.any(q < lower) or np.any(q > upper):
             rejected['joint'] += 1
             continue
         tcp = np.asarray(fk(q))
@@ -124,6 +132,7 @@ def generate(state, anchor, fk, joint_limits, workspace, *, count=27, verify_cou
                 board=state['board'], image_size=state['image_size'],
                 anchor_q_rad=anchor.tolist(), workspace=workspace_signature(workspace),
                 clearance_m=clearance_m, image_margin_px=image_margin_px,
+                joint_margin_rad=joint_margin_rad,
                 train_count=count, verify_count=verify_count,
                 candidate_count=candidate_count, accepted_candidates=len(candidates),
                 rejected=rejected, delta_rad=delta_rad, views=selected,

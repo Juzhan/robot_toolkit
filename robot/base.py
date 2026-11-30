@@ -362,7 +362,8 @@ class RobotBackend(abc.ABC):
         dt = 1.0 / max(1.0, float(rate_hz))
         q = min_jerk(start, target, dt, speed, accel if accel and accel > 0 else None)
         result = run_trajectory(self, q, dt, wait=wait, timeout=timeout,
-                                abort_event=abort_event)
+                                abort_event=abort_event,
+                                stream_limits=getattr(self, 'stream_limits', None))
         self._motion_detail = {'reason': None if result.ok else result.reason,
                                'phase': result.phase}
         if result.error:

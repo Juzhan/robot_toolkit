@@ -32,7 +32,7 @@
         "width": 640,
         "height": 480,
         "fps": 30,
-        "depth": true,
+        "depth": false,
         "serial": "263022075825"
       }
     ]
@@ -46,11 +46,11 @@
       6
     ],
     "square_size": 0.026,
-    "min_samples": 27,
+    "min_samples": 24,
     "quality_protocol": true,
     "frames_per_pose": 6,
     "verify_after": true,
-    "verify_samples": 8,
+    "verify_samples": 6,
     "path": "",
     "apply": false,
     "board": "charuco",
@@ -60,6 +60,49 @@
     ],
     "aruco_dict": "DICT_5X5_100",
     "marker_size": 0.0195,
-    "min_corners": 6
+    "min_corners": 20,
+    "auto": true,
+    "pose_count": 60,
+    "pose_delta_rad": 0.2,
+    "sweep_step_rad": 0.08,
+    "sweep_reanchor": false,
+    "sweep_joint_weights": [
+      0.0,
+      0.6,
+      0.6,
+      1.0,
+      1.0,
+      1.0
+    ],
+    "pose_seed": 7,
+    "settle_s": 0.8,
+    "settle_tol_rad": 5e-05,
+    "settle_timeout_s": 4.0,
+    "board_jitter_px": 0.3,
+    "board_center_tol_px": 150.0,
+    "aim_at_board": true,
+    "aim_distance_m": 0.4,
+    "aim_iterations": 3,
+    "aim_hint_path": "configs/calibration/piper_x_wrist_d435.json",
+    "speed_scale": 0.2,
+    "use_native": false,
+    "require_safety_envelope": false,
+    "safety_path": "",
+    "require_initial_board": true,
+    "aim_grid_heights": [
+      0.3,
+      0.36,
+      0.42,
+      0.48
+    ],
+    "aim_grid_offsets": [
+      0.0,
+      0.05,
+      -0.05,
+      0.1,
+      -0.1,
+      0.14,
+      -0.14
+    ]
   }
 }

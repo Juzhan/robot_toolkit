@@ -32,11 +32,28 @@ def test_move_pose_completes_and_confirms_stillness():
     station.close()
 
 
-def test_large_step_and_read_only_are_refused_before_sending():
+def test_long_move_runs_in_one_command():
+    station = _station()
+    receipt = station.move_pose(_shifted(station.read().T_world_control, 0.2))
+    assert receipt.accepted and receipt.outcome == 'completed'
+    np.testing.assert_allclose(receipt.state.T_world_control[:3, 3], [1.5, 2.0, 0.3], atol=1e-3)
+    station.close()
+
+
+def test_ik_branch_switch_and_read_only_are_refused_before_sending(monkeypatch):
     station = _station()
     before = station.read().q
-    with pytest.raises(Rejected):
-        station.move_pose(_shifted(station.read().T_world_control, 0.2))
+    solve = station.robot.inverse_kinematics
+
+    def flips(pose, seed=None):
+        joints = np.asarray(solve(pose, seed=seed), float)
+        if joints[0] > 0.35:
+            joints[3] += np.pi
+        return joints
+
+    monkeypatch.setattr(station.robot, 'inverse_kinematics', flips)
+    with pytest.raises(Rejected, match='branch'):
+        station.move_pose(_shifted(station.read().T_world_control, 0.1))
     np.testing.assert_allclose(station.read().q, before)
     station.close()
     observer = _station(execute=False)

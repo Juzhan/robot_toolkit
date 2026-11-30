@@ -21,11 +21,19 @@
       "max_velocity": 1.0,
       "max_step_rad": 0.8,
       "workspace": {
-        "envelope_path": "outputs/robot_tasks/safety_envelope/safety_envelope.json",
+        "envelope_path": "/home/jz/ws/robot_toolkit/outputs/robot_tasks/safety_envelope/envelope_20261130.json",
         "margin_m": 0.03,
         "step_rad": 0.01,
-        "lower_enabled": [false, true, true],
-        "upper_enabled": [false, true, false]
+        "lower_enabled": [
+          false,
+          true,
+          true
+        ],
+        "upper_enabled": [
+          false,
+          true,
+          false
+        ]
       }
     },
     "safety": true
@@ -74,7 +82,7 @@
     "pose_seed": 0,
     "settle_s": 3.0,
     "speed_scale": 0.2,
-    "safety_path": "outputs/robot_tasks/safety_envelope/safety_envelope.json",
+    "safety_path": "/home/jz/ws/robot_toolkit/outputs/robot_tasks/safety_envelope/envelope_20261130.json",
     "require_safety_envelope": true,
     "require_initial_board": true,
     "board": "charuco",

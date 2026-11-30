@@ -14,6 +14,7 @@ tagged by :mod:`robot_toolkit.agent_rpc.codec`.
 
 from __future__ import annotations
 
+import hmac
 import sys
 import threading
 import time
@@ -24,6 +25,7 @@ from typing import Any, Callable
 from .codec import dumps, loads
 
 SESSION_TIMEOUT_S = 3600.0
+MAX_BODY_BYTES = 16 * 1024 * 1024
 
 
 class RpcServer:
@@ -35,9 +37,11 @@ class RpcServer:
     """
 
     def __init__(self, *, enable_sessions: bool = False,
-                 session_timeout_s: float = SESSION_TIMEOUT_S):
+                 session_timeout_s: float = SESSION_TIMEOUT_S, token: str | None = None):
         self._methods: dict[str, Callable[..., Any]] = {}
         self._readonly: set[str] = set()
+        self._unlocked: set[str] = set()
+        self.token = token or None
         self._lock = threading.RLock()
         self._shutdown = threading.Event()
         self._sessions: dict[str, float] = {}
@@ -49,7 +53,8 @@ class RpcServer:
 
     # ------------------------------------------------------------- registry
     def register(self, method: str, handler: Callable[..., Any], *,
-                 readonly: bool = False) -> None:
+                 readonly: bool = False, unlocked: bool = False) -> None:
+        """``unlocked`` handlers run beside a call in progress (stop, state reads)."""
         if not callable(handler):
             raise TypeError('RPC handler must be callable')
         self._methods[str(method)] = handler
@@ -57,6 +62,10 @@ class RpcServer:
             self._readonly.add(str(method))
         else:
             self._readonly.discard(str(method))
+        if unlocked:
+            self._unlocked.add(str(method))
+        else:
+            self._unlocked.discard(str(method))
 
     def method(self, name: str, *, readonly: bool = False):
         def decorator(handler):
@@ -99,8 +108,16 @@ class RpcServer:
         handler = self._methods.get(method)
         if handler is None:
             raise ValueError(f'unknown RPC method: {method!r}')
+        if method in self._unlocked:
+            return handler(*args, **kwargs)
         with self._lock:
             return handler(*args, **kwargs)
+
+    def authorized(self, header: str | None) -> bool:
+        if self.token is None:
+            return True
+        expected = f'Bearer {self.token}'.encode()
+        return hmac.compare_digest((header or '').encode(), expected)
 
     def _register_session(self, session_id: str | None) -> dict:
         if not isinstance(session_id, str) or not session_id:
@@ -192,22 +209,32 @@ class _Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         length = int(self.headers.get('Content-Length', 0))
+        if length > MAX_BODY_BYTES:
+            self._reply(413, {'ok': False, 'error': 'request body too large', 'type': 'ValueError'})
+            return
         body = self.rfile.read(length) if length else b''
         try:
             request = loads(body)
             if not isinstance(request, dict):
                 raise ValueError('request body must be a JSON object')
+            if request.get('method') != 'healthz' and not self.server.rpc.authorized(
+                    self.headers.get('Authorization')):
+                self._reply(401, {'ok': False, 'error': 'missing or wrong token', 'type': 'PermissionError'})
+                return
             result = self.server.rpc.dispatch(
                 request['method'], tuple(request.get('args', ())),
                 dict(request.get('kwargs', {})),
                 session_id=request.get('session_id'))
             response = {'ok': True, 'result': result}
         except Exception as exc:  # noqa: BLE001 - the envelope reports it
-            response = {'ok': False, 'error': str(exc),
+            response = {'ok': False, 'error': str(exc), 'type': type(exc).__name__,
                         'traceback': ''.join(traceback.format_exception(
                             type(exc), exc, exc.__traceback__))}
+        self._reply(200, response)
+
+    def _reply(self, status: int, response: dict) -> None:
         payload = dumps(response).encode('utf-8')
-        self.send_response(200)
+        self.send_response(status)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(payload)))
         self.end_headers()

@@ -62,14 +62,14 @@ robot.disconnect()
 
 ## 3. 验证位移：nudge
 
-`nudge` 沿世界坐标轴按厘米移动控制点，自动按任务的 `max_step_m` 切分，每步打印回执。
+`nudge` 沿世界坐标轴按厘米移动控制点，一条指令走完并打印回执。
 
 先 `--mock` 只看计划：
 
 ```bash
 python -m robot_toolkit.cli nudge ur5e_agent 0 0 3 --mock
 # start xyz_m [0.0, 0.0, 0.0]
-# delta_m [0.0, 0.0, 0.03] steps 2 (max 0.0285 m per step)
+# delta_m [0.0, 0.0, 0.03]
 # mock: nothing sent to hardware
 ```
 
@@ -77,13 +77,47 @@ python -m robot_toolkit.cli nudge ur5e_agent 0 0 3 --mock
 
 ```bash
 python -m robot_toolkit.cli nudge ur5e_agent 0 0 3 --yes
-# step 1/2 accepted=True outcome=completed
-# step 2/2 accepted=True outcome=completed
+# accepted=True outcome=completed reason=completed
 # end xyz_m [...]
 ```
 
 参数顺序是 `nudge <task> [x] [y] [z]`，单位厘米，缺省 `0 0 3`。
 不加 `--mock` 也不加 `--yes` 时只打印提示并退出，不会发指令。
+
+## 3.1 只读：定位一个颜色目标
+
+`red-cube` 用已标定的相机（外参 + 内参）把一块彩色物体定位到世界米制坐标，
+全程只读连接，不使能、不运动。它用来给任务判据取数值、定阈值。
+
+```bash
+python -m robot_toolkit.cli red-cube piper_agent --camera external_camera --repeats 3
+```
+
+输出每帧一个 JSON，关键字段：
+
+| 字段 | 含义 |
+|---|---|
+| `point_world_m` | 掩码像素反投影后的中位点（推荐用这个做区域判定，帧间最稳） |
+| `robust_center_world_m` / `robust_size_m` | 5–95 分位包围盒的中心与尺寸（钝化轮廓拖尾） |
+| `aabb_center_world_m` / `aabb_size_m` | 真实 min/max 包围盒，会被边缘打到桌面的深度像素撑大 |
+| `depth_m` / `depth_mad_m` / `depth_p5_m` / `depth_p95_m` | 深度中位数、绝对偏差、分位区间（判断掩码是否干净） |
+| `spread_m` | 点云 95 分位半径，用来当"掩码质量"门限 |
+| `ok` / `reason` | `no_color` / `ambiguous` / `clipped` / `no_depth` / `too_large` |
+
+已知行为：
+- 打开数据流后的前几帧还没完成自动曝光，命令默认丢弃 `--warmup 5` 帧；
+- 同一帧可能被连续读到，命令会等到时间戳变化才采样；
+- 木桌反光会留下小碎斑，只有面积达到最大连通域 `ambiguous_ratio`（默认 25%）的
+  第二块才算真歧义，碎斑在 `ignored_components` 里报告。
+
+带目标区域判定（区域自定，这里是示意）：
+
+```bash
+python -m robot_toolkit.cli red-cube piper_agent --camera external_camera \
+  --goal-lower 0.20 -0.05 0.00 --goal-upper 0.40 0.15 0.06 --tolerance-m 0.02
+```
+
+`--save-dir` 会另存 `rgb*.png` / `mask*.png` / `depth*.png`，用于肉眼核对阈值。
 
 ## 4. agent 服务
 
@@ -98,6 +132,48 @@ python -m robot_toolkit.agent.uni ur5e_agent \
 - `--instruction` 只写进 episode 元数据，没有解析器会去执行它；
 - 服务自身不会产生动作，要等规划器客户端连端口发 `/steps`；
 - `--output-dir` 必须是不存在的新目录。
+
+## 4.1 远程工作站（通讯方式对接）
+
+连着机械臂和相机的机器上起一个 Station 服务，任何 agent 框架在别的机器上用
+`RemoteStation(url)` 代替 `Station`，调用完全相同（`read` / `capture` / `move_pose` /
+`move_joints` / `hold` / `stop` / `clear_block`）。限位、工作空间、速度、标定都只在服务端的任务配置里。
+
+```bash
+# 机器人机器：默认只观察、只监听本机；--execute 允许运动，--host 0.0.0.0 才对外开放
+python -m robot_toolkit.agent.remote serve piper_agent --execute --host 0.0.0.0 --port 8770
+# 首次启动生成令牌 ~/.config/robot_toolkit/station.token（0600），或用 ROBOT_STATION_TOKEN 指定
+```
+
+```python
+# 远程机器：令牌放在 ROBOT_STATION_TOKEN
+from robot_toolkit.agent import RemoteStation
+station = RemoteStation('http://<机器人IP>:8770').open(execute=True)
+state = station.read(); frames = station.capture()
+station.move_pose(target, gripper=1.0)
+```
+
+- StrangeLoop：`ROBOT_STATION_URL=http://<机器人IP>:8770 ROBOT_STATION_TOKEN=... sl run environment=real_robot ...`
+  （`real_robot.yaml` 的 `station_url`；判定成功要用 OpenCV，客户端环境需装）；
+- 运动指令串行执行；`stop`、`read`、`capture` 在运动中也会立即应答，`stop` 会中断正在执行的移动；
+- 它机器上的 `nudge` / `red-cube` / `examples/stack_blocks.py` 加 `--station-url http://<机器人IP>:8770`
+  （或设 `ROBOT_STATION_URL`）就会用这个服务，不再打开本地设备；`nudge` 和抓方块仍需 `--yes`，
+  远程服务只读时报错退出；原本只为 `127.0.0.1` 填的 `0.0.0.0` 会自动改成回环地址；
+- 规划留在原机：FK、IK、关节/工作空间检查、伺服流都由服务端的 `station.*` 路由执行，
+  客户端只传目标和关节路径，所以链路延迟不影响运动平滑度；升级代码后要重启服务才带新路由；
+- 线路是 HTTP + 令牌，没有加密：只在实验室内网用，跨网络走 SSH 隧道或 VPN；
+- 软件 `stop` 不是急停，现场必须有人握着急停。
+
+示例脚本两种跑法都可以（在工作区根目录 `/home/jz/ws`，不需要设 `PYTHONPATH`）：
+
+```bash
+python -m robot_toolkit.examples.stack_blocks --yes --station-url http://127.0.0.1:8770
+python robot_toolkit/examples/stack_blocks.py --yes --station-url http://127.0.0.1:8770
+```
+
+速度只在任务配置一处设置：`agent.move_options` 的 `speed`（rad/s，关节峰值速度）和
+`accel`（rad/s²），station 的所有运动都用它；`robot.limits.max_velocity` 是机器人上限，
+`speed` 超过它时 station 启动即报错。
 
 ## 5. UR5e 上机前核对
 

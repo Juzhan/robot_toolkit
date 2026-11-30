@@ -473,41 +473,223 @@ def cmd_calib_show(args) -> int:
 
 
 # ---------------------------------------------------------------------- nudge
-def cmd_nudge(args) -> int:
-    """Move the station control point by centimetres along the world axes."""
+def _fresh_station_frame(station, camera: str, last_t, timeout_s: float):
+    """Block until the camera publishes a frame newer than ``last_t``.
+
+    A threaded camera keeps only the newest frame, so two immediate captures can
+    return the same buffer. Colour work also needs a few frames for exposure to
+    settle after the stream opens.
+    """
+    deadline = time.monotonic() + float(timeout_s)
+    while time.monotonic() < deadline:
+        frame = station.capture([camera])[camera]
+        if last_t is None or frame.t != last_t:
+            return frame
+        time.sleep(0.01)
+    raise TimeoutError(f'camera {camera!r} did not publish a new frame within {timeout_s} s')
+
+
+def _open_station(args, *, mock: bool, execute: bool):
+    """Local devices, or the station served by ``--station-url``/``ROBOT_STATION_URL``."""
+    from .agent.remote import RemoteStation, remote_url
+
+    url = remote_url(getattr(args, 'station_url', None))
+    if url is not None:
+        if getattr(args, 'mock', False):
+            raise ValueError('--mock is local; a served station runs its own devices')
+        return RemoteStation(url).open(execute=execute)
     from .agent.station import Station
 
+    return Station.from_task(args.task, mock=mock).open(execute=execute)
+
+
+def cmd_red_cube(args) -> int:
+    """Report one colour-identified object's metric pose; never moves the robot."""
+    from .perception.color_object import (GREEN_HSV_RANGES, RED_HSV_RANGES, color_mask,
+                                          judge_in_box, judge_stack, localize_color_object,
+                                          localize_scene)
+
+    if (args.goal_lower is None) != (args.goal_upper is None):
+        print('--goal-lower and --goal-upper must be given together', file=sys.stderr)
+        return 2
+    if args.stack_on_green and args.goal_lower is not None:
+        print('--stack-on-green and a goal box are mutually exclusive', file=sys.stderr)
+        return 2
+    station = _open_station(args, mock=False, execute=False)
+    try:
+        last_t = None
+        for _ in range(max(0, args.warmup)):
+            last_t = _fresh_station_frame(station, args.camera, last_t, args.frame_timeout).t
+        for index in range(max(1, args.repeats)):
+            frame = _fresh_station_frame(station, args.camera, last_t, args.frame_timeout)
+            last_t = frame.t
+            if frame.depth_m is None or frame.K is None or frame.T_world_optical is None:
+                print(f'camera {args.camera!r} needs depth, intrinsics and an '
+                      'extrinsic transform', file=sys.stderr)
+                return 1
+            estimate = localize_color_object(
+                frame.rgb, frame.depth_m, frame.K, frame.T_world_optical,
+                min_area_px=args.min_area_px, max_area_px=args.max_area_px)
+            record = {'frame': index, 'camera': args.camera,
+                      'calibration_source': frame.calibration_source,
+                      'frame_time_s': frame.t, 'estimate': estimate}
+            if args.stack_on_green:
+                scene = localize_scene(frame.rgb, frame.depth_m, frame.K, frame.T_world_optical,
+                                       {'red': RED_HSV_RANGES, 'green': GREEN_HSV_RANGES},
+                                       min_area_px=args.min_area_px)
+                record['estimate'] = scene['objects']['red']
+                record['green'] = scene['objects']['green']
+                record['plane'] = scene['plane']
+                record['stack'] = judge_stack(scene['objects']['red'], scene['objects']['green'],
+                                              max_xy_m=args.max_xy_m)
+            elif args.goal_lower is not None:
+                record['goal'] = judge_in_box(estimate, args.goal_lower, args.goal_upper,
+                                              tolerance_m=args.tolerance_m)
+            print(json.dumps(record, ensure_ascii=False, indent=2))
+            if args.save_dir:
+                import cv2
+
+                directory = Path(args.save_dir).expanduser()
+                directory.mkdir(parents=True, exist_ok=True)
+                suffix = '' if args.repeats == 1 else f'-{index}'
+                cv2.imwrite(str(directory / f'rgb{suffix}.png'),
+                            cv2.cvtColor(frame.rgb, cv2.COLOR_RGB2BGR))
+                cv2.imwrite(str(directory / f'mask{suffix}.png'),
+                            color_mask(frame.rgb))
+                finite = np.isfinite(frame.depth_m) & (frame.depth_m > 0)
+                if np.any(finite):
+                    low, high = (float(value) for value in
+                                 np.percentile(frame.depth_m[finite], [1, 99]))
+                    scaled = np.clip((frame.depth_m - low) / max(high - low, 1e-6), 0.0, 1.0)
+                    scaled[~finite] = 1.0
+                    cv2.imwrite(str(directory / f'depth{suffix}.png'),
+                                (255 * (1.0 - scaled)).astype(np.uint8))
+        return 0
+    finally:
+        station.close()
+
+
+def cmd_nudge(args) -> int:
+    """Move the station control point by centimetres along the world axes."""
+    from .agent.remote import remote_url
+
+    remote = remote_url(args.station_url)
+    if args.mock and remote:
+        print('--mock 是本地模拟；远程服务用它自己的设备，两者不能同时指定。', file=sys.stderr)
+        return 2
     if not args.mock and not args.yes:
         print('这会向真机发送位移指令；确认工作区无人、急停在手后加 --yes 执行。',
               file=sys.stderr)
         return 2
     delta = np.array([args.x, args.y, args.z], dtype=float) / 100.0
-    station = Station.from_task(args.task, mock=args.mock).open(execute=True)
+    station = _open_station(args, mock=args.mock, execute=True)
     try:
         state = station.read()
         start = np.asarray(state.T_world_control, dtype=float).copy()
-        limit = station.options.max_step_m * 0.95
-        steps = max(1, int(np.ceil(float(np.linalg.norm(delta)) / limit)))
         print(f'start xyz_m {np.round(start[:3, 3], 4).tolist()}')
-        print(f'delta_m {np.round(delta, 4).tolist()} steps {steps} '
-              f'(max {limit:.4f} m per step)')
+        print(f'delta_m {np.round(delta, 4).tolist()}')
         if args.mock:
             # A mock backend has no kinematics, so report the plan instead of
             # pretending the arm reached a pose it could not solve.
             print('mock: nothing sent to hardware')
             return 0
-        for index in range(1, steps + 1):
-            target = start.copy()
-            target[:3, 3] = start[:3, 3] + delta * index / steps
-            receipt = station.move_pose(target, gripper=state.gripper)
-            print(f'step {index}/{steps} accepted={receipt.accepted} '
-                  f'outcome={receipt.outcome}')
-            station.read()
+        target = start.copy()
+        target[:3, 3] = start[:3, 3] + delta
+        receipt = station.move_pose(target, gripper=state.gripper)
+        print(f'accepted={receipt.accepted} outcome={receipt.outcome} reason={receipt.reason}')
         print(f'end xyz_m '
               f'{np.round(np.asarray(station.read().T_world_control)[:3, 3], 4).tolist()}')
         return 0
     finally:
         station.close()
+
+
+def cmd_drag_envelope(args) -> int:
+    """Record the safe workspace by hand: the operator drags the arm, we sample it."""
+    import threading
+
+    from .safety.envelope import SafetyEnvelope
+
+    if not args.mock and not args.yes:
+        print('这会把机械臂交给你手拖（不发送任何运动指令）；确认急停在手后加 --yes。',
+              file=sys.stderr)
+        return 2
+    station = _open_station(args, mock=args.mock, execute=True)
+    T_world_base = np.asarray(getattr(station, 'T_world_base', np.eye(4)), float)
+    samples = []
+    stopped = threading.Event()
+
+    def wait_for_enter():
+        try:
+            input()
+        except (EOFError, KeyboardInterrupt):
+            pass
+        stopped.set()
+
+    try:
+        print(f'freedrive on: {station.freedrive(True)}', flush=True)
+        print('请手拖机械臂走遍你允许它到达的范围（含最低点、左右最远处）。'
+              '拖完按回车结束。', flush=True)
+        threading.Thread(target=wait_for_enter, daemon=True).start()
+        started = time.monotonic()
+        period = 1.0 / max(1.0, float(args.rate))
+        while not stopped.is_set():
+            if args.seconds and time.monotonic() - started > float(args.seconds):
+                break
+            try:
+                state = station.read()
+                # WorkspaceGuard checks the FK TCP in the base frame, not the control point.
+                tcp = invert_transform(T_world_base) @ np.asarray(station.tcp_pose(), float)
+            except Exception as error:  # noqa: BLE001 - report and stop, never hang
+                print(f'采样失败：{type(error).__name__}: {error}', file=sys.stderr)
+                break
+            samples.append((np.asarray(state.q, float), matrix_to_pose(tcp)))
+            if args.verbose:
+                print(f"   tcp_xyz_mm {np.round(tcp[:3, 3] * 1000, 1).tolist()}"
+                      f'  q {np.round(state.q, 3).tolist()}', flush=True)
+            time.sleep(period)
+    finally:
+        try:
+            print(f'freedrive off: {station.freedrive(False)}', flush=True)
+            if not args.leave_limp:
+                print(f'prepare_motion: {station.prepare()}', flush=True)
+        finally:
+            station.close()
+
+    if len(samples) < max(3, int(args.min_samples)):
+        print(f'样本不足：{len(samples)}，至少需要 {max(3, int(args.min_samples))} 个。')
+        return 3
+    envelope = SafetyEnvelope.from_samples(samples, 0.0, float(args.margin_m))
+    lower, upper = envelope.tcp_lower[:3], envelope.tcp_upper[:3]
+    print(f'安全包络（{len(samples)} 个样本，边距 {args.margin_m * 1000:.0f} mm）')
+    print(f'  TCP x  {lower[0]:+.3f} .. {upper[0]:+.3f} m')
+    print(f'  TCP y  {lower[1]:+.3f} .. {upper[1]:+.3f} m')
+    print(f'  TCP z  {lower[2]:+.3f} .. {upper[2]:+.3f} m')
+    print(f'  关节下界  {np.round(envelope.q_lower, 3).tolist()}')
+    print(f'  关节上界  {np.round(envelope.q_upper, 3).tolist()}')
+    path = None
+    if args.out:
+        path = envelope.save(args.out)
+        print(f'安全包络 -> {path}')
+    for task_file in args.write_task or []:
+        task_path = Path(task_file)
+        data = json.loads(task_path.read_text(encoding='utf-8'))
+        robot = data.setdefault('robot', {})
+        workspace = robot.setdefault('limits', {}).setdefault('workspace', {})
+        # envelope_path takes precedence over lower_m/upper_m, so repoint it instead.
+        if 'envelope_path' in workspace and path is not None:
+            workspace['envelope_path'] = str(Path(path).resolve())
+        else:
+            workspace['lower_m'] = [round(float(v), 4) for v in lower]
+            workspace['upper_m'] = [round(float(v), 4) for v in upper]
+            workspace.setdefault('margin_m', float(args.margin_m))
+        calibrate = data.get('calibrate')
+        if isinstance(calibrate, dict) and 'safety_path' in calibrate and path is not None:
+            calibrate['safety_path'] = str(Path(path).resolve())
+        task_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + '\n',
+                             encoding='utf-8')
+        print(f'已写回安全范围 -> {task_path}')
+    return 0
 
 
 # ----------------------------------------------------------------------- main
@@ -587,7 +769,59 @@ def build_parser() -> argparse.ArgumentParser:
     nudge.add_argument('z', nargs='?', type=float, default=3.0)
     nudge.add_argument('--mock', action='store_true', help='no hardware; report the plan')
     nudge.add_argument('--yes', action='store_true', help='confirm real robot motion')
+    nudge.add_argument('--station-url', default='',
+                       help='drive a served station instead of local devices (or set ROBOT_STATION_URL)')
     nudge.set_defaults(func=cmd_nudge)
+
+    red = subparsers.add_parser(
+        'red-cube', help='localize a colour-identified object (read-only, no motion)')
+    red.add_argument('task', help='task config name or path')
+    red.add_argument('--camera', default='external_camera', help='camera name from the task config')
+    red.add_argument('--repeats', type=int, default=3, help='frames to sample back to back')
+    red.add_argument('--warmup', type=int, default=5,
+                     help='frames discarded after the stream opens so exposure settles')
+    red.add_argument('--frame-timeout', type=float, default=3.0,
+                     help='seconds to wait for each new frame')
+    red.add_argument('--min-area-px', type=int, default=80,
+                     help='smallest accepted colour component')
+    red.add_argument('--max-area-px', type=int, default=None,
+                     help='largest accepted colour component')
+    red.add_argument('--goal-lower', type=float, nargs=3, metavar=('X', 'Y', 'Z'),
+                     help='goal box lower corner in metres')
+    red.add_argument('--goal-upper', type=float, nargs=3, metavar=('X', 'Y', 'Z'),
+                     help='goal box upper corner in metres')
+    red.add_argument('--tolerance-m', type=float, default=0.0,
+                     help='inflate the goal box by this many metres')
+    red.add_argument('--stack-on-green', action='store_true',
+                     help='also localize the green block and judge the red-on-green stack')
+    red.add_argument('--max-xy-m', type=float, default=0.03,
+                     help='horizontal agreement required by --stack-on-green')
+    red.add_argument('--save-dir', help='write rgb/mask/depth PNGs here for inspection')
+    red.add_argument('--station-url', default='',
+                     help='read a served station instead of local devices (or set ROBOT_STATION_URL)')
+    red.set_defaults(func=cmd_red_cube)
+
+    drag = subparsers.add_parser(
+        'drag-envelope',
+        help='hand-drag the arm and record the workspace you allow (freedrive sampling)')
+    drag.add_argument('task', help='task config name or path')
+    drag.add_argument('--mock', action='store_true', help='no hardware; exercise the loop')
+    drag.add_argument('--yes', action='store_true', help='confirm handing the arm to freedrive')
+    drag.add_argument('--station-url', default='',
+                      help='drive a served station instead of local devices (or set ROBOT_STATION_URL)')
+    drag.add_argument('--rate', type=float, default=20.0, help='samples per second')
+    drag.add_argument('--seconds', type=float, default=0.0,
+                      help='stop by itself after this long (0 = wait for Enter)')
+    drag.add_argument('--min-samples', type=int, default=10)
+    drag.add_argument('--margin-m', type=float, default=0.01,
+                      help='shrink the recorded box by this much')
+    drag.add_argument('--out', help='write the safety envelope JSON here')
+    drag.add_argument('--write-task', action='append', default=[],
+                      help='also point this task config at the new range (repeatable)')
+    drag.add_argument('--leave-limp', action='store_true',
+                      help='leave the arm out of freedrive but not enabled')
+    drag.add_argument('--verbose', action='store_true', help='print every sample')
+    drag.set_defaults(func=cmd_drag_envelope)
     return parser
 
 

@@ -17,7 +17,7 @@
       "has_gripper": true
     },
     "limits": {
-      "max_velocity": 0.5,
+      "max_velocity": 1.5,
       "max_step_rad": 0.5,
       "workspace": {
         "lower_m": [
@@ -96,14 +96,10 @@
     "calibration_paths": [
       "robot_toolkit/configs/calibration/piper_x_wrist_d435.json"
     ],
-    "max_step_m": 0.03,
-    "max_step_rad": 0.2,
-    "max_joint_jump_rad": 0.4,
     "position_tolerance_m": 0.01,
     "rotation_tolerance_rad": 0.05,
     "move_timeout_s": 20.0,
     "move_options": {
-      "use_native": false,
       "speed": 0.3,
       "accel": 0.6
     },

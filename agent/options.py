@@ -18,15 +18,13 @@ class AgentOptions:
     control_site: str = 'grasp site between the fingertips'
     rotation_radius_m: float = 0.1
     calibration_paths: list = field(default_factory=list)
-    # One command may move the control point at most this far from the measured pose.
-    max_step_m: float = 0.05
-    max_step_rad: float = 0.35
-    max_joint_jump_rad: float = 0.5
+    # Camera name -> Fast-FoundationStereo URL; that camera's depth comes from its IR pair.
+    stereo_depth: dict = field(default_factory=dict)
     position_tolerance_m: float = 0.01
     rotation_tolerance_rad: float = 0.05
     joint_tolerance_rad: float = 0.02
     move_timeout_s: float = 20.0
-    # Extra keyword arguments for RobotPlatform.move_j, e.g. {"use_native": false, "speed": 0.5}.
+    # The station's one motion profile: peak joint speed (rad/s) and accel (rad/s^2).
     move_options: dict = field(default_factory=dict)
     gripper_timeout_s: float = 5.0
     gripper_deadband: float = 0.05

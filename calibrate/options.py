@@ -37,7 +37,37 @@ class CalibrateOptions:
     pose_seed: int = 0
     pose_plan_path: str = ''
     settle_s: float = 0.8
+    # Fixed sleeps leave 0.1-0.9 px of capture smear: the servo is still closing the
+    # last millimetres after move_j returns. Wait for the joints to stop instead.
+    settle_tol_rad: float = 5e-5
+    settle_timeout_s: float = 4.0
+    # Reject views whose board sits far from the principal point: with a zero-distortion
+    # model, peripheral corners bias the hand-eye range by a centimetre.
+    board_center_tol_px: float = 0.0
+    # Visual-servo the camera onto the board centre before sweeping, using the store's
+    # existing extrinsic as a rough hint (aiming only needs ~1 cm accuracy).
+    aim_at_board: bool = True
+    aim_distance_m: float = 0.40
+    aim_iterations: int = 3
+    aim_hint_path: str = ''
+    # Aimed grid: camera offsets around the board centre, each still looking at it.
+    # Translation gives the hand-eye solve its excitation; keeping the board centred
+    # avoids the peripheral-corner bias of a zero-distortion model.
+    aim_grid: bool = True
+    aim_grid_heights: list = field(default_factory=lambda: [0.32, 0.40, 0.48])
+    aim_grid_offsets: list = field(default_factory=lambda: [0.0, 0.05, -0.05, 0.10, -0.10])
     speed_scale: float = 0.3
+    # False: host servo stream (proven on this CAN link); True: controller move_j.
+    use_native: bool = True
+    sweep_joint_margin_rad: float = 0.05
+    # Adaptive sweep: each station is drawn as a small step from the last pose whose
+    # capture actually contained the board, so the wrist camera keeps it in view.
+    sweep_step_rad: float = 0.12
+    sweep_joint_weights: list = field(default_factory=lambda: [0.0, 0.25, 0.25, 1.0, 1.0, 1.0])
+    # Re-anchoring turns the sweep into a random walk that drifts away from the aimed
+    # pose: after 30 stations the board sat at grazing angles and the held-out views
+    # failed at 3-6 px. Keep it off unless the board cannot stay in view otherwise.
+    sweep_reanchor: bool = False
     safety_path: str = ''
     require_safety_envelope: bool = True
     require_initial_board: bool = True

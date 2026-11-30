@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import time
+
 import numpy as np
 
 from ..safety.limits import SafetyGuard
 from ..errors import NotSupported, SafetyViolation
 from .base import RobotBackend, RobotState
+
+# A servo command this soon after the previous one continues the same stream.
+_SERVO_CONTINUITY_S = 0.2
 
 
 class SafeRobot(RobotBackend):
@@ -28,6 +33,10 @@ class SafeRobot(RobotBackend):
         self._connected = inner.connected
         self.workspace = workspace
         self.collision = collision    # core.collision.CollisionGuard: links vs obstacles
+        # Feedback trails a moving arm (Piper ~60 ms), so velocity is limited between
+        # commands; the target-to-feedback lead is bounded by guard.max_step_rad.
+        self._last_servo = None
+        self._last_servo_at = 0.0
 
     # ------------------------------------------------------------------ link
     def connect(self):
@@ -75,7 +84,7 @@ class SafeRobot(RobotBackend):
             'joint_upper_rad': self.guard.limits.upper.tolist(),
             'max_velocity_rad_s': self.guard.limits.max_velocity.tolist(),
             'max_step_rad': self.guard.max_step_rad,
-            'velocity_semantics': 'generic_servo_target_to_feedback_lead',
+            'velocity_semantics': 'servo_command_to_previous_command',
             'workspace_guard': self.workspace is not None,
             'collision_guard': self.collision is not None,
             # Padded link spheres vs configured obstacles; no self-collision check.
@@ -106,7 +115,14 @@ class SafeRobot(RobotBackend):
         current = state.q
         if current is None:
             raise SafetyViolation('cannot guard a servo command without joint state')
-        decision = self.guard.evaluate(current, joints, dt)
+        now = time.monotonic()
+        reference = current
+        if self._last_servo is not None and now - self._last_servo_at < _SERVO_CONTINUITY_S:
+            reference = self._last_servo
+        decision = self.guard.evaluate(reference, joints, dt)
+        lead = np.clip(decision.target - np.asarray(current, float),
+                       -self.guard.max_step_rad, self.guard.max_step_rad)
+        decision.target = np.asarray(current, float) + lead
         if decision.clipped or decision.rate_limited:
             self.clamped_commands += 1
         if not decision.accepted and self.raise_on_limit:
@@ -120,6 +136,7 @@ class SafeRobot(RobotBackend):
             except Exception:
                 self.inner.stop_motion()
                 raise
+        self._last_servo, self._last_servo_at = decision.target, now
         return self.inner.servo_j(decision.target, dt)
 
     def servo_l(self, pose, dt: float) -> bool:
@@ -155,13 +172,19 @@ class SafeRobot(RobotBackend):
             return False
         return type(self.inner).move_j is not RobotBackend.move_j
 
-    def move_j(self, joints, use_native: bool = True, **kwargs) -> bool:
+    def move_j(self, joints, use_native: bool | None = None, **kwargs) -> bool:
         target = self._check_joint_target(joints)
+        if use_native is None:
+            use_native = bool(getattr(self.inner, 'prefers_native_move_j', True))
         if use_native and self._has_native_move_j():
             try:
+                if hasattr(self.inner, 'prefers_native_move_j'):
+                    # This backend's own default may be host streaming; say native explicitly.
+                    kwargs['use_native'] = True
                 return self.inner.move_j(target, **kwargs)
             except NotSupported:
                 pass
+        kwargs.pop('use_native', None)
         return RobotBackend.move_j(self, target, **kwargs)
 
     def move_l(self, pose, *args, **kwargs) -> bool:

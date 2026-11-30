@@ -64,12 +64,10 @@ class UniBackend:
             'gripper': info['gripper'],
             'control_frequency_semantics': 'maximum_submission_rate_not_realtime_guarantee',
         }
-        # UNI's shared steps must fit the station's per-command limit, or every step is refused.
-        step = max(station.options.max_step_m - 0.002, 0.005)
         metadata['motion_profiles'] = {
-            'standard': {'max_step_m': min(0.04, step), 'position_tolerance_m': 0.03, 'orientation_tolerance_rad': 0.1},
-            'approach': {'max_step_m': min(0.04, step), 'position_tolerance_m': 0.02, 'orientation_tolerance_rad': 0.05},
-            'precision': {'max_step_m': min(0.01, step), 'position_tolerance_m': 0.005,
+            'standard': {'max_step_m': 0.04, 'position_tolerance_m': 0.03, 'orientation_tolerance_rad': 0.1},
+            'approach': {'max_step_m': 0.04, 'position_tolerance_m': 0.02, 'orientation_tolerance_rad': 0.05},
+            'precision': {'max_step_m': 0.01, 'position_tolerance_m': 0.005,
                           'orientation_tolerance_rad': 0.05}}
         if info['gripper'] is not None:
             # Lets UNI judge measured openings (gripper_opening_measured) instead of reporting them unavailable.

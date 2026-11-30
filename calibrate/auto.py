@@ -14,6 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
+from ..core.mathutils import matrix_to_pose, pose_to_matrix
 from ..core.workspace_guard import held_object_slack
 from ..errors import CalibrationError
 from .identity import calibration_identity
@@ -35,18 +36,111 @@ def wait_for_feedback(robot, timeout=3.0):
     return state
 
 
-def sweep_poses(start_q, cfg):
-    """Explicit poses when configured, otherwise a seeded sweep around ``start_q``."""
+def joint_bounds(robot):
+    """Per-joint (lower, upper) the controller will actually accept.
+
+    The Piper SDK clamps silently: a pose outside its preset limits moves to the
+    clamped joint set, so the arm never reaches the commanded pose and the station
+    fails as *move did not settle*. Prefer the guard, fall back to the backend
+    config when the task runs without ``safety``.
+    """
+    guard = getattr(robot, 'guard', None)
+    if guard is not None:
+        return np.asarray(guard.limits.lower, float), np.asarray(guard.limits.upper, float)
+    config = getattr(robot, 'config', None)
+    lower = getattr(config, 'limits_lower', None)
+    upper = getattr(config, 'limits_upper', None)
+    if lower is None or upper is None:
+        return None
+    return np.asarray(lower, float), np.asarray(upper, float)
+
+
+def _within(pose, bounds, margin_rad):
+    lower, upper = bounds
+    pose = np.asarray(pose, float)
+    return bool(np.all(pose >= lower + margin_rad) and np.all(pose <= upper - margin_rad))
+
+
+class SweepWalker:
+    """Draw sweep stations one at a time from the last pose that saw the board.
+
+    ``pose_delta_rad`` bounds how far the walk may drift from ``start_q``; every
+    single step is at most ``sweep_step_rad``, so a pose is only ever tried next to
+    one known to hold the board. Wrist joints carry most of the change (they re-aim
+    the camera without moving it far) while shoulder/elbow only nudge.
+    """
+
+    def __init__(self, start_q, cfg, bounds=None, envelope=None):
+        self.start = np.asarray(start_q, dtype=float)
+        self.anchor = self.start.copy()
+        self.bounds = bounds
+        self.envelope = envelope
+        self.margin = max(0.0, float(getattr(cfg, 'sweep_joint_margin_rad', 0.05)))
+        self.radius = max(0.02, float(cfg.pose_delta_rad))
+        self.step = max(0.01, float(getattr(cfg, 'sweep_step_rad', 0.12)))
+        weights = np.asarray(getattr(cfg, 'sweep_joint_weights', None)
+                             or [0.0, .25, .25, 1., 1., 1.], dtype=float)
+        self.weights = (np.resize(weights, self.start.shape)
+                        if weights.size else np.ones_like(self.start))
+        self.weights[0] = 0.0                # keep the base yaw
+        self.rng = np.random.default_rng(int(cfg.pose_seed))
+        self.budget = max(3, int(cfg.pose_count))
+        self.index = 0
+
+    @property
+    def exhausted(self):
+        return self.index >= self.budget
+
+    def next(self):
+        """Next station, or ``None`` once the attempt budget is used up."""
+        while not self.exhausted:
+            self.index += 1
+            reach = self.radius * self.weights
+            step = self.rng.uniform(-1.0, 1.0, self.start.shape) * np.minimum(self.step, reach)
+            step[0] = 0.0
+            pose = np.clip(self.anchor + step, self.start - reach, self.start + reach)
+            if self.bounds is not None:
+                lower, upper = self.bounds
+                pose = np.clip(pose, lower + self.margin, upper - self.margin)
+            if self.envelope is not None and not self.envelope.contains_q(pose):
+                continue
+            if np.max(np.abs(pose - self.anchor)) < 1e-6:
+                continue
+            return dict(id=f'sweep_{self.index:03d}', q_rad=pose.tolist())
+        return None
+
+    def accept(self, q):
+        """Re-anchor after a capture that contained the board."""
+        self.anchor = np.asarray(q, dtype=float)
+
+    def summary(self):
+        return dict(attempts=self.index, budget=self.budget, radius=self.radius,
+                    step=self.step, weights=self.weights.tolist(),
+                    anchor_q_rad=self.anchor.tolist())
+
+
+def sweep_poses(start_q, cfg, bounds=None):
+    """Explicit poses when configured, otherwise a seeded sweep around ``start_q``.
+
+    ``bounds`` keeps the sweep inside the controller's joint limits: out-of-range
+    draws are resampled instead of clamped, so no two stations collapse onto a
+    limit.
+    """
     if cfg.poses:
         return [[float(value) for value in pose] for pose in cfg.poses]
     base = np.asarray(start_q, dtype=float)
     rng = np.random.default_rng(int(cfg.pose_seed))
     delta = max(0.02, float(cfg.pose_delta_rad))
-    poses = []
-    for _ in range(max(3, int(cfg.pose_count))):
+    margin = max(0.0, float(getattr(cfg, 'sweep_joint_margin_rad', 0.05)))
+    target, poses, draws = max(3, int(cfg.pose_count)), [], 0
+    while len(poses) < target and draws < target * 50:
+        draws += 1
         offset = rng.uniform(-delta, delta, size=base.shape)
         offset[0] = 0.0                      # keep the base yaw
-        poses.append((base + offset).tolist())
+        pose = base + offset
+        if bounds is not None and not _within(pose, bounds, margin):
+            continue
+        poses.append(pose.tolist())
     return poses
 
 
@@ -59,12 +153,16 @@ def screen(robot, state, poses, cfg, clearance_m=None, first_clearance_m=None):
     clearance_m = cfg.path_clearance_m if clearance_m is None else clearance_m
     workspace = getattr(robot, 'workspace', None)
     guard = getattr(robot, 'guard', None)
+    bounds = None if guard is not None else joint_bounds(robot)
+    margin = max(0.0, float(getattr(cfg, 'sweep_joint_margin_rad', 0.05)))
     previous, accepted, reasons = np.asarray(state.q, float), [], []
     reference_tcp = (robot.forward_kinematics(cfg.held_object_reference_q)
                      if cfg.held_object_reference_q else state.tcp)
     for pose in poses:
         reason = None
         if guard is not None and guard.limits.violates(pose):
+            reason = 'joint_limits'
+        elif bounds is not None and not _within(pose, bounds, margin):
             reason = 'joint_limits'
         elif workspace is not None:
             try:
@@ -93,19 +191,40 @@ def _count(reasons):
     return counts
 
 
-def sweep_stations(robot, cfg, state, need, envelope=None):
-    """Seeded sweep; unsafe poses are dropped, missed captures are skipped."""
-    poses = sweep_poses(state.q, cfg)
-    if getattr(robot, 'workspace', None) is None and envelope is not None:
-        poses = [pose for pose in poses if envelope.contains_q(pose)]
-    accepted, reasons = screen(robot, state, poses, cfg)
-    rejected = _count(reasons)
-    print(f'自动扫描候选 {len(poses)}，通过 {len(accepted)}；剔除 {rejected or "无"}')
-    if len(accepted) < need:
-        raise CalibrationError(f'only {len(accepted)} safe sweep poses; need {need}')
-    stations = [dict(id=f'sweep_{i:03d}', q_rad=list(q)) for i, q in enumerate(accepted)]
-    return dict(source='sweep', stations=stations, start_q=None, abort_on_miss=False,
-                max_joint_error_rad=None, rejected=rejected)
+def board_in_base(robot, camera, detector, tcp_to_cam):
+    """Board pose in the robot base from one view plus the extrinsic hint."""
+    board = _fresh_board(camera, detector, np.asarray(camera.intrinsics, float))
+    if board is None or board.T_cam_board is None or tcp_to_cam is None:
+        return None
+    return (pose_to_matrix(np.asarray(robot.state().tcp, float))
+            @ np.asarray(tcp_to_cam, float) @ np.asarray(board.T_cam_board, float))
+
+
+def sweep_stations(robot, cfg, state, need, envelope=None, board=None, hint=None):
+    """Adaptive sweep: one station at a time, anchored on the last good capture.
+
+    A blind uniform sweep spends most of its stations with the board outside the
+    wrist camera, so those captures hold a handful of corners and the solve is
+    ill-conditioned. The walker keeps every step small and re-anchors on the last
+    pose that actually saw the board.
+    """
+    bounds = joint_bounds(robot)
+    if board is not None and hint is not None and cfg.aim_grid:
+        stations = look_at_poses(robot, cfg, board, hint)
+        print(f'对准网格：{len(stations)} 个位姿（始终看着板心，靠相机平移形成激励）', flush=True)
+        if len(stations) >= need:
+            return dict(source='grid', stations=stations, start_q=None, abort_on_miss=False,
+                        max_joint_error_rad=None, rejected={}, need=need)
+        print(f'  可行位姿不足目标 {need}，改用自适应游走', flush=True)
+    walker = SweepWalker(state.q, cfg, bounds, envelope)
+    span = ''
+    if bounds is not None:
+        span = ('；限位 ' + ' '.join(f'j{i + 1}[{np.degrees(lo):.0f},{np.degrees(hi):.0f}]'
+                                    for i, (lo, hi) in enumerate(zip(*bounds))) + '°')
+    print(f'自适应扫描：半径 {walker.radius:.2f} rad，步长 {walker.step:.2f} rad，'
+          f'最多 {walker.budget} 次尝试{span}', flush=True)
+    return dict(source='sweep', stations=[], walker=walker, start_q=None,
+                abort_on_miss=False, max_joint_error_rad=None, rejected={}, need=need)
 
 
 def plan_stations(robot, camera, cfg, state):
@@ -129,6 +248,225 @@ def plan_stations(robot, camera, cfg, state):
                 for row in plan['views']]
     return dict(source='plan', plan=plan, stations=stations, start_q=plan['anchor_q_rad'],
                 abort_on_miss=True, max_joint_error_rad=.02)
+
+
+def _extrinsic_hint(cfg, camera):
+    """Rough TCP->camera transform from the store; aiming and gridding only need ~1 cm."""
+    if not cfg.aim_hint_path:
+        return None
+    from .store import CalibrationStore
+    record = CalibrationStore(cfg.aim_hint_path).load().get(camera.name)
+    return None if record is None or record.tcp_camera is None else np.asarray(record.tcp_camera, float)
+
+
+def _fresh_board(camera, detector, intrinsics):
+    """One fresh frame's board observation, tolerating the camera's placeholder frames."""
+    for _ in range(40):
+        frame = camera.snapshot()
+        rgb = frame.rgb
+        if (rgb is not None and getattr(rgb, 'dtype', None) == np.uint8
+                and getattr(rgb, 'ndim', 0) in (2, 3) and frame.age() < .6):
+            try:
+                return detector.detect(rgb, K=intrinsics)
+            except Exception:  # noqa: BLE001 - a bad frame is not fatal
+                return None
+        time.sleep(.05)
+    return None
+
+
+def look_at_poses(robot, cfg, board, tcp_to_cam):
+    """Stations that translate the camera around the board while still looking at it.
+
+    Rotating joints at random swings the viewing angle and pushes the board to the image
+    edge; a zero-distortion model then biases the hand-eye range by about a centimetre.
+    Here every station keeps the board centred, so the spread comes from real camera
+    translation - exactly what the solve is short of.
+    """
+    n_up = np.asarray(board[:3, 2], float)
+    if n_up[2] < 0:
+        n_up = -n_up
+    n_up /= np.linalg.norm(n_up)
+    centre = np.asarray(board, float) @ np.array([0.078, 0.117, 0.0, 1.0])
+    centre = centre[:3]
+    x_hint = np.asarray(board[:3, 0], float)
+    y_hint = np.asarray(board[:3, 1], float)
+    joints_now = np.asarray(robot.state().q, float)
+    bounds = joint_bounds(robot)
+    margin = max(0.0, float(getattr(cfg, 'sweep_joint_margin_rad', 0.05)))
+    home = np.asarray(getattr(robot.config, 'home_joints', [0, 1.1, -1.1, 0, .7, 0]), dtype=float)
+    rolls = (0.0, 30.0, -30.0, 60.0, -60.0, 90.0, -90.0, 120.0, -120.0, 150.0, -150.0, 180.0)
+    stations, seen, seed = [], set(), joints_now
+    for height in [float(value) for value in cfg.aim_grid_heights]:
+        for dx in [float(value) for value in cfg.aim_grid_offsets]:
+            for dy in [float(value) for value in cfg.aim_grid_offsets]:
+                eye = centre + n_up * height + x_hint * dx + y_hint * dy
+                z_axis = centre - eye
+                z_axis /= np.linalg.norm(z_axis)
+                x_base = x_hint - z_axis * np.dot(x_hint, z_axis)
+                if np.linalg.norm(x_base) < 1e-6:
+                    continue
+                x_base /= np.linalg.norm(x_base)
+                y_base = np.cross(z_axis, x_base)
+                joints = None
+                # The wrist cannot twist arbitrarily: a straight look-at is often
+                # unreachable while the same point rolled 30 deg is fine.
+                for roll in rolls:
+                    angle = np.radians(roll)
+                    x_axis = np.cos(angle) * x_base + np.sin(angle) * y_base
+                    T_cam = np.eye(4)
+                    T_cam[:3, :3] = np.stack([x_axis, np.cross(z_axis, x_axis), z_axis], axis=1)
+                    T_cam[:3, 3] = eye
+                    target = T_cam @ np.linalg.inv(tcp_to_cam)
+                    for candidate_seed in (seed, joints_now, home):
+                        candidate = robot.inverse_kinematics(matrix_to_pose(target),
+                                                             seed=candidate_seed)
+                        candidate = (None if candidate is None
+                                     else np.asarray(candidate, float).ravel())
+                        if candidate is None or candidate.size != 6:
+                            continue
+                        if bounds is not None and not _within(candidate, bounds, margin):
+                            continue
+                        error = np.linalg.norm(np.asarray(robot.forward_kinematics(candidate),
+                                                         float)[:3] - target[:3, 3])
+                        if error > 0.003:
+                            continue
+                        joints = candidate
+                        break
+                    if joints is not None:
+                        break
+                if joints is None:
+                    continue
+                key = tuple(np.round(np.degrees(joints), 1))
+                if key in seen:
+                    continue
+                seen.add(key)
+                seed = joints
+                stations.append(dict(id=f'grid_{len(stations) + 1:03d}', q_rad=joints.tolist(),
+                                     eye_m=eye.tolist()))
+    # Nearest-neighbour order keeps the moves short.
+    ordered, previous = [], joints_now
+    while stations:
+        index = min(range(len(stations)),
+                    key=lambda i: float(np.max(np.abs(np.asarray(stations[i]['q_rad']) - previous))))
+        ordered.append(stations.pop(index))
+        previous = np.asarray(ordered[-1]['q_rad'], float)
+    return ordered
+
+
+def aim_at_board(robot, camera, detector, cfg, hint=None):
+    """Visual-servo the camera onto the board centre, inside the calibration process.
+
+    A sweep that starts from whatever pose the arm happened to be in keeps the board near
+    the image edge; with a zero-distortion model those peripheral corners bias the hand-
+    eye range by about a centimetre. Aiming and sweeping must share one process, because
+    closing the SDK drops the arm and loses the pose.
+
+    Returns True when the board ended up centred, False when it could not be aimed.
+    """
+    if hint is None:
+        return False
+    tcp_to_cam = np.asarray(hint, dtype=float)
+    intrinsics = np.asarray(camera.intrinsics, dtype=float)
+    bounds = joint_bounds(robot)
+    margin = max(0.0, float(getattr(cfg, 'sweep_joint_margin_rad', 0.05)))
+
+    def look():
+        return _fresh_board(camera, detector, intrinsics)
+
+    for _ in range(max(1, int(cfg.aim_iterations))):
+        board = look()
+        if board is None or board.T_cam_board is None:
+            return False
+        centre = np.asarray(board.image_points, dtype=float).mean(axis=0)
+        depth = float(np.asarray(board.T_cam_board)[2, 3])
+        step = np.array([(centre[0] - intrinsics[0, 2]) * depth / intrinsics[0, 0],
+                         (centre[1] - intrinsics[1, 2]) * depth / intrinsics[1, 1],
+                         depth - float(cfg.aim_distance_m)])
+        if float(np.linalg.norm(step)) < 0.008:
+            return True
+        tcp = pose_to_matrix(np.asarray(robot.state().tcp, dtype=float))
+        rotation = (tcp @ tcp_to_cam)[:3, :3]
+        joints = None
+        # Dead centre above the board needs j4 at 90 deg, which is past the Piper X
+        # limit: offsetting the camera a few centimetres keeps the wrist legal while the
+        # board still lands near the optical axis.
+        for shift in (0.0, 0.05, -0.05, 0.08, -0.08, 0.11, -0.11):
+            target = tcp.copy()
+            target[:3, 3] = (tcp[:3, 3] + rotation @ step
+                             + rotation[:, 0] * float(shift))
+            candidate = robot.inverse_kinematics(
+                matrix_to_pose(target), seed=np.asarray(robot.state().q, dtype=float))
+            candidate = (None if candidate is None
+                         else np.asarray(candidate, dtype=float).ravel())
+            if candidate is None or candidate.size != 6:
+                continue
+            if bounds is not None and not _within(candidate, bounds, margin):
+                continue
+            joints = candidate
+            break
+        if joints is None:
+            print('对准：没有既居中又不超关节限位的位姿，跳过对准', flush=True)
+            return False
+        for _ in range(60):
+            current = np.asarray(robot.state().q, dtype=float)
+            error = joints - current
+            biggest = float(np.max(np.abs(error)))
+            if biggest < 0.005:
+                break
+            chunk = joints if biggest <= 0.1 else current + error * (0.1 / biggest)
+            if bounds is not None and not _within(chunk, bounds, margin):
+                raise CalibrationError('aim chunk would exceed a joint limit')
+            robot.move_j(chunk.tolist(), speed=float(cfg.speed_scale), wait=True,
+                         use_native=bool(cfg.use_native))
+        time.sleep(.3)
+    return True
+
+
+def wait_settled(robot, cfg, minimum_s=None):
+    """Block until the joints stop moving, not for a fixed time.
+
+    ``move_j`` returns when the commanded chunk is dispatched, so the servo is still
+    closing the last millimetres when a fixed sleep expires; capturing then smears the
+    corners by 0.1-0.9 px and biases the solve. Returns True when the arm was quiet for
+    three consecutive samples.
+    """
+    time.sleep(max(0.0, float(cfg.settle_s if minimum_s is None else minimum_s)))
+    tolerance = float(getattr(cfg, 'settle_tol_rad', 2e-4))
+    deadline = time.monotonic() + float(getattr(cfg, 'settle_timeout_s', 4.0))
+    previous, stable = None, 0
+    while time.monotonic() < deadline:
+        state = robot.state()
+        joints = None if state.q is None else np.asarray(state.q, dtype=float)
+        if joints is not None and previous is not None:
+            moved = float(np.max(np.abs(joints - previous)))
+            stable = stable + 1 if moved <= tolerance else 0
+            if stable >= 3:
+                return True
+        previous = joints
+        time.sleep(.02)
+    return False
+
+
+def _move_to(robot, joints, cfg, native):
+    """Drive to one station in bounded chunks, with a timeout scaled to the distance.
+
+    Grid stations can be a radian apart; a single ``move_j`` then runs past its default
+    timeout and reports *move did not settle* although the arm is still on its way.
+    """
+    target = np.asarray(joints, float)
+    speed = max(0.02, float(cfg.speed_scale))
+    for _ in range(60):
+        current = np.asarray(robot.state().q, float)
+        error = target - current
+        biggest = float(np.max(np.abs(error)))
+        chunk = target if biggest <= 0.6 else current + error * (0.6 / biggest)
+        span = float(np.max(np.abs(chunk - current)))
+        if not robot.move_j(chunk.tolist(), speed=speed, wait=True, use_native=native,
+                            timeout=max(6.0, span / speed * 3.0)):
+            return False
+        if float(np.max(np.abs(target - np.asarray(robot.state().q, float)))) <= 0.02:
+            return True
+    return False
 
 
 def _wait_board(camera, detector, timeout=8.0):
@@ -160,10 +498,31 @@ def _legacy_capture(session, cfg):
         return None
 
 
+def _station_source(run):
+    """Fixed plan list or adaptive walker; both hand out one station at a time."""
+    if run.get('walker') is not None:
+        return run['walker'].next
+    stations, cursor = list(run['stations']), 0
+
+    def take():
+        nonlocal cursor
+        while cursor < len(stations):
+            station = stations[cursor]
+            cursor += 1
+            return station
+        return None
+    return take
+
+
 def run_stations(robot, camera, session, cfg, run, need):
-    """Execute stations; returns (views, failure). Robot must already be connected."""
+    """Execute stations; returns (views, failure). Robot must already be connected.
+
+    A sweep hands out stations until ``need`` useful views exist or its attempt budget
+    runs out; only a capture that keeps the board in view re-anchors the walk.
+    """
     views, failure = [], None
-    stations = run['stations']
+    walker = run.get('walker')
+    take = _station_source(run)
     try:
         if not camera.opened:
             camera.open()
@@ -182,18 +541,26 @@ def run_stations(robot, camera, session, cfg, run, need):
             if clamp_width < 0.002:
                 raise CalibrationError('gripper closed fully; nothing is held')
         # Held-object screening assumes the host's joint-linear interpolation.
-        native = cfg.held_object_radius_m <= 0
+        native = bool(cfg.use_native) and cfg.held_object_radius_m <= 0
         if run['start_q'] is not None and not robot.move_j(
                 run['start_q'], speed=.1, wait=True, use_native=native):
             raise CalibrationError('anchor move did not settle')
-        for index, station in enumerate(stations, 1):
-            tag = f'[{index}/{len(stations)}] {station["id"]}'
+        index = 0
+        while len(views) < need:
+            station = take()
+            if station is None:
+                if walker is not None:
+                    print(f'扫描尝试用完（{walker.index}/{walker.budget}），'
+                          f'已有 {len(views)}/{need} 组有效视角', flush=True)
+                break
+            index += 1
+            tag = f'[{len(views) + 1}/{need}] {station["id"]}'
             if getattr(robot, 'protective_stop', lambda: False)():
                 raise CalibrationError('protective stop active')
-            if not robot.move_j(station['q_rad'], speed=float(cfg.speed_scale), wait=True,
-                                use_native=native):
+            if not _move_to(robot, station['q_rad'], cfg, native):
                 raise CalibrationError(f'{station["id"]}: move did not settle')
-            time.sleep(max(0.0, float(cfg.settle_s)))
+            if not wait_settled(robot, cfg):
+                print(f'{tag} 关节未在 {cfg.settle_timeout_s:g}s 内完全静止，仍继续采集', flush=True)
             if clamp_width is not None:
                 slip = abs(float(robot.gripper_width) - clamp_width)
                 if slip > cfg.clamp_slip_m:
@@ -209,8 +576,17 @@ def run_stations(robot, camera, session, cfg, run, need):
                 if run['abort_on_miss']:
                     raise CalibrationError(f'{station["id"]}: board not captured; '
                                            'fixed sequence aborted')
-                print(f'{tag} 未采到（板子未稳定或未检测到），跳过', flush=True)
+                print(f'{tag} 未采到（角点不足或板子不在视野），退回上一个好位姿重试',
+                      flush=True)
                 continue
+            if cfg.board_center_tol_px > 0:
+                uv = np.asarray(view['image_points'], float).mean(axis=0)
+                k = np.asarray(session.camera.intrinsics, float)
+                offset = float(np.hypot(uv[0] - k[0, 2], uv[1] - k[1, 2]))
+                if offset > cfg.board_center_tol_px:
+                    print(f'{tag} 板心偏离画面中心 {offset:.0f} px（上限 '
+                          f'{cfg.board_center_tol_px:.0f}），跳过', flush=True)
+                    continue
             if cfg.quality_protocol:
                 actual = view.get('actual_q_rad')
                 error = (None if actual is None else
@@ -228,6 +604,8 @@ def run_stations(robot, camera, session, cfg, run, need):
             else:
                 print(f'{tag} 有效 {len(views) + 1}/{need}', flush=True)
             views.append(view)
+            if walker is not None and cfg.sweep_reanchor:
+                walker.accept(station['q_rad'])
             if len(views) >= need:
                 break
     except (Exception, KeyboardInterrupt) as exc:
@@ -253,8 +631,31 @@ def run_auto(robot, camera, session, cfg, path, need, envelope=None):
         workspace = getattr(robot, 'workspace', None)
         if workspace is not None:
             workspace.check_feedback(state)
+        if cfg.aim_at_board and not cfg.pose_plan_path:
+            try:
+                if not camera.opened:
+                    camera.open()
+                hint = _extrinsic_hint(cfg, camera)
+                if hint is not None and robot.prepare_motion():
+                    aimed = aim_at_board(robot, camera, session.detector, cfg, hint)
+                    print(f'对准标定板：{"完成" if aimed else "跳过（无外参提示或检不到板）"}',
+                          flush=True)
+                    state = wait_for_feedback(robot)
+            except Exception as exc:  # noqa: BLE001 - aiming is best effort
+                print(f'对准失败，继续扫描：{type(exc).__name__}: {exc}', flush=True)
+        board = None
+        if cfg.aim_grid and not cfg.pose_plan_path:
+            try:
+                hint = _extrinsic_hint(cfg, camera)
+                board = board_in_base(robot, camera, session.detector, hint)
+                if board is not None:
+                    print('板位姿（基座系）mm: '
+                          f'{np.round(np.asarray(board)[:3, 3] * 1000, 1).tolist()}', flush=True)
+            except Exception as exc:  # noqa: BLE001 - gridding is best effort
+                print(f'板位姿获取失败，改用游走：{type(exc).__name__}: {exc}', flush=True)
         run = (plan_stations(robot, camera, cfg, state) if cfg.pose_plan_path
-               else sweep_stations(robot, cfg, state, need, envelope))
+               else sweep_stations(robot, cfg, state, need, envelope,
+                                   board=board, hint=_extrinsic_hint(cfg, camera)))
     except Exception as exc:
         print(f'自动标定预检失败，未运动：{exc}')
         try:
@@ -262,8 +663,13 @@ def run_auto(robot, camera, session, cfg, path, need, envelope=None):
         except Exception:
             pass
         return 2
-    print(f'自动标定（{run["source"]}）：{len(run["stations"])} 个位姿，速度 '
-          f'{cfg.speed_scale:g}，每处停 {cfg.settle_s:g}s；目标 ≥{need} 组', flush=True)
+    if run.get('walker') is not None:
+        print(f'自动标定（自适应扫描）：速度 {cfg.speed_scale:g}，步长 '
+              f'{run["walker"].step:.2f} rad，最多 {run["walker"].budget} 次尝试，'
+              f'每处停 {cfg.settle_s:g}s；目标 ≥{need} 组', flush=True)
+    else:
+        print(f'自动标定（{run["source"]}）：{len(run["stations"])} 个位姿，速度 '
+              f'{cfg.speed_scale:g}，每处停 {cfg.settle_s:g}s；目标 ≥{need} 组', flush=True)
     try:
         views, failure = run_stations(robot, camera, session, cfg, run, need)
     finally:
@@ -284,6 +690,7 @@ def run_auto(robot, camera, session, cfg, path, need, envelope=None):
         source=run['source'], stations=len(run['stations']), captured=len(views),
         failure=failure, rejected=run.get('rejected'), frames_per_pose=cfg.frames_per_pose,
         settle_s=cfg.settle_s, board_jitter_px=cfg.board_jitter_px,
+        sweep=run['walker'].summary() if run.get('walker') is not None else None,
         held_object_radius_m=cfg.held_object_radius_m,
         held_object_drop_m=cfg.held_object_drop_m, clamp_force_n=cfg.clamp_force_n,
         plan_id=run['plan']['plan_id'] if 'plan' in run else None,

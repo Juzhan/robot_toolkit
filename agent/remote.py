@@ -1,0 +1,282 @@
+"""Serve one Station over HTTP, and use a served Station from another machine.
+
+The robot machine runs ``python -m robot_toolkit.agent.remote serve <task> --execute``;
+any agent framework then swaps ``Station`` for ``RemoteStation(url)`` and keeps
+the same calls (``read``, ``capture``, ``move_pose``, ``hold``, ``stop`` ...).
+Every call needs the bearer token. ``stop``, ``read`` and ``capture`` are answered
+while a move is running; motion calls run one at a time.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import os
+import secrets
+import signal
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+from ..agent_rpc.client import RpcError, make_client, wait_for_ready
+from ..agent_rpc.server import RpcServer
+from ..config import build_dataclass
+from ..errors import RobotUnavailable, SafetyViolation
+from .options import AgentOptions
+from .station import Receipt, Rejected, Station, StationFrame, StationState
+
+DEFAULT_PORT = 8770
+TOKEN_ENV = 'ROBOT_STATION_TOKEN'
+URL_ENV = 'ROBOT_STATION_URL'
+DEFAULT_TOKEN_FILE = Path.home() / '.config' / 'robot_toolkit' / 'station.token'
+_ERRORS = {'Rejected': Rejected, 'RobotUnavailable': RobotUnavailable, 'SafetyViolation': SafetyViolation}
+
+
+def remote_url(explicit: str | None = None) -> str | None:
+    """The station URL from an option or ``ROBOT_STATION_URL``; a bind address is retargeted."""
+    url = (explicit or os.environ.get(URL_ENV, '')).strip()
+    if not url:
+        return None
+    for bind in ('0.0.0.0', '[::]'):
+        if f'://{bind}' in url or url.startswith(f'{bind}:'):
+            url = url.replace(bind, '127.0.0.1')
+    return url
+
+
+# ----------------------------------------------------------------------- server
+def _wire_frame(frame: StationFrame) -> dict:
+    """Depth travels as uint16 millimetres: half the bytes, the camera's own resolution."""
+    data = dataclasses.asdict(frame)
+    if frame.depth_m is not None:
+        data['depth_m'] = None
+        data['depth_mm'] = np.clip(np.nan_to_num(frame.depth_m) * 1000.0 + 0.5, 0, 65535).astype(np.uint16)
+    return data
+
+
+def build_server(station: Station, token: str) -> RpcServer:
+    if not token:
+        raise ValueError('a station server needs a token')
+    server = RpcServer(token=token)
+    motion = {'move_pose': station.move_pose, 'move_joints': station.move_joints,
+              'hold': station.hold, 'clear_block': station.clear_block,
+              'preview_pose': station.preview_pose, 'prepare': station.prepare,
+              'move_path': station.move_path,
+              'freedrive': station.freedrive}
+    for name, handler in motion.items():
+        server.register('station.' + name, handler)
+    reads = {
+        'describe': station.describe, 'read': station.read, 'tcp_pose': station.tcp_pose,
+        'workspace_bounds': station.workspace_bounds, 'stop': station.stop,
+        'stationary': station.stationary,
+        'options': lambda: dataclasses.asdict(station.options),
+        'status': lambda: {'execute': station.execute, 'blocked': station.blocked,
+                           'physical': station.physical},
+        'joint_limits': station.joint_limits, 'control_pose': station.control_pose,
+        'solve': station.solve, 'check_joint_path': station.check_joint_path,
+        'capture': lambda names=None: {name: _wire_frame(frame)
+                                       for name, frame in station.capture(names).items()},
+        'capture_fresh': lambda names=None, timeout_s=3.0, warmup=0: {
+            name: _wire_frame(frame) for name, frame in station.capture_fresh(
+                names, timeout_s=timeout_s, warmup=warmup).items()},
+        'stereo_pair': station.stereo_pair,
+    }
+    for name, handler in reads.items():
+        server.register('station.' + name, handler, readonly=name != 'stop', unlocked=True)
+    return server
+
+
+def _token(path: Path) -> str:
+    token = os.environ.get(TOKEN_ENV, '').strip()
+    if token:
+        return token
+    if path.is_file():
+        return path.read_text().strip()
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    token = secrets.token_urlsafe(32)
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, 'w') as stream:
+        stream.write(token + '\n')
+    return token
+
+
+def serve(argv=None) -> int:
+    parser = argparse.ArgumentParser(description='Serve one robot_toolkit station over HTTP')
+    parser.add_argument('task', help='task config name or path, e.g. piper_agent')
+    parser.add_argument('--execute', action='store_true', help='allow motion (default: observe only)')
+    parser.add_argument('--mock', action='store_true')
+    parser.add_argument('--host', default='127.0.0.1',
+                        help='bind address; 0.0.0.0 exposes the arm to the network')
+    parser.add_argument('--port', type=int, default=DEFAULT_PORT)
+    parser.add_argument('--token-file', type=Path, default=DEFAULT_TOKEN_FILE,
+                        help=f'used when {TOKEN_ENV} is unset; created if missing')
+    args = parser.parse_args(argv)
+    token = _token(args.token_file)
+    station = Station.from_task(args.task, mock=args.mock).open(execute=args.execute)
+    server = build_server(station, token)
+
+    def interrupt(signum, frame):
+        station.stop()
+        server.stop()
+
+    signal.signal(signal.SIGTERM, interrupt)
+    print(f'station {args.task}: execute={args.execute} mock={args.mock}; token from '
+          f'{TOKEN_ENV if os.environ.get(TOKEN_ENV) else args.token_file}', flush=True)
+    try:
+        server.serve(args.host, args.port)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try:
+            station.stop()
+        finally:
+            station.close()
+    return 0
+
+
+# ----------------------------------------------------------------------- client
+class _Cameras:
+    def __init__(self, names):
+        self.names = tuple(names)
+
+    def __len__(self):
+        return len(self.names)
+
+
+class RemoteStation:
+    """The ``Station`` calls over HTTP; hardware stays owned by the serving process."""
+
+    def __init__(self, url: str, token: str | None = None, *, timeout_s: float = 120.0,
+                 token_file: Path = DEFAULT_TOKEN_FILE):
+        if token is None:
+            token = os.environ.get(TOKEN_ENV, '').strip() or (
+                Path(token_file).read_text().strip() if Path(token_file).is_file() else None)
+        if not token:
+            raise ValueError(f'set {TOKEN_ENV} or pass token= for {url}')
+        self.url = url
+        self._client = make_client(url, timeout_s=timeout_s, token=token)
+        wait_for_ready(self._client, timeout_s=10.0)
+        self.info = self._call('describe')
+        self.options = build_dataclass(AgentOptions, self._call('options'))
+        self.T_world_base = np.asarray(self.options.T_world_base, float)
+        self.T_tcp_control = np.asarray(self.options.T_tcp_control, float)
+        self.cameras = _Cameras(camera['name'] for camera in self.info['cameras'])
+        self.physical = bool(self.info['physical'])
+
+    def _call(self, name, *args, **kwargs):
+        try:
+            return self._client.call('station.' + name, args=args, kwargs=kwargs)
+        except RpcError as error:
+            kind = _ERRORS.get(error.error_type or '')
+            if kind is not None:
+                raise kind(error.message) from error
+            raise
+
+    @staticmethod
+    def _state(data) -> StationState | None:
+        return None if data is None else StationState(**data)
+
+    def _receipt(self, data) -> Receipt:
+        return Receipt(**{**data, 'state': self._state(data['state'])})
+
+    # Station surface
+    def open(self, *, execute: bool = False) -> 'RemoteStation':
+        if execute and not self._call('status')['execute']:
+            raise RobotUnavailable(f'{self.url} serves this station read-only; restart it with --execute')
+        return self
+
+    def close(self) -> None:
+        self._client.close()
+
+    @property
+    def execute(self) -> bool:
+        return bool(self._call('status')['execute'])
+
+    @property
+    def blocked(self):
+        return self._call('status')['blocked']
+
+    def describe(self) -> dict:
+        return self._call('describe')
+
+    def workspace_bounds(self):
+        return self._call('workspace_bounds')
+
+    def read(self) -> StationState:
+        return self._state(self._call('read'))
+
+    def stationary(self) -> bool | None:
+        return self._call('stationary')
+
+    def tcp_pose(self) -> np.ndarray:
+        return np.asarray(self._call('tcp_pose'), float)
+
+    def capture(self, names=None) -> dict[str, StationFrame]:
+        return self._frames(self._call('capture', names=None if names is None else list(names)))
+
+    def stereo_pair(self, name: str = 'wrist_camera') -> dict:
+        return self._call('stereo_pair', name)
+
+    def freedrive(self, enabled: bool) -> dict:
+        return self._call('freedrive', bool(enabled))
+
+    @staticmethod
+    def _frames(data) -> dict[str, StationFrame]:
+        frames = {}
+        for name, row in data.items():
+            row = dict(row)
+            depth = row.pop('depth_mm', None)
+            if depth is not None:
+                row['depth_m'] = np.asarray(depth, np.float32) * np.float32(0.001)
+            frames[name] = StationFrame(**row)
+        return frames
+
+    def capture_fresh(self, names=None, *, timeout_s: float = 3.0,
+                      warmup: int = 0) -> dict[str, StationFrame]:
+        """Wait on the station for frames newer than now; only the returned one is processed."""
+        return self._frames(self._call('capture_fresh', None if names is None else list(names),
+                                       timeout_s=float(timeout_s), warmup=int(warmup)))
+
+    def preview_pose(self, T_world_control) -> dict:
+        return self._call('preview_pose', np.asarray(T_world_control, float))
+
+    def prepare(self) -> bool:
+        return bool(self._call('prepare'))
+
+    def joint_limits(self) -> dict:
+        return self._call('joint_limits')
+
+    def control_pose(self, joints) -> np.ndarray:
+        return np.asarray(self._call('control_pose', np.asarray(joints, float)), float)
+
+    def solve(self, T_world_control, seed=None) -> np.ndarray:
+        return np.asarray(self._call('solve', np.asarray(T_world_control, float),
+                                     seed=None if seed is None else np.asarray(seed, float)), float)
+
+    def check_joint_path(self, path) -> dict:
+        return self._call('check_joint_path', [np.asarray(joints, float) for joints in path])
+
+    def move_path(self, waypoints) -> dict:
+        return self._call('move_path', np.asarray(waypoints, float))
+
+    def move_pose(self, T_world_control, gripper: float | None = None) -> Receipt:
+        return self._receipt(self._call('move_pose', np.asarray(T_world_control, float), gripper=gripper))
+
+    def move_joints(self, joints, gripper: float | None = None) -> Receipt:
+        return self._receipt(self._call('move_joints', np.asarray(joints, float), gripper=gripper))
+
+    def hold(self, gripper: float | None = None) -> Receipt:
+        return self._receipt(self._call('hold', gripper=gripper))
+
+    def stop(self) -> dict:
+        return self._call('stop')
+
+    def clear_block(self) -> None:
+        self._call('clear_block')
+
+
+if __name__ == '__main__':
+    if len(sys.argv) > 1 and sys.argv[1] == 'serve':
+        sys.exit(serve(sys.argv[2:]))
+    sys.exit('usage: python -m robot_toolkit.agent.remote serve <task> [--execute] [--host H] [--port P]')

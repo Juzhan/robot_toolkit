@@ -39,7 +39,7 @@ def test_status_and_description_are_uniform_read_only(kind):
     assert description['units']['q'] == 'rad'
     assert description['capabilities']['servo_j_kind'] == 'simulation'
     assert description['capabilities']['servo_j_timing'] == 'simulation_step'
-    assert description['safety']['velocity_semantics'] == 'generic_servo_target_to_feedback_lead'
+    assert description['safety']['velocity_semantics'] == 'servo_command_to_previous_command'
     assert status['state']['q'] == before.tolist()
     assert status['state']['sources']['q'] == 'simulation'
     assert status['state']['protective_stop'] is None

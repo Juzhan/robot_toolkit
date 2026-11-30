@@ -32,11 +32,16 @@ def main():
         parser.error('anchor robot does not match task')
     try:
         robot.connect_read_only()
+        q_bounds = None
+        if cfg.get('safety_path'):
+            from ..safety.envelope import SafetyEnvelope
+            envelope = SafetyEnvelope.load(cfg['safety_path'])
+            q_bounds = (envelope.q_lower, envelope.q_upper)
         plan = generate(state, anchor_doc['q_rad'], robot.forward_kinematics,
                         robot.guard.limits, robot.workspace,
                         count=cfg['min_samples'], verify_count=cfg['verify_samples'],
                         candidate_count=args.candidates, delta_rad=cfg['pose_delta_rad'],
-                        clearance_m=cfg.get('path_clearance_m', .01))
+                        clearance_m=cfg.get('path_clearance_m', .01), q_bounds=q_bounds)
     finally:
         robot.disconnect()
     out.mkdir(parents=True)

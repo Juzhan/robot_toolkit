@@ -36,7 +36,7 @@ class Robot:
             return self.width + 0.01
         return self.width
 
-    def move_j(self, q, speed=None, wait=True, use_native=True):
+    def move_j(self, q, speed=None, wait=True, use_native=True, timeout=None):
         self.moves.append((list(q), use_native))
         self.q = np.asarray(q, float)
         return True
@@ -145,3 +145,27 @@ def test_sweep_poses_reproducible_and_keep_base_yaw():
     cfg = options(pose_count=5, pose_delta_rad=.3, pose_seed=7)
     a, b = auto.sweep_poses([0.1, 0.2, 0.3], cfg), auto.sweep_poses([0.1, 0.2, 0.3], cfg)
     assert a == b and len(a) == 5 and all(p[0] == 0.1 for p in a)
+
+
+def test_walker_steps_from_the_last_good_pose_and_stays_in_limits():
+    import numpy as np
+    cfg = options(pose_count=40, pose_delta_rad=.4, pose_seed=3, sweep_step_rad=.12,
+                  sweep_joint_weights=[0., .25, .25, 1., 1., 1.])
+    start = [0.2, 1.0, -1.4, 1.5, 0.1, 0.0]          # j4 already near its 1.5533 limit
+    bounds = (np.array([-2.6, 0., -2.96, -1.5533, -1.5533, -2.96]),
+              np.array([2.6, 3.14, 0., 1.5533, 1.5533, 2.96]))
+    walker = auto.SweepWalker(start, cfg, bounds)
+    first = walker.next()
+    assert np.max(np.abs(np.asarray(first['q_rad']) - start)) <= .12 + 1e-9
+    assert first['q_rad'][0] == start[0]              # base yaw is kept
+    walker.accept(first['q_rad'])
+    second = walker.next()
+    assert np.max(np.abs(np.asarray(second['q_rad']) - first['q_rad'])) <= .12 + 1e-9
+    poses = [first['q_rad'], second['q_rad']]
+    while (station := walker.next()) is not None:
+        poses.append(station['q_rad'])
+    arr = np.asarray(poses)
+    assert walker.exhausted and len(poses) == cfg.pose_count
+    assert np.all(arr >= bounds[0] + cfg.sweep_joint_margin_rad - 1e-9)
+    assert np.all(arr <= bounds[1] - cfg.sweep_joint_margin_rad + 1e-9)
+    assert np.all(np.abs(arr[:, 1:3] - np.asarray(start)[1:3]) <= .1 + 1e-9)

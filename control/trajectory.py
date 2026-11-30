@@ -56,6 +56,31 @@ def min_jerk(start, goal, dt: float, speed: float, accel: float | None = None) -
     return start + (goal - start) * blend[:, None]
 
 
+def time_path(knots, dt: float, speed: float, accel: float | None = None) -> np.ndarray:
+    """Samples every ``dt`` along joint waypoints, starting and ending at rest.
+
+    The waypoints are followed in order with one min-jerk time scaling over their
+    arc length, so no joint exceeds ``speed`` (and ``accel`` on smooth paths).
+    Two waypoints give exactly :func:`min_jerk`.
+    """
+    knots = np.asarray(knots, dtype=float)
+    if knots.ndim != 2 or len(knots) == 0 or not np.all(np.isfinite(knots)):
+        raise ValueError('waypoints must be a finite K x dof array')
+    if speed <= 0 or (accel is not None and accel <= 0):
+        raise ValueError('speed and accel must be positive')
+    arc = np.concatenate([[0.0], np.cumsum(np.max(np.abs(np.diff(knots, axis=0)), axis=1))])
+    length = float(arc[-1])
+    if length < 1e-9:
+        return knots[-1:].copy()
+    duration = _MIN_JERK_VELOCITY * length / speed
+    if accel is not None:
+        duration = max(duration, math.sqrt(_MIN_JERK_ACCELERATION * length / accel))
+    steps = max(1, int(math.ceil(duration / dt)))
+    s = np.arange(steps + 1) / steps
+    u = length * s ** 3 * (10.0 - 15.0 * s + 6.0 * s * s)
+    return np.stack([np.interp(u, arc, knots[:, j]) for j in range(knots.shape[1])], axis=1)
+
+
 def _natural_spline(knots: np.ndarray):
     """C2 cubic spline through ``knots`` at u = 0, 1, ..., K-1 (zero end curvature).
 

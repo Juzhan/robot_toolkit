@@ -132,3 +132,17 @@ def test_servo_stream_rejects_virtual_time_and_stale_state_on_hardware():
     stream._began += 0.01  # the robot clock has not moved since
     with pytest.raises(StreamAbort, match='stale_robot_state'):
         stream.measure()
+
+
+def test_time_path_matches_min_jerk_and_keeps_peaks():
+    from robot_toolkit.control.trajectory import min_jerk, time_path
+
+    start, goal = np.zeros(3), np.array([0.6, -0.2, 0.1])
+    np.testing.assert_allclose(time_path([start, goal], 0.01, 1.0, 2.0),
+                               min_jerk(start, goal, 0.01, 1.0, 2.0))
+    knots = np.stack([np.array([np.sin(a), np.cos(a) - 1.0]) * 0.5
+                      for a in np.linspace(0.0, 1.5, 40)])
+    path = time_path(knots, 0.01, 0.8)
+    np.testing.assert_allclose(path[0], knots[0])
+    np.testing.assert_allclose(path[-1], knots[-1])
+    assert float(np.max(np.abs(np.diff(path, axis=0)))) / 0.01 <= 0.8 + 1e-6

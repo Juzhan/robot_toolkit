@@ -17,6 +17,7 @@ from robot_toolkit.errors import ConnectionFailed, NotSupported
 from robot_toolkit.runtime.profiles import build_gripper, build_robot
 from robot_toolkit.robot import (AgxPiperConfig, AgxPiperRobot, SafeRobot,
                                  scan_piper_can, set_piper_linkage)
+from robot_toolkit.robot.base import RobotBackend
 
 
 class _Message:
@@ -206,12 +207,12 @@ def test_real_backend_with_fake_sdk(monkeypatch):
     assert status['state']['sources']['extra.enabled'] == 'cached_command_state'
     assert robot.connected and robot._enabled
     assert robot.servo_j([0.05] * 6, 0.01)
-    assert robot.servo_j([0.06] * 6, 0.01)
-    assert robot.move_j([0.2] * 6, wait=True, rate_hz=200)
+    assert _FakeFactory.arm.speed == 100
+    assert robot.move_j([0.2] * 6, wait=True, rate_hz=200, use_native=True)
+    assert _FakeFactory.arm.speed == robot.config.speed_percent
     assert _FakeFactory.arm.commands[-1] == pytest.approx([0.2] * 6)
     assert _FakeFactory.arm.auto_motion_mode is False
     assert _FakeFactory.arm.motion_mode == 'j'
-    assert _FakeFactory.arm.motion_mode_calls == 1
     assert robot.move_gripper(0.03, wait=True)
     assert robot.gripper_width == pytest.approx(0.03, abs=1e-3)
     target_rotvec = [0.1, 0.5, -0.2]
@@ -240,18 +241,39 @@ def test_safe_robot_uses_native_joint_planner(monkeypatch):
     safe = SafeRobot(robot, guard)
     try:
         before = len(arm.commands)
-        assert safe.move_j([0.2] * 6, speed=0.2, wait=True, timeout=1.0)
+        assert safe.move_j([0.2] * 6, speed=0.2, wait=True, timeout=1.0, use_native=True)
         assert len(arm.commands) == before + 1
         assert arm.commands[-1] == pytest.approx([0.2] * 6)
-        assert arm.speed == 20
+        assert arm.speed == 6
         def unexpected_wait(*args, **kwargs):
             pytest.fail('platform must monitor without the backend wait loop')
         monkeypatch.setattr(robot, 'wait_until_settled', unexpected_wait)
-        result = with_reports(RobotPlatform(safe)).move_j([0.1] * 6, speed=0.2, timeout=1.0)
+        result = with_reports(RobotPlatform(safe)).move_j([0.1] * 6, speed=0.2, timeout=1.0,
+                                                          use_native=True)
         assert result['ok'] and result['reason'] == 'reached'
         assert result['joint_error_rad'] == pytest.approx(0.0)
         assert result['monitoring']['mode'] == 'platform'
         assert len(arm.commands) == before + 2
+    finally:
+        safe.disconnect()
+
+
+def test_piper_defaults_to_host_streaming_and_floors_native_speed(monkeypatch):
+    monkeypatch.setitem(sys.modules, 'pyAgxArm', _fake_sdk())
+    arm = _FakeArm()
+    _FakeFactory.arm = arm
+    robot = AgxPiperRobot(AgxPiperConfig(model='piper_x', firmware='default',
+                                         enable_on_connect=True), mock=False)
+    robot.connect()
+    safe = SafeRobot(robot, SafetyGuard(JointLimits([-3.0] * 6, [3.0] * 6, 1.0)))
+    streamed = []
+    monkeypatch.setattr(RobotBackend, 'move_j',
+                        lambda self, joints, **kwargs: streamed.append(list(joints)) or True)
+    try:
+        assert safe.move_j([0.2] * 6, speed=0.2, wait=True, timeout=1.0)
+        assert streamed == [pytest.approx([0.2] * 6)]
+        robot._set_native_speed_from_rad_s(0.01)
+        assert arm.speed == 5
     finally:
         safe.disconnect()
 
@@ -299,7 +321,8 @@ def test_read_only_upgrade_prepares_joint_stream_without_a_pose_command(monkeypa
         for _ in range(3):
             assert robot.servo_j(arm.q, .01)
         assert len(arm.commands) == 3
-        assert arm.motion_mode_calls == 1
+        assert arm.speed == 100
+        assert arm.motion_mode_calls == 2
     finally:
         robot.disconnect()
 

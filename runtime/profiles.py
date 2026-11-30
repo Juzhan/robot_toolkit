@@ -151,7 +151,10 @@ def build_camera(kind: str = 'mock', name: str = 'camera', width: int = 640,
     if kind == 'realsense':
         serial = str(options.pop('serial', ''))
         return RealSenseCamera(name=name, serial=serial, width=width, height=height,
-                               fps=fps, depth=depth)
+                               fps=fps, depth=depth,
+                               infrared=bool(options.pop('infrared', False)),
+                               exposure_ms=options.pop('exposure_ms', None),
+                               gain=options.pop('gain', None))
     raise ConfigurationError(f'unknown camera kind {kind!r}')
 
 
