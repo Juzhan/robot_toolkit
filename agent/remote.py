@@ -62,7 +62,6 @@ def build_server(station: Station, token: str) -> RpcServer:
     motion = {'move_pose': station.move_pose, 'move_joints': station.move_joints,
               'hold': station.hold, 'clear_block': station.clear_block,
               'preview_pose': station.preview_pose, 'prepare': station.prepare,
-              'move_path': station.move_path,
               'freedrive': station.freedrive}
     for name, handler in motion.items():
         server.register('station.' + name, handler)
@@ -256,9 +255,6 @@ class RemoteStation:
 
     def check_joint_path(self, path) -> dict:
         return self._call('check_joint_path', [np.asarray(joints, float) for joints in path])
-
-    def move_path(self, waypoints) -> dict:
-        return self._call('move_path', np.asarray(waypoints, float))
 
     def move_pose(self, T_world_control, gripper: float | None = None) -> Receipt:
         return self._receipt(self._call('move_pose', np.asarray(T_world_control, float), gripper=gripper))

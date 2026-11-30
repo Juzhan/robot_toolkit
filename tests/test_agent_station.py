@@ -73,17 +73,15 @@ def test_capture_applies_world_base_and_keeps_uncalibrated_views_unclaimed():
 
 def test_unknown_outcome_blocks_motion_until_operator_clears(monkeypatch):
     station = _station()
-    real = station.platform.move_j
+    real = station._stream
 
-    def timed_out(joints, **kwargs):
-        record = real(station.read().q, **kwargs)
-        record.details.update(ok=False, reason='timeout', command_ok=True)
-        return record
+    def timed_out(path):
+        return {**real(path[:1]), 'ok': False, 'reason': 'timeout', 'servo_commands': 5}
 
-    monkeypatch.setattr(station.platform, 'move_j', timed_out)
+    monkeypatch.setattr(station, '_stream', timed_out)
     receipt = station.move_pose(_shifted(station.read().T_world_control, 0.01))
     assert receipt.outcome == 'unknown' and receipt.requires_operator and not receipt.accepted
-    monkeypatch.setattr(station.platform, 'move_j', real)
+    monkeypatch.setattr(station, '_stream', real)
     refused = station.move_pose(_shifted(station.read().T_world_control, 0.01))
     assert refused.outcome == 'none' and refused.requires_operator and refused.reason == 'operator_recovery_required'
     station.clear_block()

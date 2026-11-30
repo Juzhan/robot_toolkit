@@ -53,18 +53,16 @@ def test_refusals_keep_their_type_and_wrong_token_is_refused(served, monkeypatch
 
 def test_stop_interrupts_a_move_in_progress(served, monkeypatch):
     station, remote, _ = served
-    real = station.platform.move_j
+    real = station._stream
 
-    def slow(joints, **kwargs):
-        abort = kwargs['abort_event']
+    def slow(path):
+        result = real(path[:1])
         deadline = time.monotonic() + 5.0
-        while not abort.is_set() and time.monotonic() < deadline:
+        while not station._abort.is_set() and time.monotonic() < deadline:
             time.sleep(0.01)
-        record = real(station.read().q, **{**kwargs, 'abort_event': None})
-        record.details.update(ok=False, reason='aborted', command_ok=True)
-        return record
+        return {**result, 'ok': False, 'reason': 'aborted', 'servo_commands': 5}
 
-    monkeypatch.setattr(station.platform, 'move_j', slow)
+    monkeypatch.setattr(station, '_stream', slow)
     target = remote.read().T_world_control.copy()
     target[0, 3] += 0.02
     result = {}
@@ -106,8 +104,8 @@ def test_planning_primitives_work_over_http(served):
     solved = remote.solve(pose, seed=q)
     np.testing.assert_allclose(solved, q, atol=1e-6)
     assert remote.check_joint_path([q, solved])['samples'] == 2
-    result = remote.move_path(np.stack([q + 0.01, q + 0.02]))
-    assert result['ok'] is True
+    receipt = remote.move_joints(np.stack([q + 0.01, q + 0.02]))
+    assert receipt.accepted
     np.testing.assert_allclose(remote.read().q, q + 0.02, atol=0.02)
     receipt = remote.move_joints(solved)
     assert receipt.accepted

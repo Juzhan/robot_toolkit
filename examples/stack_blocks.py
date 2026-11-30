@@ -120,9 +120,9 @@ def move(station, target, args, *, straight):
     check(station, [start_q, *waypoints], args.floor_z)
     if not args.yes:
         return
-    result = station.move_path(np.stack(waypoints))
-    if not result.get('ok'):
-        raise Refused(f"move stopped: {result.get('reason')} {result.get('error') or ''}")
+    receipt = station.move_joints(np.stack(waypoints))
+    if not receipt.accepted:
+        raise Refused(f"move stopped: {receipt.reason} {receipt.diagnostics.get('execution', {}).get('error') or ''}")
     args.motion_s += time.monotonic() - began
 
 

@@ -23,9 +23,6 @@ from ..errors import ConfigurationError, NotSupported, RobotUnavailable
 from ..runtime.robot_platform import RobotPlatform
 from .options import AgentOptions
 
-# Platform reasons that mean nothing was sent to the arm.
-_NOT_SENT = {'not_ready', 'disconnected', 'feedback_unavailable', 'busy',
-             'invalid_argument', 'unsupported', 'safety_rejected'}
 # IK is followed along the straight line in samples this fine; a larger joint change
 # between neighbouring samples means the solver switched branch.
 _LINE_SAMPLE_M, _LINE_SAMPLE_RAD, _IK_BRANCH_JUMP_RAD = 0.01, 0.05, 0.3
@@ -473,14 +470,15 @@ class Station:
             diagnostics['stillness'] = self.last_stillness
         return Receipt(accepted, outcome, stop, operator, reason, state, diagnostics)
 
-    def _joint_target(self, T_world_control, state: StationState) -> np.ndarray:
-        """IK followed along the straight line, so the goal stays on the current branch."""
+    def _line(self, T_world_control, state: StationState) -> np.ndarray:
+        """Joint waypoints along the straight line to the target, all on the current IK branch."""
         T = _matrix(T_world_control, 'target')
         start = state.T_world_control
         dp, angle = pose_error(matrix_to_pose(start), matrix_to_pose(T))
         samples = max(1, int(np.ceil(max(dp / _LINE_SAMPLE_M, angle / _LINE_SAMPLE_RAD))))
         turn = matrix_to_rotvec(T[:3, :3] @ start[:3, :3].T)
         joints = np.asarray(state.q, float)
+        waypoints = []
         for index in range(1, samples + 1):
             s = index / samples
             step = np.eye(4)
@@ -493,31 +491,37 @@ class Station:
             if float(np.max(np.abs(solved - joints))) > _IK_BRANCH_JUMP_RAD:
                 raise Rejected(f'inverse kinematics switches branch {s:.0%} of the way to the target')
             joints = solved
-        return joints
+            waypoints.append(solved)
+        return np.stack(waypoints)
 
-    def _run(self, joints, state: StationState, gripper, target_pose=None) -> Receipt:
-        joints = np.asarray(joints, float)
-        if joints.shape != state.q.shape or not np.all(np.isfinite(joints)):
-            raise Rejected(f'joint target must contain {state.q.size} finite values')
-        jump = float(np.max(np.abs(joints - state.q)))
+    def _run(self, waypoints, state: StationState, gripper, target_pose=None) -> Receipt:
+        """The one motion path: joint waypoints, timed by the station profile, streamed."""
+        from ..control.trajectory import time_path
+
+        waypoints = np.asarray(waypoints, float)
+        if waypoints.size % state.q.size or not np.all(np.isfinite(waypoints)):
+            raise Rejected(f'joint waypoints must be finite rows of {state.q.size} values')
+        waypoints = waypoints.reshape(-1, state.q.size)
         if gripper is not None and not 0.0 <= float(gripper) <= 1.0:
             raise Rejected('gripper opening must be in [0, 1]')
+        path = time_path(np.vstack([state.q, waypoints]), _DT, self.speed, self.accel)
+        if len(path) > 1:
+            self.check_joint_path(path)
         self._prepare()
-        diagnostics = {'joint_jump_rad': jump}
-        if jump > 1e-6:
-            self._abort.clear()
-            record = self.platform.move_j(joints, joint_tolerance=self.options.joint_tolerance_rad,
-                                          timeout=self.options.move_timeout_s, abort_event=self._abort,
-                                          speed=self.speed, accel=self.accel, use_native=False,
-                                          rate_hz=1.0 / _DT)
-            report = record.to_report()
-            diagnostics['execution'] = report
-            if not record.ok:
-                sent = report.get('command_ok') is not None or report['reason'] not in _NOT_SENT
-                outcome = ('none' if not sent else
-                           'partial' if report['reason'] in ('tolerance_not_met', 'aborted')
-                           else 'unknown')
-                return self._receipt(False, outcome, report['reason'], stop=self.stationary(), **diagnostics)
+        diagnostics = {}
+        if len(path) > 1:
+            diagnostics['joint_jump_rad'] = float(np.max(np.abs(path[-1] - state.q)))
+            try:
+                result = self._stream(path)
+            except Exception as exc:
+                return self._receipt(False, 'unknown', 'stream_error', stop=self.stationary(),
+                                     error=f'{type(exc).__name__}: {exc}', **diagnostics)
+            diagnostics['execution'] = result
+            if not result.get('ok'):
+                outcome = ('none' if not result.get('servo_commands') else
+                           'partial' if result.get('reason') == 'aborted' else 'unknown')
+                return self._receipt(False, outcome, result.get('reason') or 'stream_failed',
+                                     stop=self.stationary(), **diagnostics)
         if gripper is not None:
             try:
                 diagnostics['gripper'] = self._command_gripper(float(gripper))
@@ -532,6 +536,15 @@ class Station:
             if dp > self.options.position_tolerance_m or angle > self.options.rotation_tolerance_rad:
                 return self._receipt(False, 'partial', 'tolerance_not_met', stop=stop, **diagnostics)
         return self._receipt(True, 'completed', 'completed', stop=stop, **diagnostics)
+
+    def _stream(self, path) -> dict:
+        from ..control.trajectory import run_trajectory
+
+        self._abort.clear()
+        return run_trajectory(self.robot, path, _DT, wait=True, abort_event=self._abort,
+                              tolerance=self.options.joint_tolerance_rad,
+                              timeout=len(path) * _DT + self.options.move_timeout_s,
+                              stream_limits=getattr(self.robot, 'stream_limits', None)).as_dict()
 
     def _command_gripper(self, opening) -> dict:
         if self.gripper is None:
@@ -553,14 +566,9 @@ class Station:
         real command would be refused; works on a read-only connection.
         """
         state = self.read()
-        joints = self._joint_target(_matrix(T_world_control, 'target'), state)
-        jump = float(np.max(np.abs(joints - state.q)))
-        guard = getattr(self.robot, 'guard', None)
-        if guard is not None and guard.limits.violates(joints):
-            raise Rejected('target violates hardware joint limits')
-        if hasattr(self.robot, 'check_workspace_path'):
-            self.robot.check_workspace_path(state.q, joints)
-        return {'joints': joints, 'joint_jump_rad': jump}
+        waypoints = self._line(_matrix(T_world_control, 'target'), state)
+        self.check_joint_path([state.q, *waypoints])
+        return {'joints': waypoints[-1], 'joint_jump_rad': float(np.max(np.abs(waypoints[-1] - state.q)))}
 
     # --------------------------------------------------- planning primitives
     # Motion planners run on either a local or a served station through these.
@@ -619,29 +627,15 @@ class Station:
                     self.robot.check_workspace_path(path[max(0, index - 10)], path[index])
         return {'samples': len(path)}
 
-    def move_path(self, waypoints) -> dict:
-        """Follow joint waypoints from the current joints, timed by the station profile.
+    def move_joints(self, joints, gripper: float | None = None) -> Receipt:
+        """Move through one joint target or a sequence of them, timed by the station profile.
 
-        The caller gives geometry only (e.g. IK along a straight line); the station
-        owns the timing, so every path runs at the same speed and acceleration.
+        ``move_pose`` hands this path the IK samples of a straight line; ``hold`` an empty one.
         """
-        from ..control.trajectory import run_trajectory, time_path
-
         refusal = self._admit()
         if refusal is not None:
-            return {'ok': False, 'reason': refusal.reason}
-        state = self.read()
-        waypoints = np.atleast_2d(np.asarray(waypoints, float))
-        if waypoints.shape[1] != state.q.size:
-            raise Rejected(f'waypoints must have {state.q.size} joints')
-        path = time_path(np.vstack([state.q, waypoints]), _DT, self.speed, self.accel)
-        self.check_joint_path(path)
-        self._prepare()
-        self._abort.clear()
-        result = run_trajectory(self.robot, path, _DT, wait=True, abort_event=self._abort,
-                                timeout=len(path) * _DT + self.options.move_timeout_s,
-                                stream_limits=getattr(self.robot, 'stream_limits', None))
-        return result.as_dict()
+            return refusal
+        return self._run(joints, self.read(), gripper)
 
     def move_pose(self, T_world_control, gripper: float | None = None) -> Receipt:
         refusal = self._admit()
@@ -649,21 +643,10 @@ class Station:
             return refusal
         state = self.read()
         target = _matrix(T_world_control, 'target')
-        return self._run(self._joint_target(target, state), state, gripper, target_pose=target)
-
-    def move_joints(self, joints, gripper: float | None = None) -> Receipt:
-        refusal = self._admit()
-        if refusal is not None:
-            return refusal
-        state = self.read()
-        return self._run(joints, state, gripper)
+        return self._run(self._line(target, state), state, gripper, target_pose=target)
 
     def hold(self, gripper: float | None = None) -> Receipt:
-        refusal = self._admit()
-        if refusal is not None:
-            return refusal
-        state = self.read()
-        return self._run(state.q, state, gripper)
+        return self.move_joints([], gripper)
 
     def stop(self) -> dict:
         """Best-effort software stop plus observed stillness; never a certified E-stop."""
