@@ -100,3 +100,32 @@ def test_control_offset_maps_targets_back_to_the_backend_tcp():
     np.testing.assert_allclose(matrix_to_pose(pose_to_matrix(station.robot.state().tcp))[:3], [0.32, 0.0, 0.3],
                                atol=1e-3)
     station.close()
+
+
+def test_one_target_is_planned_around_obstacles_at_the_station_profile():
+    from robot_toolkit.agent import AgentOptions, Station
+    from robot_toolkit.core.collision import CollisionGuard
+    from robot_toolkit.runtime.profiles import build_robot
+    from robot_toolkit.runtime.robot_platform import RobotPlatform
+
+    start = np.array([0.588, 1.52, -0.97, 0.978, -0.068, 0.074])
+    goal = np.array([-0.804, 1.655, -1.107, 0.777, 0.096, 0.074])
+    robot = build_robot('piper_x', mock=True)
+    robot.collision = CollisionGuard.from_config({'obstacles': [
+        {'type': 'plane', 'point': [0, 0, 0], 'normal': [0, 0, 1], 'ignore_links': ['link1']},
+        {'type': 'box', 'name': 'box', 'center': [.30, -.05, .09], 'size': [.1, .1, .18]}]})
+    assert robot.collision.safe_fraction(start, goal, .01) < 1       # the direct move hits it
+    robot.connect()
+    robot.inner._mock_robot._q = start.copy()
+    robot.inner._mock_robot._fk = lambda q: np.zeros(6)      # read() needs a TCP; unused here
+    station = Station(RobotPlatform(robot), AgentOptions(move_options={'speed': 1.0, 'accel': 3.0}),
+                      physical=False).open(execute=True)
+    streamed = []
+    real = station._stream
+    station._stream = lambda path: (streamed.append(path), real(path))[1]
+    receipt = station.move_joints(goal)
+    assert receipt.accepted, receipt.reason
+    path = streamed[0]
+    assert robot.collision.clearances(path).min() >= robot.collision.margin_m
+    assert np.max(np.abs(np.diff(path, axis=0))) / 0.01 <= 1.0 + 1e-6
+    station.close()

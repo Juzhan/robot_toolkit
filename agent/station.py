@@ -494,17 +494,36 @@ class Station:
             waypoints.append(solved)
         return np.stack(waypoints)
 
-    def _run(self, waypoints, state: StationState, gripper, target_pose=None) -> Receipt:
-        """The one motion path: joint waypoints, timed by the station profile, streamed."""
-        from ..control.trajectory import time_path
+    def _plan(self, q, waypoints) -> np.ndarray:
+        """Samples every ``_DT`` from ``q`` through ``waypoints`` at the station profile.
 
+        One target with obstacles configured is planned around them; a given path is
+        followed as is (a spline through it) and only checked.
+        """
+        from ..control.joint_planner import PlanningFailed, RRTConnectPlanner
+        from ..control.trajectory import TrajectoryLimits, retime
+
+        limits = TrajectoryLimits(velocity=self.speed, acceleration=self.accel)
+        collision = getattr(self.robot, 'collision', None)
+        if collision is not None and len(waypoints) == 1:
+            bounds = self.joint_limits()
+            planner = RRTConnectPlanner(collision, bounds['lower'], bounds['upper'],
+                                        limits=limits, dt=_DT)
+            try:
+                return planner.plan(q, waypoints[0])
+            except PlanningFailed as exc:
+                raise Rejected(f'no collision-free path: {exc}') from exc
+        return retime(np.vstack([q, waypoints]), _DT, limits)
+
+    def _run(self, waypoints, state: StationState, gripper, target_pose=None) -> Receipt:
+        """The one motion path: plan/time with the station profile, check, stream."""
         waypoints = np.asarray(waypoints, float)
         if waypoints.size % state.q.size or not np.all(np.isfinite(waypoints)):
             raise Rejected(f'joint waypoints must be finite rows of {state.q.size} values')
         waypoints = waypoints.reshape(-1, state.q.size)
         if gripper is not None and not 0.0 <= float(gripper) <= 1.0:
             raise Rejected('gripper opening must be in [0, 1]')
-        path = time_path(np.vstack([state.q, waypoints]), _DT, self.speed, self.accel)
+        path = self._plan(state.q, waypoints) if len(waypoints) else state.q[None]
         if len(path) > 1:
             self.check_joint_path(path)
         self._prepare()
