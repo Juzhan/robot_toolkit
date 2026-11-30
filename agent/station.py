@@ -471,7 +471,7 @@ class Station:
         return Receipt(accepted, outcome, stop, operator, reason, state, diagnostics)
 
     def _line(self, T_world_control, state: StationState) -> np.ndarray:
-        """Joint waypoints along the straight line to the target, all on the current IK branch."""
+        """IK samples along the straight line, so the goal stays on the current IK branch."""
         T = _matrix(T_world_control, 'target')
         start = state.T_world_control
         dp, angle = pose_error(matrix_to_pose(start), matrix_to_pose(T))
@@ -630,7 +630,7 @@ class Station:
     def move_joints(self, joints, gripper: float | None = None) -> Receipt:
         """Move through one joint target or a sequence of them, timed by the station profile.
 
-        ``move_pose`` hands this path the IK samples of a straight line; ``hold`` an empty one.
+        A planned path (any constraints, e.g. a straight tool line) arrives here as joints.
         """
         refusal = self._admit()
         if refusal is not None:
@@ -638,12 +638,13 @@ class Station:
         return self._run(joints, self.read(), gripper)
 
     def move_pose(self, T_world_control, gripper: float | None = None) -> Receipt:
+        """Joint move to the IK goal; path shape (lines, constraints) belongs to the planner."""
         refusal = self._admit()
         if refusal is not None:
             return refusal
         state = self.read()
         target = _matrix(T_world_control, 'target')
-        return self._run(self._line(target, state), state, gripper, target_pose=target)
+        return self._run(self._line(target, state)[-1:], state, gripper, target_pose=target)
 
     def hold(self, gripper: float | None = None) -> Receipt:
         return self.move_joints([], gripper)
