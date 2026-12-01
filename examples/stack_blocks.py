@@ -7,6 +7,7 @@
                         -> move over it, lower, release
 
 Dry run by default (plans and checks, sends nothing); ``--yes`` moves the arm.
+``--reset`` undoes a stack: the same pick, then a place on a random free table spot.
 Depth comes from the station (``agent.stereo_depth`` in the task config), and so do the
 joint speed and acceleration of every move (``agent.move_options``).
 """
@@ -315,13 +316,34 @@ def run(station, args):
             raise Refused(f'the park pose {PARK_M} is not reachable')
         move(station, park, args, straight=False)
 
-    # 1. external look -> above the red block
     blocks = look_external(station, args)
     red, green = blocks['red'], blocks['green']
-    verdict = judge_stack(red, green, max_xy_m=args.max_xy_m)
-    if verdict.get('success'):
+    green_xy = np.asarray(green['top_center_world_m'][:2], float)
+    stacked = judge_stack(red, green, max_xy_m=args.max_xy_m).get('success')
+    if args.reset:
+        if not stacked and np.hypot(*(np.asarray(red['top_center_world_m'][:2]) - green_xy)) > 0.08:
+            print('already reset')
+            return 0
+        held = pick(station, args, red, start)
+        if held is None:
+            return 0
+        spot = free_spot(station, args, green_xy, held)
+        place(station, args, spot, TABLE_Z_M, held)
+        move(station, park, args, straight=False)
+        return judge_reset(station, args, spot)
+    if stacked:
         print('already stacked')
         return 0
+    held = pick(station, args, red, start)
+    if held is None:
+        return 0
+    place(station, args, green_xy, float(green['robust_z_range_m'][1]), held)
+    move(station, park, args, straight=False)
+    return judge(station, args, green)
+
+
+def pick(station, args, red, start):
+    """Hover over the red block, read its top face from the wrist, grasp and lift it."""
     red_top = float(red['robust_z_range_m'][1])
     args.floor_z = TABLE_Z_M + 0.005
     hover = None
@@ -345,15 +367,13 @@ def run(station, args):
             break
     if hover is None:
         raise Refused('no pose above the red block is reachable')
-    print(f'1. above red at {np.round(hover[:3, 3], 3).tolist()}; green at '
-          f'{np.round(green["top_center_world_m"][:2], 3).tolist()}', flush=True)
+    print(f'1. above red at {np.round(hover[:3, 3], 3).tolist()}', flush=True)
     move(station, hover, args, straight=False)
     if not args.yes:
         print('dry run: the approach is planned and checked; the rest needs the wrist view')
-        return 0
+        return None
     gripper(station, 1.0, args)
 
-    # 2. wrist look -> descend, close, lift
     face = look_wrist_whole(station, args)
     above, grasp = grasp_poses(station, face, args)
     move(station, above, args, straight=True)
@@ -366,56 +386,108 @@ def run(station, args):
     args.floor_z = float(face['centre'][2]) - face['size'] + 0.005
     move(station, grasp, args, straight=True)
     width = gripper(station, 0.0, args)
-    if args.yes and (width is None or not 0.02 <= width <= face['size'] + 0.015):
+    if width is None or not 0.02 <= width <= face['size'] + 0.015:
         gripper(station, 1.0, args)
         raise Refused(f'closed at {width} m: not gripping a {face["size"] * 1000:.0f} mm block')
     gripped = np.asarray(station.read().T_world_control, float)
     held_tool = gripped[:3, :3].T @ (face['centre'] - gripped[:3, 3])
     held_tool[2] = 0.0
     move(station, above, args, straight=True)
+    return {'face': face, 'grasp': grasp, 'held_tool': held_tool}
 
-    # 3. external look at the held block -> over green, lower, release
-    green_xy = np.asarray(green['top_center_world_m'][:2], float)
-    green_top = float(green['robust_z_range_m'][1])
-    args.floor_z = green_top + 0.005
-    # Level the held block again: the jaws turned with the face, so straight down puts it flat.
-    release_z = green_top + args.release_gap_m + face['size'] - min(args.grasp_inset_m,
+
+def place_pose(station, args, target_xy, surface_z, held):
+    """Pose over ``target_xy`` that releases the held block ``release_gap_m`` above ``surface_z``."""
+    face = held['face']
+    release_z = surface_z + args.release_gap_m + face['size'] - min(args.grasp_inset_m,
                                                                     0.5 * face['size']) + FINGERTIP_M
     seed = stable_q(station)
-    yaws = [jaw_heading(grasp[:3, :3]) + k * np.pi / 2 for k in range(4)]
-    over = None
+    # Level the held block again: the jaws turned with the face, so straight down puts it flat.
+    yaws = [jaw_heading(held['grasp'][:3, :3]) + k * np.pi / 2 for k in range(4)]
     for R in orientations(DOWN, yaws):
-        offset = (R @ held_tool)[:2]
-        candidate = pose([*(green_xy - offset), release_z + 0.04], R)
-        low = candidate.copy()
+        offset = (R @ held['held_tool'])[:2]
+        over = pose([*(np.asarray(target_xy) - offset), release_z + 0.04], R)
+        low = over.copy()
         low[2, 3] = release_z
-        q = reachable(station, candidate, seed)
+        q = reachable(station, over, seed)
         if q is not None and reachable(station, low, q) is not None:
-            over = candidate
-            break
-    if over is None:
-        raise Refused('no pose over the green block is reachable while holding the red one')
+            return over, release_z
+    return None
+
+
+def place(station, args, target_xy, surface_z, held):
+    """Carry the held block over ``target_xy``, servo it there with the external camera, release."""
+    target_xy = np.asarray(target_xy, float)
+    found = place_pose(station, args, target_xy, surface_z, held)
+    if found is None:
+        raise Refused(f'no pose over {np.round(target_xy, 3).tolist()} is reachable with the block')
+    over, release_z = found
+    args.floor_z = surface_z + 0.005
     move(station, over, args, straight=False)
     for attempt in range(3):
-        red_now = held_block(station, args, green_xy, green_top, face['size'])
-        if red_now is None:
+        held_now = held_block(station, args, target_xy, surface_z, held['face']['size'])
+        if held_now is None:
             print('   the external camera cannot see the held block; releasing as planned')
             break
-        error = green_xy - red_now
-        print(f'3. held block vs green {attempt}: {np.round(error * 1000, 1).tolist()} mm',
+        error = target_xy - held_now
+        print(f'3. held block vs target {attempt}: {np.round(error * 1000, 1).tolist()} mm',
               flush=True)
         if float(np.hypot(*error)) <= 0.004:
             break
         over[:2, 3] += error * min(1.0, 0.03 / float(np.hypot(*error)))
         move(station, over, args, straight=True)
-    place = over.copy()
-    place[2, 3] = release_z
-    move(station, place, args, straight=True)
+    low = over.copy()
+    low[2, 3] = release_z
+    move(station, low, args, straight=True)
     gripper(station, 1.0, args)
     move(station, over, args, straight=True)
-    move(station, park, args, straight=False)
 
-    return judge(station, args, green)
+
+def free_spot(station, args, green_xy, held, clearance_m=0.10, half_m=0.05):
+    """A random reachable table spot at least ``clearance_m`` from the green block whose
+    ``half_m`` neighbourhood the external camera sees as bare table (no bowl, no block)."""
+    lower, upper = (np.asarray(b, float) for b in station.workspace_bounds())
+    frame = station.capture_fresh([args.camera], warmup=1)[args.camera]
+    d, K, T = frame.depth_m, np.asarray(frame.K, float), np.asarray(frame.T_world_optical, float)
+    rows, cols = np.nonzero(np.isfinite(d) & (d > 0.05))
+    z = d[rows, cols]
+    points = np.stack([(cols - K[0, 2]) / K[0, 0] * z, (rows - K[1, 2]) / K[1, 1] * z, z], 1) \
+        @ T[:3, :3].T + T[:3, 3]
+    rng = np.random.default_rng()
+    for _ in range(60):
+        xy = rng.uniform(lower[:2] + 0.05, upper[:2] - 0.05)
+        if np.hypot(*(xy - green_xy)) < clearance_m:
+            continue
+        near = points[np.all(np.abs(points[:, :2] - xy) < half_m, axis=1), 2]
+        # Measured 98th percentiles: bare table 5-11 mm (stereo noise), bowl/blocks 45-65 mm.
+        if len(near) < 200 or np.percentile(near, 98) > TABLE_Z_M + 0.018:
+            continue
+        if place_pose(station, args, xy, TABLE_Z_M, held):
+            return xy
+    raise Refused('no free, visible and reachable table spot for the red block')
+
+
+def judge_reset(station, args, spot):
+    """The red block stands on the table near ``spot``, voted over five frames."""
+    seen = []
+    for _ in range(5):
+        frame = station.capture_fresh([args.camera], warmup=2)[args.camera]
+        red = localize_scene(frame.rgb, frame.depth_m, frame.K, frame.T_world_optical,
+                             {'red': RED_HSV_RANGES}, masks=args.segment(frame, args.camera, ('red',)))
+        estimate = red['objects']['red']
+        if estimate.get('ok'):
+            seen.append((estimate['top_center_world_m'][:2], estimate['robust_z_range_m'][1]))
+    if len(seen) < 3:
+        print('verdict: the external camera does not see the red block')
+        return 1
+    xy = np.median([s[0] for s in seen], axis=0)
+    top = float(np.median([s[1] for s in seen]))
+    error = float(np.hypot(*(xy - spot)))
+    # The camera sees no bottom; a block on the table tops out near its edge, a stacked one near twice it.
+    ok = error <= args.max_xy_m and top <= TABLE_Z_M + 0.06
+    print(f'verdict: red on the table at {np.round(xy, 3).tolist()} ({error * 1000:.1f} mm from '
+          f'the spot, top z {top * 1000:.0f} mm): {"reset" if ok else "not reset"}', flush=True)
+    return 0 if ok else 1
 
 
 def held_block(station, args, green_xy, green_top, size):
@@ -510,10 +582,13 @@ def main(argv=None):
     parser.add_argument('--camera', default='external_camera')
     parser.add_argument('--hover-m', type=float, default=0.10)
     parser.add_argument('--grasp-inset-m', type=float, default=0.015)
-    parser.add_argument('--release-gap-m', type=float, default=0.008)
+    parser.add_argument('--release-gap-m', type=float, default=0.002,
+                        help='block bottom above the surface at release (it drops this far)')
     parser.add_argument('--max-xy-m', type=float, default=0.03)
     parser.add_argument('--sam3-url', default='http://127.0.0.1:6767')
     parser.add_argument('--yes', action='store_true', help='move the arm')
+    parser.add_argument('--reset', action='store_true',
+                        help='take the red block off and put it on a random free table spot')
     args = parser.parse_args(argv)
     args.floor_z = TABLE_Z_M + 0.005
     args.motion_s = 0.0
