@@ -278,6 +278,7 @@ def run(station, args):
     if args.yes:
         station.prepare()
     start = np.asarray(station.read().T_world_control, float)
+    park = start
     if float(np.linalg.norm(start[:3, 3] - PARK_M)) > 0.02:
         # Parking only clears the external view, so any tilt that reaches it will do.
         seed = stable_q(station)
@@ -386,6 +387,8 @@ def run(station, args):
     move(station, place, args, straight=True)
     gripper(station, 1.0, args)
     move(station, over, args, straight=True)
+    move(station, park, args, straight=False)
+
     return judge(station, args, green)
 
 

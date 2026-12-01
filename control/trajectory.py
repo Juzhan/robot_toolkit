@@ -95,6 +95,10 @@ def retime(knots, dt: float, limits: TrajectoryLimits) -> np.ndarray:
         raise ValueError('knots must be a finite K x dof array')
     if len(knots) == 1 or float(np.max(np.abs(knots - knots[0]))) < 1e-9:
         return knots[:1].copy()
+    # The spline runs at a constant rate per knot, so space the knots evenly along the path.
+    arc = np.concatenate([[0.0], np.cumsum(np.max(np.abs(np.diff(knots, axis=0)), axis=1))])
+    even = np.linspace(0.0, arc[-1], len(knots))
+    knots = np.stack([np.interp(even, arc, knots[:, j]) for j in range(knots.shape[1])], axis=1)
     if len(knots) == 2:
         knots = np.stack([knots[0], 0.5 * (knots[0] + knots[1]), knots[1]])
     spline = _natural_spline(knots)
