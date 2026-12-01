@@ -1,0 +1,10 @@
+{
+  "instruction": "stack the three blocks into one tower: blue at the bottom, green on blue, red on top",
+  "objects": {
+    "red": {"query": "red cube"},
+    "green": {"query": "green cube"},
+    "blue": {"query": "blue cube"}
+  },
+  "goal": {"all": [{"on": ["green", "blue"]}, {"on": ["red", "green"]}]},
+  "tolerances": {"max_xy_m": 0.03, "gap_range_m": [-0.01, 0.03]}
+}

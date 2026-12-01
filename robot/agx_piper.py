@@ -117,8 +117,13 @@ class AgxPiperRobot(RobotBackend):
     def stream_limits(self):
         # Camera threads in the same process delay servo ticks past the 40 ms default;
         # at <= 0.3 rad/s a 120 ms gap is ~36 mrad while the controller holds its target.
+        # Position-mode servo: the firmware interpolates toward each target, so the arm lags the
+        # host reference by roughly velocity x firmware latency. A long move at the 1 rad/s
+        # station profile (elbow lifting against gravity) exceeds the generic 0.15 rad bound,
+        # so only a larger instantaneous gap aborts; a sustained stall still stops after
+        # tracking_timeout_s above tracking_gap.
         from ..control.stream import StreamLimits
-        return StreamLimits(max_servo_gap_s=0.12, stale_state_s=0.2)
+        return StreamLimits(max_servo_gap_s=0.12, stale_state_s=0.2, max_tracking_error=0.35)
 
     def __init__(self, config: AgxPiperConfig | None = None,
                  spec: RobotSpec | None = None, mock: bool | None = None):

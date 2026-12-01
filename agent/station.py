@@ -19,7 +19,7 @@ import numpy as np
 
 from ..core.mathutils import (invert_transform, matrix_to_pose, matrix_to_rotvec, pose_error,
                               pose_to_matrix, rotvec_to_matrix)
-from ..errors import ConfigurationError, NotSupported, RobotUnavailable
+from ..errors import ConfigurationError, NotSupported, RobotUnavailable, SafetyViolation
 from ..runtime.robot_platform import RobotPlatform
 from .options import AgentOptions
 
@@ -28,6 +28,8 @@ from .options import AgentOptions
 _LINE_SAMPLE_M, _LINE_SAMPLE_RAD, _IK_BRANCH_JUMP_RAD = 0.01, 0.05, 0.3
 # Servo period of every station motion.
 _DT = 0.01
+# The Piper refuses or clamps targets within a few degrees of a joint limit.
+JOINT_MARGIN_RAD = 0.09
 
 
 class Rejected(ValueError):
@@ -122,6 +124,13 @@ class Station:
             raise ConfigurationError(
                 f'agent.move_options.speed {self.speed} rad/s exceeds the robot limit '
                 f'robot.limits.max_velocity {float(np.min(guard.limits.max_velocity))} rad/s')
+        home = np.asarray(self.options.home_joints_rad, dtype=float).ravel()
+        if home.size and (home.size != self.robot.spec.dof or not np.all(np.isfinite(home))):
+            raise ConfigurationError(
+                f'agent.home_joints_rad must be {self.robot.spec.dof} finite joint angles')
+        if home.size and guard is not None and guard.limits.violates(home):
+            raise ConfigurationError('agent.home_joints_rad violates the robot joint limits')
+        self.home_joints = home if home.size else None
 
     # ------------------------------------------------------------- building
     @classmethod
@@ -246,7 +255,9 @@ class Station:
             'cameras': cameras,
             'limits': {'workspace_m': self.workspace_bounds(),
                        'joint_speed_rad_s': self.speed, 'joint_accel_rad_s2': self.accel,
-                       'position_tolerance_m': self.options.position_tolerance_m},
+                       'position_tolerance_m': self.options.position_tolerance_m,
+                       'joint_margin_rad': JOINT_MARGIN_RAD},
+            'home_joints_rad': None if self.home_joints is None else self.home_joints.tolist(),
         }
 
     # ---------------------------------------------------------------- state
@@ -537,10 +548,13 @@ class Station:
                                      error=f'{type(exc).__name__}: {exc}', **diagnostics)
             diagnostics['execution'] = result
             if not result.get('ok'):
+                # A stream that stopped early (tracking, timeout, abort) left the arm at a measured
+                # pose once stillness is confirmed: a known partial move, not an unknown outcome.
+                stop = self.stationary()
                 outcome = ('none' if not result.get('servo_commands') else
-                           'partial' if result.get('reason') == 'aborted' else 'unknown')
+                           'partial' if stop is True else 'unknown')
                 return self._receipt(False, outcome, result.get('reason') or 'stream_failed',
-                                     stop=self.stationary(), **diagnostics)
+                                     stop=stop, **diagnostics)
         if gripper is not None:
             try:
                 diagnostics['gripper'] = self._command_gripper(float(gripper))
@@ -640,10 +654,25 @@ class Station:
         for joints in path:
             if guard is not None and guard.limits.violates(joints):
                 raise Rejected('path violates hardware joint limits')
+        if guard is not None and path:
+            # Inside the margin the firmware clamps the target and the stream stalls on a
+            # tracking error; a path may stay there but not go deeper than it started.
+            lower = np.asarray(guard.limits.lower, float) + JOINT_MARGIN_RAD
+            upper = np.asarray(guard.limits.upper, float) - JOINT_MARGIN_RAD
+            allowed = np.maximum(np.maximum(lower - path[0], path[0] - upper), 0.0) + 1e-6
+            for joints in path[1:]:
+                depth = np.maximum(lower - joints, joints - upper)
+                if np.any(depth > allowed):
+                    joint = int(np.argmax(depth - allowed))
+                    raise Rejected(f'path comes within {JOINT_MARGIN_RAD} rad of joint {joint + 1} limit')
         if hasattr(self.robot, 'check_workspace_path'):
             for index in range(1, len(path)):
                 if index % 10 == 0 or index == len(path) - 1:
-                    self.robot.check_workspace_path(path[max(0, index - 10)], path[index])
+                    # Checked before dispatch, so nothing moved: a refusal, not an unknown outcome.
+                    try:
+                        self.robot.check_workspace_path(path[max(0, index - 10)], path[index])
+                    except SafetyViolation as exc:
+                        raise Rejected(str(exc)) from exc
         return {'samples': len(path)}
 
     def move_joints(self, joints, gripper: float | None = None) -> Receipt:
@@ -667,6 +696,22 @@ class Station:
 
     def hold(self, gripper: float | None = None) -> Receipt:
         return self.move_joints([], gripper)
+
+    def home(self, gripper: float | None = None) -> Receipt:
+        """Return to ``agent.home_joints_rad`` along a planned collision-free path.
+
+        Homing starts from wherever the last task left the arm, so it never falls back to an
+        unplanned joint interpolation: without configured obstacles (``robot.limits.obstacles``)
+        it is refused and nothing moves.
+        """
+        if self.home_joints is None:
+            raise Rejected('no home pose is configured (agent.home_joints_rad)')
+        if getattr(self.robot, 'collision', None) is None:
+            raise Rejected('homing needs a collision-free plan; configure robot.limits.obstacles')
+        # Homing follows manual handling (a drag drops the arm out of commanded mode), so
+        # control is re-asserted first, as prepare() does.
+        self._prepared = False
+        return self.move_joints(self.home_joints, gripper)
 
     def stop(self) -> dict:
         """Best-effort software stop plus observed stillness; never a certified E-stop."""

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import logging
 import os
 import secrets
 import signal
@@ -60,7 +61,7 @@ def build_server(station: Station, token: str) -> RpcServer:
         raise ValueError('a station server needs a token')
     server = RpcServer(token=token)
     motion = {'move_pose': station.move_pose, 'move_joints': station.move_joints,
-              'hold': station.hold, 'clear_block': station.clear_block,
+              'hold': station.hold, 'home': station.home, 'clear_block': station.clear_block,
               'preview_pose': station.preview_pose, 'prepare': station.prepare,
               'freedrive': station.freedrive}
     for name, handler in motion.items():
@@ -88,20 +89,35 @@ def build_server(station: Station, token: str) -> RpcServer:
 
 
 def _register_block_task(server: RpcServer, station: Station) -> None:
-    """Block-task operations run beside the devices and SAM3, so a client needs only HTTP."""
-    from . import blocks
+    """Scene-task operations run beside the devices and SAM3, so a client needs only HTTP.
+
+    Tasks are the data files in ``configs/scene_tasks``; a client selects one by name.
+    """
+    from . import blocks, scene_tasks
 
     def reset_blocks(seed: int | None = None) -> dict:
         return {'reset': not blocks.run(station, blocks.Settings(reset=True, seed=seed))}
 
-    def stack_verdict(green_anchor: dict | None = None, *, camera: str = 'external_camera',
-                      max_xy_m: float = 0.03, gap_range_m=(-0.01, 0.03)) -> dict:
-        settings = blocks.Settings(camera=camera, max_xy_m=float(max_xy_m),
-                                   gap_range_m=tuple(float(v) for v in gap_range_m))
-        return blocks.stack_verdict(station, settings, green_anchor)
+    def scene_task(name: str) -> dict:
+        return scene_tasks.load_task(name)
+
+    def goal_verdict(name: str, anchors: dict | None = None, *,
+                     camera: str = 'external_camera') -> dict:
+        task = scene_tasks.load_task(name)
+        segment = blocks.Segmenter(blocks.Settings.sam3_url,
+                                   {key: spec['query'] for key, spec in task['objects'].items()})
+        return scene_tasks.goal_verdict(station, task, segment, camera=camera, anchors=anchors)
+
+    def locate_objects(name: str, *, camera: str = 'external_camera') -> dict:
+        task = scene_tasks.load_task(name)
+        segment = blocks.Segmenter(blocks.Settings.sam3_url,
+                                   {key: spec['query'] for key, spec in task['objects'].items()})
+        return scene_tasks.locate(station, task, segment, camera=camera)
 
     server.register('task.reset_blocks', reset_blocks)
-    server.register('task.stack_verdict', stack_verdict, readonly=True, unlocked=True)
+    server.register('task.scene_task', scene_task, readonly=True, unlocked=True)
+    server.register('task.goal_verdict', goal_verdict, readonly=True, unlocked=True)
+    server.register('task.locate_objects', locate_objects, readonly=True, unlocked=True)
 
 
 def _token(path: Path) -> str:
@@ -129,6 +145,7 @@ def serve(argv=None) -> int:
     parser.add_argument('--token-file', type=Path, default=DEFAULT_TOKEN_FILE,
                         help=f'used when {TOKEN_ENV} is unset; created if missing')
     args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(name)s: %(message)s')
     token = _token(args.token_file)
     station = Station.from_task(args.task, mock=args.mock).open(execute=args.execute)
     server = build_server(station, token)
@@ -282,6 +299,9 @@ class RemoteStation:
 
     def hold(self, gripper: float | None = None) -> Receipt:
         return self._receipt(self._call('hold', gripper=gripper))
+
+    def home(self, gripper: float | None = None) -> Receipt:
+        return self._receipt(self._call('home', gripper=gripper))
 
     def stop(self) -> dict:
         return self._call('stop')

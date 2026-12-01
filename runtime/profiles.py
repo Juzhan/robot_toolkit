@@ -95,7 +95,9 @@ def build_robot(profile: RobotProfile | dict | str = 'mock', mock: bool | None =
                                        margin_m=float(settings.get('margin_m', 0.03)),
                                        step_rad=float(settings.get('step_rad', 0.01)),
                                        lower_enabled=settings.get('lower_enabled', [True]*3),
-                                       upper_enabled=settings.get('upper_enabled', [True]*3))
+                                       upper_enabled=settings.get('upper_enabled', [True]*3),
+                                       floor_z_m=(settings.get('floor') or {}).get('z_m'),
+                                       floor_points_tool_m=(settings.get('floor') or {}).get('points_tool_m'))
         collision = None
         obstacles = profile.limits.get('obstacles')
         if obstacles:

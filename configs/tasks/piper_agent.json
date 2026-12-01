@@ -19,6 +19,13 @@
     "limits": {
       "max_velocity": 1.5,
       "max_step_rad": 0.5,
+      "obstacles": {
+        "note": "Base frame. Station plans every single-target move around these; the table plane is at the height measured for this desk (blocks.py TABLE_Z_M). The gripper may approach the table to grasp; link1 only spins above the base.",
+        "obstacles": [
+          {"type": "plane", "name": "table", "point": [0, 0, -0.0065], "normal": [0, 0, 1],
+           "ignore_links": ["link1", "gripper_base"]}
+        ]
+      },
       "workspace": {
         "lower_m": [
           0.0598,
@@ -35,8 +42,13 @@
         "lower_enabled": [
           false,
           true,
-          true
+          false
         ],
+        "floor": {
+          "note": "Fingertips (open, 0.1358 m out of the link6 flange, fingers close along x) stay at or above the table whatever the tool tilt; a flange-height bound only matched them with the tool vertical.",
+          "z_m": -0.005,
+          "points_tool_m": [[0.04, 0.0, 0.1358], [-0.04, 0.0, 0.1358], [0.0, 0.0, 0.1358]]
+        },
         "upper_enabled": [
           true,
           true,
@@ -47,7 +59,10 @@
     "safety": true
   },
   "gripper": {
-    "kind": "agx"
+    "kind": "agx",
+    "options": {
+      "close_time_s": 1.0
+    }
   },
   "collect": {
     "cameras": [
@@ -119,6 +134,7 @@
       "accel": 2.0
     },
     "control_frequency_hz": 1.0,
-    "max_episode_steps": 200
+    "max_episode_steps": 200,
+    "home_joints_rad": [-0.0586, 0.5261, -1.0381, 1.2926, -0.0363, -0.2477]
   }
 }

@@ -1,5 +1,7 @@
-"""TCP box and sampled joint-path checks, independent of robot hardware."""
+"""TCP box, tool-point floor and sampled joint-path checks, independent of robot hardware."""
 import numpy as np
+
+from .mathutils import pose_to_matrix
 
 from ..safety.limits import WorkspaceBox
 from ..errors import SafetyViolation
@@ -7,7 +9,11 @@ from ..errors import SafetyViolation
 
 class WorkspaceGuard:
     def __init__(self, lower, upper, fk, margin_m=0.0, step_rad=0.01,
-                 lower_enabled=(True, True, True), upper_enabled=(True, True, True)):
+                 lower_enabled=(True, True, True), upper_enabled=(True, True, True),
+                 floor_z_m=None, floor_points_tool_m=None):
+        """``floor_z_m`` with ``floor_points_tool_m`` (points in the TCP frame, e.g. the
+        fingertips) keeps every such point at or above that world height whatever the tool
+        orientation; a TCP-height bound only protects the tool when it points straight down."""
         lower, upper = np.asarray(lower, float), np.asarray(upper, float)
         if (lower.shape != (3,) or upper.shape != (3,) or
                 not np.isfinite([lower, upper]).all() or
@@ -21,6 +27,22 @@ class WorkspaceGuard:
         self.step_rad = step_rad
         self.lower_enabled = np.asarray(lower_enabled, bool).reshape(3)
         self.upper_enabled = np.asarray(upper_enabled, bool).reshape(3)
+        if (floor_z_m is None) != (floor_points_tool_m is None):
+            raise ValueError('a tool-point floor needs both floor_z_m and floor_points_tool_m')
+        self.floor_z = None if floor_z_m is None else float(floor_z_m)
+        self.floor_points = (None if floor_points_tool_m is None
+                             else np.asarray(floor_points_tool_m, float).reshape(-1, 3))
+        if self.floor_z is not None and (not np.isfinite(self.floor_z) or not len(self.floor_points)
+                                         or not np.isfinite(self.floor_points).all()):
+            raise ValueError('invalid tool-point floor')
+
+    def lowest_tool_point(self, tcp):
+        """World height of the lowest configured tool point for a 6-value TCP pose."""
+        value = np.asarray(tcp, float)
+        if value.shape != (6,):
+            raise SafetyViolation('a tool-point floor needs the full TCP pose')
+        T = pose_to_matrix(value)
+        return float(np.min(self.floor_points @ T[:3, :3].T[:, 2] + T[2, 3]))
 
     def check_position(self, tcp):
         if tcp is None:
@@ -33,6 +55,11 @@ class WorkspaceGuard:
             raise SafetyViolation(f'TCP {value[:3].round(4).tolist()} outside workspace '
                                   f'{self.box.lower.round(4).tolist()} .. '
                                   f'{self.box.upper.round(4).tolist()}')
+        if self.floor_z is not None:
+            low = self.lowest_tool_point(value)
+            if low < self.floor_z:
+                raise SafetyViolation(f'gripper point at z {low:.4f} m below the floor '
+                                      f'{self.floor_z:.4f} m')
 
     def check_path(self, start, target, clearance_m=0.0):
         if not np.isfinite(clearance_m) or clearance_m < 0:
@@ -50,6 +77,8 @@ class WorkspaceGuard:
             if (np.any((tcp[:3] < self.box.lower+clearance_m) & self.lower_enabled) or
                     np.any((tcp[:3] > self.box.upper-clearance_m) & self.upper_enabled)):
                 raise SafetyViolation('path lacks reserved TCP tracking clearance')
+            if self.floor_z is not None and self.lowest_tool_point(tcp) < self.floor_z + clearance_m:
+                raise SafetyViolation('path lacks reserved floor clearance')
 
     def check_feedback(self, state, model_tolerance_m=0.01):
         if state.q is None or not state.connected or state.protective_stop:

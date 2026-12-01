@@ -8,7 +8,8 @@ Stacking takes three looks and three moves:
     3. external camera  -> held block vs the target (same camera: biases cancel)
                         -> move over it, lower, release
 
-Reset spreads the red, green and blue blocks over the table, SPACING_M apart. Blocks are
+Reset spreads the red, green and blue blocks over the table, SPACING_M apart: a stack is
+first pushed over with the closed gripper, then each crowded block is picked and moved. Blocks are
 found by SAM3 text prompts; depth, joint speed and acceleration come from the station.
 The command line is ``examples/stack_blocks.py``.
 """
@@ -26,6 +27,7 @@ from ..core.mathutils import matrix_to_pose, matrix_to_rotvec, pose_error, rotve
 from ..perception.color_object import (RED_HSV_RANGES, judge_stack, localize_color_object,
                                        localize_scene)
 from ..perception.external_tools import Sam3Client, ToolRuntime
+from .station import JOINT_MARGIN_RAD
 
 _log = logging.getLogger(__name__)
 
@@ -33,8 +35,8 @@ _log = logging.getLogger(__name__)
 FINGERTIP_M = 0.0158
 TABLE_Z_M = -0.0065
 PARK_M = (0.26, 0.00, 0.36)
-# The Piper refuses or clamps targets within a few degrees of a joint limit.
-JOINT_MARGIN_RAD = 0.09
+# Reset hands over here: low enough for a near-vertical tool (straight down needs z < ~0.15 m).
+READY_M = (0.30, 0.00, 0.20)
 # A larger joint change between 5 mm line samples means IK switched branch.
 BRANCH_JUMP_RAD = 0.1
 DOWN = np.array([0.0, 0.0, -1.0])
@@ -45,9 +47,8 @@ BLOCKS = ('red', 'green', 'blue')
 SPACING_M = 0.10
 # Reset only needs the block somewhere free: drop it from this height, no camera servo.
 RESET_DROP_M = 0.015
-# Gripper fully open, and the gap left on each side of a block before the fingers close.
+# Gripper fully open: every grasp starts from here.
 GRIPPER_MAX_M = 0.08
-FINGER_CLEARANCE_M = 0.008
 # Finger cross-section seen from above, as a radius around the finger's centre line.
 FINGER_RADIUS_M = 0.008
 
@@ -55,7 +56,8 @@ FINGER_RADIUS_M = 0.008
 class Segmenter:
     """Object masks by name from SAM3."""
 
-    def __init__(self, url):
+    def __init__(self, url, queries: dict | None = None):
+        self.queries = dict(QUERIES if queries is None else queries)
         self.client = Sam3Client(ToolRuntime('sam3', root=Path.home() / '.local/share/robot-toolkit-tools',
                                              endpoint=url, enabled=True, timeout_s=30.0))
         self.calls = 0
@@ -64,7 +66,7 @@ class Segmenter:
         masks = {}
         for name in names:
             self.calls += 1
-            result = self.client.segment(frame.rgb, QUERIES[name], camera=camera,
+            result = self.client.segment(frame.rgb, self.queries[name], camera=camera,
                                          observation_id=f'{camera}-{self.calls}')
             best = max(result.detections, key=lambda d: d.score, default=None)
             masks[name] = (best.mask if best is not None
@@ -323,7 +325,7 @@ def grasp_poses(station, face, args, neighbours=()):
     """
     inset = min(args.grasp_inset_m, 0.5 * face['size'])
     tip = face['centre'] - face['normal'] * inset
-    half_open = 0.5 * (face['size'] + 2 * FINGER_CLEARANCE_M)
+    half_open = 0.5 * GRIPPER_MAX_M
     seed = stable_q(station)
     here = jaw_heading(np.asarray(station.read().T_world_control, float)[:3, :3])
     yaws = [face['yaw'] + k * np.pi / 2 for k in range(4)]
@@ -368,7 +370,10 @@ def run(station, args):
         move(station, park, args, straight=False)
 
     if args.reset:
-        return spread(station, args, start, park)
+        result = spread(station, args, start, park)
+        if result == 0 and args.yes:
+            ready(station, args)
+        return result
     blocks = look_external(station, args)
     red, green = blocks['red'], blocks['green']
     green_xy = np.asarray(green['top_center_world_m'][:2], float)
@@ -383,22 +388,46 @@ def run(station, args):
     return judge(station, args, green)
 
 
+def ready(station, args):
+    """Hand over at READY_M with the least tool tilt: delta controls keep the start orientation,
+    and the 45 deg park tilt sent an agent's grasp past the block."""
+    heading = jaw_heading(np.asarray(station.read().T_world_control, float)[:3, :3])
+    yaws = sorted(np.radians(np.arange(0, 360, 15)),
+                  key=lambda a: abs(np.angle(np.exp(4j * (a - heading)))))
+    seed = stable_q(station)
+    target = next((pose(READY_M, R) for R in orientations(DOWN, yaws, (0.0, 10.0, 20.0))
+                   if reachable(station, pose(READY_M, R), seed) is not None), None)
+    if target is None:
+        _log.info('reset: the ready pose is not reachable; staying parked')
+        return
+    move(station, target, args, straight=False)
+    _log.info(f'reset: ready at {list(READY_M)}, tool tilt '
+              f'{np.degrees(np.arccos(-target[2, 2])):.0f} deg')
+
+
 def neighbours_of(blocks, name):
-    """(xy offset from ``name``, top z, edge) of every other block, external camera."""
+    """(xy offset from ``name``, top z, edge) of every other block, external camera.
+
+    The edge is the longer footprint side: occlusion shortens the other, and blocks differ
+    in size (a 50 mm block measured 43 mm short and was clipped by a finger).
+    """
     here = np.asarray(blocks[name]['top_center_world_m'][:2], float)
     return [(np.asarray(b['top_center_world_m'][:2], float) - here,
-             float(b['robust_z_range_m'][1]), float(b['footprint_short_m']))
+             float(b['robust_z_range_m'][1]),
+             max(float(b['footprint_short_m']), float(b.get('footprint_long_m') or 0.0)))
             for n, b in blocks.items() if n != name]
 
 
-def spread(station, args, start, park, rounds=6):
+def spread(station, args, start, park, rounds=6, pushes=3):
     """Spread all blocks on the table, SPACING_M apart, near where they are now.
 
-    Each round moves one block: the highest one that is stacked or crowded goes to a free
-    table spot. The region is fixed from the first look so blocks do not wander away.
+    A stack is pushed apart first, one top layer per push (up to ``pushes``): grasping on
+    a stack fails far more often than on the table. Then each round moves one block: the
+    highest crowded one goes to a free table spot. The region is fixed from the first look
+    so blocks do not wander away.
     """
     region = None
-    for _ in range(rounds):
+    for _ in range(rounds + pushes):
         blocks = look_external(station, args, BLOCKS)
         xy = {n: np.asarray(b['top_center_world_m'][:2], float) for n, b in blocks.items()}
         top = {n: float(b['robust_z_range_m'][1]) for n, b in blocks.items()}
@@ -408,6 +437,15 @@ def spread(station, args, start, park, rounds=6):
             half = np.maximum((points.max(0) - points.min(0)) / 2 + 0.08, 0.15)
             lower, upper = (np.asarray(b, float)[:2] for b in station.workspace_bounds())
             region = (np.maximum(centre - half, lower + 0.05), np.minimum(centre + half, upper - 0.05))
+        edge = float(np.median([b['footprint_short_m'] for b in blocks.values()]))
+        stacked = [n for n in BLOCKS if top[n] > min(top.values()) + 0.5 * edge]
+        if stacked and pushes > 0:
+            pushes -= 1
+            if push_over(station, args, blocks, start, max(stacked, key=lambda n: top[n]), region):
+                move(station, park, args, straight=False)
+                start = park
+                continue
+            pushes = 0
         # Stacked blocks are crowded too; moving the highest first unstacks them top down.
         crowded = [n for n in BLOCKS if any(np.hypot(*(xy[n] - xy[m])) < SPACING_M
                                             for m in BLOCKS if m != n)]
@@ -429,11 +467,71 @@ def spread(station, args, start, park, rounds=6):
     return 1
 
 
-def pick(station, args, block, start, name, neighbours=()):
-    """Hover over the named block, read its top face from the wrist, grasp and lift it."""
+def push_over(station, args, blocks, start, name, region):
+    """Push the top block ``name`` off its stack with the closed gripper; False if no push fits.
+
+    The wrist measures its top face first: blocks differ in size, and a push height taken
+    from the external camera ran below a 50 mm base and moved the whole stack. The tips run
+    at the block's mid-height, half an edge above the block below. The push heads where the
+    block lands inside ``region``, farthest from the other blocks.
+    """
+    hover_over(station, args, blocks[name], start, name)
+    if not args.yes:
+        _log.info('dry run: the push needs the wrist view')
+        return False
+    gripper(station, 1.0, args)
+    face = look_wrist_whole(station, args, name)
+    column, size = face['centre'][:2], face['size']
+    tip_z = float(face['centre'][2]) - 0.5 * size
+    clear_z = float(face['centre'][2]) + 0.06
+    here = np.asarray(blocks[name]['top_center_world_m'][:2], float)
+    # Other blocks as external offsets placed on the wrist centre: the camera bias cancels.
+    others = [column + np.asarray(b['top_center_world_m'][:2], float) - here
+              for n, b in blocks.items() if n != name]
+    standoff, overshoot = 0.71 * size + FINGER_RADIUS_M + 0.02, 0.5 * size + 0.04
+    lower, upper = region
+    candidates = []
+    for angle in np.radians(np.arange(0, 360, 30)):
+        d = np.array([np.cos(angle), np.sin(angle)])
+        begin, landing = column - d * standoff, column + d * (overshoot + 0.03)
+        if np.any(landing < lower) or np.any(landing > upper):
+            continue
+        # The stack below shares the column; only blocks elsewhere can be landed on.
+        apart = [o for o in others if np.hypot(*(o - column)) > 0.5 * size]
+        if any(np.hypot(*(begin - o)) < 0.71 * 0.05 + FINGER_RADIUS_M + 0.01 for o in apart):
+            continue
+        room = min((np.hypot(*(landing - o)) for o in apart), default=1.0)
+        candidates.append((room, angle, d, begin))
+    seed = stable_q(station)
+    for _, angle, d, begin in sorted(candidates, key=lambda c: -c[0]):
+        # Jaws across the push: the closed fingers meet the block with their full width.
+        for R in orientations(DOWN, [angle + np.pi / 2, angle - np.pi / 2]):
+            lift = FINGERTIP_M * R[:, 2]
+            end = column + d * overshoot
+            waypoints = [pose([*begin, clear_z], R), pose([*begin, tip_z], R),
+                         pose([*end, tip_z], R), pose([*end, clear_z], R)]
+            waypoints = [pose(w[:3, 3] - lift, R) for w in waypoints]
+            q = seed
+            for w in waypoints:
+                q = reachable(station, w, q)
+                if q is None:
+                    break
+            if q is None:
+                continue
+            _log.info(f'reset: pushing {name} ({size * 1000:.0f} mm, top z {face["centre"][2]:.3f} m) '
+                      f'toward {np.degrees(angle):.0f} deg at tip z {tip_z:.3f} m')
+            gripper(station, 0.0, args)
+            args.floor_z = TABLE_Z_M + 0.005
+            for w in waypoints:
+                move(station, w, args, straight=True)
+            return True
+    _log.info('reset: no reachable push; picking the stack apart instead')
+    return False
+
+
+def hover_over(station, args, block, start, name):
+    """Move above an externally located block, high enough for the wrist to see it whole."""
     block_top = float(block['robust_z_range_m'][1])
-    args.floor_z = TABLE_Z_M + 0.005
-    hover = None
     here = jaw_heading(start[:3, :3])
     if block.get('footprint_yaw_rad') is not None and float(block.get('footprint_fill') or 0) >= 0.7:
         here = float(block['footprint_yaw_rad'])
@@ -446,16 +544,16 @@ def pick(station, args, block, start, name, neighbours=()):
                 candidate = pose([*block['top_center_world_m'][:2],
                                   block_top + FINGERTIP_M + lift], R)
                 if reachable(station, candidate, seed) is not None:
-                    hover = candidate
-                    break
-            if hover is not None:
-                break
-        if hover is not None:
-            break
-    if hover is None:
-        raise Refused(f'no pose above the {name} block is reachable')
-    _log.info(f'1. above {name} at {np.round(hover[:3, 3], 3).tolist()}')
-    move(station, hover, args, straight=False)
+                    _log.info(f'1. above {name} at {np.round(candidate[:3, 3], 3).tolist()}')
+                    args.floor_z = TABLE_Z_M + 0.005
+                    move(station, candidate, args, straight=False)
+                    return candidate
+    raise Refused(f'no pose above the {name} block is reachable')
+
+
+def pick(station, args, block, start, name, neighbours=()):
+    """Hover over the named block, read its top face from the wrist, grasp and lift it."""
+    hover_over(station, args, block, start, name)
     if not args.yes:
         _log.info('dry run: the approach is planned and checked; the rest needs the wrist view')
         return None
@@ -470,13 +568,14 @@ def pick(station, args, block, start, name, neighbours=()):
     _log.info(f'2. {name} face {np.round(face["centre"], 3).tolist()} tilt {tilt:.0f} deg, '
               f'edge {face["size"] * 1000:.0f} mm')
     move(station, above, args, straight=True)
-    # Open just past the block so the fingers fit between neighbours.
-    gripper(station, min(1.0, (face['size'] + 2 * FINGER_CLEARANCE_M) / GRIPPER_MAX_M), args)
+    gripper(station, 1.0, args)
     args.floor_z = float(face['centre'][2]) - face['size'] + 0.005
     move(station, grasp, args, straight=True)
     width = gripper(station, 0.0, args)
     if width is None or not 0.02 <= width <= face['size'] + 0.015:
         gripper(station, 1.0, args)
+        # Leave straight up: a missed grasp may rest the fingers on the block.
+        move(station, above, args, straight=True)
         raise Refused(f'closed at {width} m: not gripping a {face["size"] * 1000:.0f} mm block')
     gripped = np.asarray(station.read().T_world_control, float)
     held_tool = gripped[:3, :3].T @ (face['centre'] - gripped[:3, 3])
@@ -620,24 +719,3 @@ def judge(station, args, green_before):
     _log.info(f'verdict: {wins}/{len(decided)} frames say stacked; xy '
               f'{np.median(xy) * 1000 if xy else float("nan"):.1f} mm')
     return 0 if ok else 1
-
-
-def stack_verdict(station, args, green_anchor=None) -> dict:
-    """One-frame red-on-green judgement for an episode judge (no motion).
-
-    ``green_anchor`` (the green estimate from before the pick) stands in when the red
-    block hides the green one.
-    """
-    frame = station.capture_fresh([args.camera])[args.camera]
-    bounds = station.workspace_bounds()
-    roi = {} if bounds is None else {'roi_lower_m': np.asarray(bounds[0]) - 0.10,
-                                     'roi_upper_m': np.asarray(bounds[1]) + 0.10}
-    scene = localize_scene(frame.rgb, frame.depth_m, frame.K, frame.T_world_optical,
-                           {'red': RED_HSV_RANGES, 'green': RED_HSV_RANGES},
-                           masks=args.segment(frame, args.camera), **roi)
-    red, green = scene['objects']['red'], scene['objects']['green']
-    if not green.get('ok') and green_anchor is not None:
-        green = dict(green_anchor, reason='anchor_from_reset')
-    verdict = judge_stack(red, green, max_xy_m=args.max_xy_m, gap_range_m=args.gap_range_m)
-    verdict['frame_time_s'] = float(frame.t)
-    return {'verdict': verdict, 'red': red, 'green': green}

@@ -1,0 +1,10 @@
+{
+  "instruction": "pick up the red block and release it on top of the green block; a blue block is also on the table",
+  "objects": {
+    "red": {"query": "red cube"},
+    "green": {"query": "green cube"},
+    "blue": {"query": "blue cube"}
+  },
+  "goal": {"on": ["red", "green"]},
+  "tolerances": {"max_xy_m": 0.03, "gap_range_m": [-0.01, 0.03]}
+}

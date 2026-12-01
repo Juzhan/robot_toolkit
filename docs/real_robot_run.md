@@ -137,7 +137,9 @@ python -m robot_toolkit.agent.uni ur5e_agent \
 
 连着机械臂和相机的机器上起一个 Station 服务，任何 agent 框架在别的机器上用
 `RemoteStation(url)` 代替 `Station`，调用完全相同（`read` / `capture` / `move_pose` /
-`move_joints` / `hold` / `stop` / `clear_block`）。限位、工作空间、速度、标定都只在服务端的任务配置里。
+`move_joints` / `hold` / `home` / `stop` / `clear_block`）。限位、工作空间、速度、标定都只在服务端的任务配置里。
+`home` 回到任务配置 `agent.home_joints_rad` 的关节角（未配置时拒绝）；`describe()` 返回该 home 和
+关节安全余量 `limits.joint_margin_rad`。
 
 ```bash
 # 机器人机器：默认只观察、只监听本机；--execute 允许运动，--host 0.0.0.0 才对外开放
@@ -155,8 +157,11 @@ station.move_pose(target, gripper=1.0)
 
 - StrangeLoop：`ROBOT_STATION_TOKEN=... sl run environment=real_station_rpc ...`，默认连
   `http://10.76.7.228:8770`（`ROBOT_STATION_URL` 可改）；StrangeLoop 那边不需要部署 robot_toolkit：
-  识别（SAM3，只在本机 127.0.0.1:6767）、叠块判定和自动复位都由本机服务的 `task.stack_verdict` /
-  `task.reset_blocks` 执行，`REAL_AUTO_RESET=true` 才会在每个 episode 前自动复位；
+  识别（SAM3，只在本机 127.0.0.1:6767）、任务判定和自动复位都由本机服务执行：任务像 LIBERO 的 BDDL
+  一样写成数据文件 `configs/scene_tasks/<name>.json`（物体及其 SAM3 文字描述、目标谓词 `on`/`all`/`any`/`not`、
+  容差、给 agent 的说明），客户端按名字调用 `task.scene_task` / `task.goal_verdict` / `task.locate_objects`，
+  加新任务只需加一个文件；StrangeLoop 用 `REAL_TASK=<name>` 选任务（默认 `stack_red_on_green`）。
+  `task.reset_blocks` 负责自动复位，`REAL_AUTO_RESET=true` 才会在每个 episode 前自动复位；
 - 运动指令串行执行；`stop`、`read`、`capture` 在运动中也会立即应答，`stop` 会中断正在执行的移动；
 - 它机器上的 `nudge` / `red-cube` / `examples/stack_blocks.py` 加 `--station-url http://<机器人IP>:8770`
   （或设 `ROBOT_STATION_URL`）就会用这个服务，不再打开本地设备；`nudge` 和抓方块仍需 `--yes`，

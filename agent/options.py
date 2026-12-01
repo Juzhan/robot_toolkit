@@ -34,3 +34,5 @@ class AgentOptions:
     settle_timeout_s: float = 1.5
     control_frequency_hz: float = 2.0
     max_episode_steps: int = 400
+    # Joint pose that ``Station.home`` returns to; empty means no home pose is configured.
+    home_joints_rad: list = field(default_factory=list)

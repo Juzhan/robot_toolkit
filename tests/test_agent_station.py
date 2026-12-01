@@ -3,6 +3,7 @@ import pytest
 
 from robot_toolkit.agent import Rejected
 from robot_toolkit.core.mathutils import matrix_to_pose, pose_to_matrix
+from robot_toolkit.errors import ConfigurationError
 
 from .station_support import make_station as _station
 
@@ -71,6 +72,22 @@ def test_capture_applies_world_base_and_keeps_uncalibrated_views_unclaimed():
     station.close()
 
 
+def test_a_stream_stopped_at_a_still_measured_pose_is_partial_and_keeps_the_station_usable(monkeypatch):
+    station = _station()
+    real = station._stream
+
+    def lagged(path):
+        return {**real(path[:1]), 'ok': False, 'reason': 'tracking_error: 0.4 rad', 'servo_commands': 5}
+
+    monkeypatch.setattr(station, '_stream', lagged)
+    receipt = station.move_pose(_shifted(station.read().T_world_control, 0.01))
+    assert receipt.outcome == 'partial' and receipt.stop_confirmed is True
+    assert not receipt.accepted and not receipt.requires_operator and station.blocked is None
+    monkeypatch.setattr(station, '_stream', real)
+    assert station.move_pose(_shifted(station.read().T_world_control, 0.01)).accepted
+    station.close()
+
+
 def test_unknown_outcome_blocks_motion_until_operator_clears(monkeypatch):
     station = _station()
     real = station._stream
@@ -79,13 +96,68 @@ def test_unknown_outcome_blocks_motion_until_operator_clears(monkeypatch):
         return {**real(path[:1]), 'ok': False, 'reason': 'timeout', 'servo_commands': 5}
 
     monkeypatch.setattr(station, '_stream', timed_out)
+    monkeypatch.setattr(station, 'stationary', lambda: None)    # stillness not confirmed
     receipt = station.move_pose(_shifted(station.read().T_world_control, 0.01))
     assert receipt.outcome == 'unknown' and receipt.requires_operator and not receipt.accepted
     monkeypatch.setattr(station, '_stream', real)
+    monkeypatch.undo()
     refused = station.move_pose(_shifted(station.read().T_world_control, 0.01))
     assert refused.outcome == 'none' and refused.requires_operator and refused.reason == 'operator_recovery_required'
     station.clear_block()
     assert station.move_pose(_shifted(station.read().T_world_control, 0.01)).accepted
+    station.close()
+
+
+def test_home_needs_a_configured_pose_and_a_collision_model():
+    home = [0.32, 0.0, 0.3, 0.0, 0.0, 0.0]
+    station = _station(home_joints_rad=home)
+    assert station.describe()['home_joints_rad'] == home
+    before = station.read().q.copy()
+    with pytest.raises(Rejected, match='collision-free plan'):
+        station.home(gripper=1.0)
+    np.testing.assert_allclose(station.read().q, before)
+    station.close()
+
+    unset = _station()
+    assert unset.describe()['home_joints_rad'] is None
+    with pytest.raises(Rejected, match='no home pose'):
+        unset.home()
+    unset.close()
+    with pytest.raises(ConfigurationError, match='home_joints_rad'):
+        _station(home_joints_rad=[0.3, 0.0])
+
+
+def test_home_is_planned_around_obstacles_from_wherever_the_arm_stopped():
+    from robot_toolkit.agent import AgentOptions, Station
+    from robot_toolkit.core.collision import CollisionGuard
+    from robot_toolkit.runtime.profiles import build_robot
+    from robot_toolkit.runtime.robot_platform import RobotPlatform
+
+    start = np.array([0.588, 1.52, -0.97, 0.978, -0.068, 0.074])
+    home = np.array([-0.804, 1.655, -1.107, 0.777, 0.096, 0.074])
+    robot = build_robot('piper_x', mock=True)
+    robot.collision = CollisionGuard.from_config({'obstacles': [
+        {'type': 'plane', 'point': [0, 0, 0], 'normal': [0, 0, 1], 'ignore_links': ['link1']},
+        {'type': 'box', 'name': 'box', 'center': [.30, -.05, .09], 'size': [.1, .1, .18]}]})
+    assert robot.collision.safe_fraction(start, home, .01) < 1       # interpolation would hit it
+    robot.connect()
+    robot.inner._mock_robot._q = start.copy()
+    robot.inner._mock_robot._fk = lambda q: np.zeros(6)
+    station = Station(RobotPlatform(robot), AgentOptions(move_options={'speed': 1.0, 'accel': 3.0},
+                                                         home_joints_rad=home.tolist()),
+                      physical=False).open(execute=True)
+    streamed = []
+    real = station._stream
+    station._stream = lambda path: (streamed.append(path), real(path))[1]
+    prepared = []
+    real_prepare = robot.prepare_motion
+    robot.prepare_motion = lambda: (prepared.append(True), real_prepare())[1]
+    station._prepared = True                 # an earlier motion, then a manual drag
+    receipt = station.home()
+    assert receipt.accepted, receipt.reason
+    assert prepared == [True]                # homing re-asserts control first
+    assert robot.collision.clearances(streamed[0]).min() >= robot.collision.margin_m
+    np.testing.assert_allclose(streamed[0][-1], home, atol=1e-9)
     station.close()
 
 

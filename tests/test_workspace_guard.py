@@ -19,6 +19,28 @@ class WorkspaceTests(unittest.TestCase):
             with self.assertRaises(SafetyViolation):
                 guard.check_path([0, 0, 0], target)
 
+    def test_tool_point_floor_holds_for_any_tool_tilt(self):
+        tip = 0.1358
+        guard = WorkspaceGuard([-1]*3, [1]*3, lambda q: q, lower_enabled=[False, False, False],
+                               floor_z_m=-0.005,
+                               floor_points_tool_m=[[0.04, 0, tip], [-0.04, 0, tip], [0, 0, tip]])
+        down = [0, np.pi, 0]                       # tool +z pointing straight down
+        guard.check_position([0.3, 0, tip - 0.004, *down])
+        with self.assertRaisesRegex(SafetyViolation, 'below the floor'):
+            guard.check_position([0.3, 0, tip - 0.006, *down])
+        # Tilted 43 degrees about y: a flange-height floor (0.1306) refused this pose although
+        # every fingertip is still above the floor.
+        tilt = np.radians(180 - 43)
+        flange_z = 0.130 - 0.0306
+        guard.check_position([0.3, 0, flange_z + 0.0306, 0, tilt, 0])
+        # Tilted about y, one open finger dips below the tool axis point.
+        low = guard.lowest_tool_point([0.3, 0, 0.2, 0, tilt, 0])
+        self.assertAlmostEqual(low, 0.2 - tip * np.cos(np.radians(43)) - 0.04 * np.sin(np.radians(43)), 6)
+        with self.assertRaisesRegex(SafetyViolation, 'full TCP pose'):
+            guard.check_position([0.3, 0, 0.2])
+        with self.assertRaises(SafetyViolation):
+            guard.check_path([0.3, 0, 0.2, *down], [0.3, 0, 0.0, *down])
+
     def test_safe_endpoints_unsafe_middle(self):
         guard = WorkspaceGuard([-1, -1, -1], [1, 1, 1],
                                lambda q: [0, 2*np.sin(np.pi*q[0]), 0])
