@@ -7,7 +7,7 @@
                         -> move over it, lower, release
 
 Dry run by default (plans and checks, sends nothing); ``--yes`` moves the arm.
-``--reset`` undoes a stack: the same pick, then a place on a random free table spot.
+``--reset`` spreads the red, green and blue blocks over the table, SPACING_M apart.
 Depth comes from the station (``agent.stereo_depth`` in the task config), and so do the
 joint speed and acceleration of every move (``agent.move_options``).
 """
@@ -27,9 +27,8 @@ import numpy as np
 from robot_toolkit.agent import Station
 from robot_toolkit.agent.remote import RemoteStation, remote_url
 from robot_toolkit.core.mathutils import matrix_to_pose, matrix_to_rotvec, pose_error, rotvec_to_matrix
-from robot_toolkit.perception.color_object import (GREEN_HSV_RANGES, RED_HSV_RANGES,
-                                                   judge_stack, localize_color_object,
-                                                   localize_scene)
+from robot_toolkit.perception.color_object import (RED_HSV_RANGES, judge_stack,
+                                                   localize_color_object, localize_scene)
 from robot_toolkit.perception.external_tools import Sam3Client, ToolRuntime
 
 # Finger tips sit this far beyond the control point along the tool axis (measured 2026-11-27).
@@ -42,7 +41,10 @@ JOINT_MARGIN_RAD = 0.09
 BRANCH_JUMP_RAD = 0.1
 DOWN = np.array([0.0, 0.0, -1.0])
 # Text prompts for the segmenter; colour thresholds failed when sun bleached the red top face.
-QUERIES = {'red': 'red cube', 'green': 'green cube'}
+QUERIES = {'red': 'red cube', 'green': 'green cube', 'blue': 'blue cube'}
+# Reset spreads these on the table, at least SPACING_M apart.
+BLOCKS = ('red', 'green', 'blue')
+SPACING_M = 0.10
 
 
 class Segmenter:
@@ -178,17 +180,17 @@ def jaw_heading(R):
 
 
 # --------------------------------------------------------------- perception
-def look_external(station, args, frames=3):
-    """Median top-face centre and height range of both blocks from the external camera."""
+def look_external(station, args, names=('red', 'green'), frames=3):
+    """Median top-face centre and height range of the named blocks from the external camera."""
     bounds = station.workspace_bounds()
     roi = {} if bounds is None else {'roi_lower_m': np.asarray(bounds[0]) - 0.10,
                                      'roi_upper_m': np.asarray(bounds[1]) + 0.10}
-    found = {'red': [], 'green': []}
+    found = {name: [] for name in names}
     for _ in range(frames):
         frame = station.capture_fresh([args.camera], warmup=2)[args.camera]
         scene = localize_scene(frame.rgb, frame.depth_m, frame.K, frame.T_world_optical,
-                               {'red': RED_HSV_RANGES, 'green': GREEN_HSV_RANGES},
-                               masks=args.segment(frame, args.camera), **roi)
+                               {name: RED_HSV_RANGES for name in names},
+                               masks=args.segment(frame, args.camera, names), **roi)
         for name, estimate in scene['objects'].items():
             if estimate.get('ok'):
                 found[name].append(estimate)
@@ -202,8 +204,8 @@ def look_external(station, args, frames=3):
     return result
 
 
-def look_wrist(station, args, frames=3):
-    """Red top face seen from the wrist: centre, upward normal, edge direction, size.
+def look_wrist(station, args, name, frames=3):
+    """Top face of the named block seen from the wrist: centre, upward normal, edge direction, size.
 
     ``partial`` (with only a rough centre) when the block runs off the image edge.
     """
@@ -217,7 +219,7 @@ def look_wrist(station, args, frames=3):
                                          hsv_ranges=RED_HSV_RANGES, plane_filter=False,
                                          allow_ambiguous=True, allow_clipped=True,
                                          footprint_slab_m=np.inf,
-                                         object_mask=args.segment(frame, 'wrist_camera', ('red',))['red'],
+                                         object_mask=args.segment(frame, 'wrist_camera', (name,))[name],
                                          **roi)
         if not estimate.get('ok'):
             continue
@@ -228,7 +230,7 @@ def look_wrist(station, args, frames=3):
     if len(readings) < 2:
         if partial:
             return {'partial': True, 'centre': np.median(partial, axis=0)}
-        raise Refused('the wrist camera does not see the red block')
+        raise Refused(f'the wrist camera does not see the {name} block')
     normal = np.array([0.0, 0.0, 1.0])
     normals = [r['top_normal_world'] for r in readings
                if r.get('top_normal_world') is not None and r.get('top_plane_fraction', 0) > 0.3]
@@ -245,10 +247,10 @@ def look_wrist(station, args, frames=3):
             'size': float(np.median([r['footprint_short_m'] for r in readings]))}
 
 
-def look_wrist_whole(station, args):
+def look_wrist_whole(station, args, name):
     """Wrist look, sliding the hover over the visible part until the whole block is in view."""
     for _ in range(3):
-        face = look_wrist(station, args)
+        face = look_wrist(station, args, name)
         if not face['partial']:
             return face
         here = np.asarray(station.read().T_world_control, float)
@@ -265,7 +267,7 @@ def look_wrist_whole(station, args):
         if target is None:
             raise Refused(f'no pose over the visible block at {np.round(position, 3).tolist()} is reachable')
         move(station, target, args, straight=False)
-    raise Refused('the wrist camera never sees the whole red block')
+    raise Refused(f'the wrist camera never sees the whole {name} block')
 
 
 # ---------------------------------------------------------------------- run
@@ -316,25 +318,15 @@ def run(station, args):
             raise Refused(f'the park pose {PARK_M} is not reachable')
         move(station, park, args, straight=False)
 
+    if args.reset:
+        return reset(station, args, start, park)
     blocks = look_external(station, args)
     red, green = blocks['red'], blocks['green']
     green_xy = np.asarray(green['top_center_world_m'][:2], float)
-    stacked = judge_stack(red, green, max_xy_m=args.max_xy_m).get('success')
-    if args.reset:
-        if not stacked and np.hypot(*(np.asarray(red['top_center_world_m'][:2]) - green_xy)) > 0.08:
-            print('already reset')
-            return 0
-        held = pick(station, args, red, start)
-        if held is None:
-            return 0
-        spot = free_spot(station, args, green_xy, held)
-        place(station, args, spot, TABLE_Z_M, held)
-        move(station, park, args, straight=False)
-        return judge_reset(station, args, spot)
-    if stacked:
+    if judge_stack(red, green, max_xy_m=args.max_xy_m).get('success'):
         print('already stacked')
         return 0
-    held = pick(station, args, red, start)
+    held = pick(station, args, red, start, 'red')
     if held is None:
         return 0
     place(station, args, green_xy, float(green['robust_z_range_m'][1]), held)
@@ -342,22 +334,59 @@ def run(station, args):
     return judge(station, args, green)
 
 
-def pick(station, args, red, start):
-    """Hover over the red block, read its top face from the wrist, grasp and lift it."""
-    red_top = float(red['robust_z_range_m'][1])
+def reset(station, args, start, park, rounds=6):
+    """Spread all blocks on the table, SPACING_M apart, near where they are now.
+
+    Each round moves one block: the highest one that is stacked or crowded goes to a free
+    table spot. The region is fixed from the first look so blocks do not wander away.
+    """
+    region = None
+    for _ in range(rounds):
+        blocks = look_external(station, args, BLOCKS)
+        xy = {n: np.asarray(b['top_center_world_m'][:2], float) for n, b in blocks.items()}
+        top = {n: float(b['robust_z_range_m'][1]) for n, b in blocks.items()}
+        if region is None:
+            points = np.stack(list(xy.values()))
+            centre = (points.min(0) + points.max(0)) / 2
+            half = np.maximum((points.max(0) - points.min(0)) / 2 + 0.08, 0.15)
+            lower, upper = (np.asarray(b, float)[:2] for b in station.workspace_bounds())
+            region = (np.maximum(centre - half, lower + 0.05), np.minimum(centre + half, upper - 0.05))
+        # Stacked blocks are crowded too; moving the highest first unstacks them top down.
+        crowded = [n for n in BLOCKS if any(np.hypot(*(xy[n] - xy[m])) < SPACING_M
+                                            for m in BLOCKS if m != n)]
+        if not crowded:
+            print('verdict: ' + ', '.join(f'{n} at {np.round(xy[n], 3).tolist()}' for n in BLOCKS)
+                  + ': reset', flush=True)
+            return 0
+        name = max(crowded, key=lambda n: top[n])
+        print(f'reset: moving {name}', flush=True)
+        held = pick(station, args, blocks[name], start, name)
+        if held is None:
+            return 0
+        others = [xy[n] for n in BLOCKS if n != name]
+        place(station, args, free_spot(station, args, others, held, region), TABLE_Z_M, held)
+        move(station, park, args, straight=False)
+        start = park
+    print('verdict: not reset within the round limit', flush=True)
+    return 1
+
+
+def pick(station, args, block, start, name):
+    """Hover over the named block, read its top face from the wrist, grasp and lift it."""
+    block_top = float(block['robust_z_range_m'][1])
     args.floor_z = TABLE_Z_M + 0.005
     hover = None
     here = jaw_heading(start[:3, :3])
-    if red.get('footprint_yaw_rad') is not None and float(red.get('footprint_fill') or 0) >= 0.7:
-        here = float(red['footprint_yaw_rad'])
+    if block.get('footprint_yaw_rad') is not None and float(block.get('footprint_fill') or 0) >= 0.7:
+        here = float(block['footprint_yaw_rad'])
     yaws = sorted(np.radians(np.arange(0, 360, 15)),
                   key=lambda a: abs(np.angle(np.exp(4j * (a - here)))))
     seed = stable_q(station)
     for tilt in (0.0, 10.0, 20.0):
         for lift in (args.hover_m, 0.07, 0.05):
             for R in orientations(DOWN, yaws, tilts=(tilt,)):
-                candidate = pose([*red['top_center_world_m'][:2],
-                                  red_top + FINGERTIP_M + lift], R)
+                candidate = pose([*block['top_center_world_m'][:2],
+                                  block_top + FINGERTIP_M + lift], R)
                 if reachable(station, candidate, seed) is not None:
                     hover = candidate
                     break
@@ -366,21 +395,21 @@ def pick(station, args, red, start):
         if hover is not None:
             break
     if hover is None:
-        raise Refused('no pose above the red block is reachable')
-    print(f'1. above red at {np.round(hover[:3, 3], 3).tolist()}', flush=True)
+        raise Refused(f'no pose above the {name} block is reachable')
+    print(f'1. above {name} at {np.round(hover[:3, 3], 3).tolist()}', flush=True)
     move(station, hover, args, straight=False)
     if not args.yes:
         print('dry run: the approach is planned and checked; the rest needs the wrist view')
         return None
     gripper(station, 1.0, args)
 
-    face = look_wrist_whole(station, args)
+    face = look_wrist_whole(station, args, name)
     above, grasp = grasp_poses(station, face, args)
     move(station, above, args, straight=True)
-    face = look_wrist_whole(station, args)      # closer view, one refinement
+    face = look_wrist_whole(station, args, name)      # closer view, one refinement
     above, grasp = grasp_poses(station, face, args)
     tilt = np.degrees(np.arccos(face['normal'][2]))
-    print(f'2. red face {np.round(face["centre"], 3).tolist()} tilt {tilt:.0f} deg, '
+    print(f'2. {name} face {np.round(face["centre"], 3).tolist()} tilt {tilt:.0f} deg, '
           f'edge {face["size"] * 1000:.0f} mm', flush=True)
     move(station, above, args, straight=True)
     args.floor_z = float(face['centre'][2]) - face['size'] + 0.005
@@ -393,7 +422,7 @@ def pick(station, args, red, start):
     held_tool = gripped[:3, :3].T @ (face['centre'] - gripped[:3, 3])
     held_tool[2] = 0.0
     move(station, above, args, straight=True)
-    return {'face': face, 'grasp': grasp, 'held_tool': held_tool}
+    return {'name': name, 'face': face, 'grasp': grasp, 'held_tool': held_tool}
 
 
 def place_pose(station, args, target_xy, surface_z, held):
@@ -425,7 +454,7 @@ def place(station, args, target_xy, surface_z, held):
     args.floor_z = surface_z + 0.005
     move(station, over, args, straight=False)
     for attempt in range(3):
-        held_now = held_block(station, args, target_xy, surface_z, held['face']['size'])
+        held_now = held_block(station, args, target_xy, surface_z, held['face']['size'], held['name'])
         if held_now is None:
             print('   the external camera cannot see the held block; releasing as planned')
             break
@@ -443,10 +472,9 @@ def place(station, args, target_xy, surface_z, held):
     move(station, over, args, straight=True)
 
 
-def free_spot(station, args, green_xy, held, clearance_m=0.10, half_m=0.05):
-    """A random reachable table spot at least ``clearance_m`` from the green block whose
-    ``half_m`` neighbourhood the external camera sees as bare table (no bowl, no block)."""
-    lower, upper = (np.asarray(b, float) for b in station.workspace_bounds())
+def free_spot(station, args, others_xy, held, region, half_m=0.05):
+    """A random reachable spot in ``region`` (xy lower, upper), SPACING_M from ``others_xy``,
+    whose ``half_m`` neighbourhood the external camera sees as bare table."""
     frame = station.capture_fresh([args.camera], warmup=1)[args.camera]
     d, K, T = frame.depth_m, np.asarray(frame.K, float), np.asarray(frame.T_world_optical, float)
     rows, cols = np.nonzero(np.isfinite(d) & (d > 0.05))
@@ -454,9 +482,9 @@ def free_spot(station, args, green_xy, held, clearance_m=0.10, half_m=0.05):
     points = np.stack([(cols - K[0, 2]) / K[0, 0] * z, (rows - K[1, 2]) / K[1, 1] * z, z], 1) \
         @ T[:3, :3].T + T[:3, 3]
     rng = np.random.default_rng()
-    for _ in range(60):
-        xy = rng.uniform(lower[:2] + 0.05, upper[:2] - 0.05)
-        if np.hypot(*(xy - green_xy)) < clearance_m:
+    for _ in range(80):
+        xy = rng.uniform(*region)
+        if any(np.hypot(*(xy - other)) < SPACING_M for other in others_xy):
             continue
         near = points[np.all(np.abs(points[:, :2] - xy) < half_m, axis=1), 2]
         # Measured 98th percentiles: bare table 5-11 mm (stereo noise), bowl/blocks 45-65 mm.
@@ -464,33 +492,10 @@ def free_spot(station, args, green_xy, held, clearance_m=0.10, half_m=0.05):
             continue
         if place_pose(station, args, xy, TABLE_Z_M, held):
             return xy
-    raise Refused('no free, visible and reachable table spot for the red block')
+    raise Refused(f'no free, visible and reachable table spot for the {held["name"]} block')
 
 
-def judge_reset(station, args, spot):
-    """The red block stands on the table near ``spot``, voted over five frames."""
-    seen = []
-    for _ in range(5):
-        frame = station.capture_fresh([args.camera], warmup=2)[args.camera]
-        red = localize_scene(frame.rgb, frame.depth_m, frame.K, frame.T_world_optical,
-                             {'red': RED_HSV_RANGES}, masks=args.segment(frame, args.camera, ('red',)))
-        estimate = red['objects']['red']
-        if estimate.get('ok'):
-            seen.append((estimate['top_center_world_m'][:2], estimate['robust_z_range_m'][1]))
-    if len(seen) < 3:
-        print('verdict: the external camera does not see the red block')
-        return 1
-    xy = np.median([s[0] for s in seen], axis=0)
-    top = float(np.median([s[1] for s in seen]))
-    error = float(np.hypot(*(xy - spot)))
-    # The camera sees no bottom; a block on the table tops out near its edge, a stacked one near twice it.
-    ok = error <= args.max_xy_m and top <= TABLE_Z_M + 0.06
-    print(f'verdict: red on the table at {np.round(xy, 3).tolist()} ({error * 1000:.1f} mm from '
-          f'the spot, top z {top * 1000:.0f} mm): {"reset" if ok else "not reset"}', flush=True)
-    return 0 if ok else 1
-
-
-def held_block(station, args, green_xy, green_top, size):
+def held_block(station, args, target_xy, surface_z, size, name):
     """Centre of the held block: its camera-facing face plus half the measured edge.
 
     The gripper hides the held block's top, so its visible "top" is the upper rim of the
@@ -500,14 +505,14 @@ def held_block(station, args, green_xy, green_top, size):
     readings = []
     for _ in range(3):
         frame = station.capture_fresh([args.camera], warmup=1)[args.camera]
-        mask = args.segment(frame, args.camera, ('red',))['red']
+        mask = args.segment(frame, args.camera, (name,))[name]
         rows, cols = np.nonzero(mask & np.isfinite(frame.depth_m) & (frame.depth_m > 0.05))
         z = frame.depth_m[rows, cols]
         K, T = np.asarray(frame.K, float), np.asarray(frame.T_world_optical, float)
         rays = np.stack([(cols - K[0, 2]) / K[0, 0], (rows - K[1, 2]) / K[1, 1], np.ones_like(z)], 1)
         points = (rays * z[:, None]) @ T[:3, :3].T + T[:3, 3]
-        keep = (np.all(np.abs(points[:, :2] - green_xy) < 0.08, axis=1)
-                & (points[:, 2] > green_top + 0.01) & (points[:, 2] < green_top + 0.15))
+        keep = (np.all(np.abs(points[:, :2] - target_xy) < 0.08, axis=1)
+                & (points[:, 2] > surface_z + 0.01) & (points[:, 2] < surface_z + 0.15))
         points = points[keep]
         if len(points) < 100:
             continue
@@ -535,7 +540,7 @@ def judge(station, args, green_before):
     for _ in range(5):
         frame = station.capture_fresh([args.camera], warmup=2)[args.camera]
         scene = localize_scene(frame.rgb, frame.depth_m, frame.K, frame.T_world_optical,
-                               {'red': RED_HSV_RANGES, 'green': GREEN_HSV_RANGES},
+                               {'red': RED_HSV_RANGES, 'green': RED_HSV_RANGES},
                                masks=args.segment(frame, args.camera), **roi)
         votes.append(judge_stack(scene['objects']['red'], green_before, max_xy_m=args.max_xy_m))
         for name in ('red', 'green'):
@@ -588,7 +593,7 @@ def main(argv=None):
     parser.add_argument('--sam3-url', default='http://127.0.0.1:6767')
     parser.add_argument('--yes', action='store_true', help='move the arm')
     parser.add_argument('--reset', action='store_true',
-                        help='take the red block off and put it on a random free table spot')
+                        help='spread all blocks on the table, apart, near where they are')
     args = parser.parse_args(argv)
     args.floor_z = TABLE_Z_M + 0.005
     args.motion_s = 0.0
