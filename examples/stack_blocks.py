@@ -26,9 +26,10 @@ import numpy as np
 from robot_toolkit.agent import Station
 from robot_toolkit.agent.remote import RemoteStation, remote_url
 from robot_toolkit.core.mathutils import matrix_to_pose, matrix_to_rotvec, pose_error, rotvec_to_matrix
-from robot_toolkit.perception.color_object import (GREEN_HSV_RANGES, RED_HSV_RANGES, color_mask,
+from robot_toolkit.perception.color_object import (GREEN_HSV_RANGES, RED_HSV_RANGES,
                                                    judge_stack, localize_color_object,
                                                    localize_scene)
+from robot_toolkit.perception.external_tools import Sam3Client, ToolRuntime
 
 # Finger tips sit this far beyond the control point along the tool axis (measured 2026-11-27).
 FINGERTIP_M = 0.0158
@@ -39,6 +40,28 @@ JOINT_MARGIN_RAD = 0.09
 # A larger joint change between 5 mm line samples means IK switched branch.
 BRANCH_JUMP_RAD = 0.1
 DOWN = np.array([0.0, 0.0, -1.0])
+# Text prompts for the segmenter; colour thresholds failed when sun bleached the red top face.
+QUERIES = {'red': 'red cube', 'green': 'green cube'}
+
+
+class Segmenter:
+    """Object masks by name from SAM3."""
+
+    def __init__(self, url):
+        self.client = Sam3Client(ToolRuntime('sam3', root=Path.home() / '.local/share/robot-toolkit-tools',
+                                             endpoint=url, enabled=True, timeout_s=30.0))
+        self.calls = 0
+
+    def __call__(self, frame, camera, names=('red', 'green')) -> dict:
+        masks = {}
+        for name in names:
+            self.calls += 1
+            result = self.client.segment(frame.rgb, QUERIES[name], camera=camera,
+                                         observation_id=f'{camera}-{self.calls}')
+            best = max(result.detections, key=lambda d: d.score, default=None)
+            masks[name] = (best.mask if best is not None
+                           else np.zeros(frame.rgb.shape[:2], dtype=bool))
+        return masks
 
 
 # ------------------------------------------------------------------ motion
@@ -163,7 +186,8 @@ def look_external(station, args, frames=3):
     for _ in range(frames):
         frame = station.capture_fresh([args.camera], warmup=2)[args.camera]
         scene = localize_scene(frame.rgb, frame.depth_m, frame.K, frame.T_world_optical,
-                               {'red': RED_HSV_RANGES, 'green': GREEN_HSV_RANGES}, **roi)
+                               {'red': RED_HSV_RANGES, 'green': GREEN_HSV_RANGES},
+                               masks=args.segment(frame, args.camera), **roi)
         for name, estimate in scene['objects'].items():
             if estimate.get('ok'):
                 found[name].append(estimate)
@@ -177,7 +201,7 @@ def look_external(station, args, frames=3):
     return result
 
 
-def look_wrist(station, frames=3):
+def look_wrist(station, args, frames=3):
     """Red top face seen from the wrist: centre, upward normal, edge direction, size.
 
     ``partial`` (with only a rough centre) when the block runs off the image edge.
@@ -191,7 +215,9 @@ def look_wrist(station, frames=3):
         estimate = localize_color_object(frame.rgb, frame.depth_m, frame.K, frame.T_world_optical,
                                          hsv_ranges=RED_HSV_RANGES, plane_filter=False,
                                          allow_ambiguous=True, allow_clipped=True,
-                                         footprint_slab_m=np.inf, **roi)
+                                         footprint_slab_m=np.inf,
+                                         object_mask=args.segment(frame, 'wrist_camera', ('red',))['red'],
+                                         **roi)
         if not estimate.get('ok'):
             continue
         if estimate.get('clipped') or estimate.get('footprint_yaw_rad') is None:
@@ -221,7 +247,7 @@ def look_wrist(station, frames=3):
 def look_wrist_whole(station, args):
     """Wrist look, sliding the hover over the visible part until the whole block is in view."""
     for _ in range(3):
-        face = look_wrist(station)
+        face = look_wrist(station, args)
         if not face['partial']:
             return face
         here = np.asarray(station.read().T_world_control, float)
@@ -402,7 +428,7 @@ def held_block(station, args, green_xy, green_top, size):
     readings = []
     for _ in range(3):
         frame = station.capture_fresh([args.camera], warmup=1)[args.camera]
-        mask = color_mask(frame.rgb, RED_HSV_RANGES) > 0
+        mask = args.segment(frame, args.camera, ('red',))['red']
         rows, cols = np.nonzero(mask & np.isfinite(frame.depth_m) & (frame.depth_m > 0.05))
         z = frame.depth_m[rows, cols]
         K, T = np.asarray(frame.K, float), np.asarray(frame.T_world_optical, float)
@@ -437,7 +463,8 @@ def judge(station, args, green_before):
     for _ in range(5):
         frame = station.capture_fresh([args.camera], warmup=2)[args.camera]
         scene = localize_scene(frame.rgb, frame.depth_m, frame.K, frame.T_world_optical,
-                               {'red': RED_HSV_RANGES, 'green': GREEN_HSV_RANGES}, **roi)
+                               {'red': RED_HSV_RANGES, 'green': GREEN_HSV_RANGES},
+                               masks=args.segment(frame, args.camera), **roi)
         votes.append(judge_stack(scene['objects']['red'], green_before, max_xy_m=args.max_xy_m))
         for name in ('red', 'green'):
             if scene['objects'][name].get('ok'):
@@ -485,10 +512,12 @@ def main(argv=None):
     parser.add_argument('--grasp-inset-m', type=float, default=0.015)
     parser.add_argument('--release-gap-m', type=float, default=0.008)
     parser.add_argument('--max-xy-m', type=float, default=0.03)
+    parser.add_argument('--sam3-url', default='http://127.0.0.1:6767')
     parser.add_argument('--yes', action='store_true', help='move the arm')
     args = parser.parse_args(argv)
     args.floor_z = TABLE_Z_M + 0.005
     args.motion_s = 0.0
+    args.segment = Segmenter(args.sam3_url)
     began = time.monotonic()
     url = remote_url(args.station_url)
     station = (RemoteStation(url) if url else Station.from_task(args.task)).open(execute=args.yes)

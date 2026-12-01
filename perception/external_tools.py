@@ -302,7 +302,9 @@ class Sam3Client(_HttpToolClient):
                 bbox = (int(columns.min()), int(rows.min()),
                         int(columns.max() - columns.min() + 1), int(rows.max() - rows.min() + 1))
                 score = float(entry['score'])
-                if (tuple(entry['bbox_xywh']) != bbox or entry['mask_area'] != len(rows)
+                # The pinned server reports width/height as max - min (one pixel short).
+                if (np.max(np.abs(np.subtract(entry['bbox_xywh'], bbox))) > 1
+                        or entry['mask_area'] != len(rows)
                         or not math.isfinite(score) or not 0 <= score <= 1):
                     raise ValueError('mask geometry or score disagrees')
                 if score >= score_threshold:

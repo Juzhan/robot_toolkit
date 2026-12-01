@@ -261,8 +261,12 @@ def localize_color_object(rgb, depth_m, K, T_world_optical, *,
                           open_kernel_px: int = 3,
                           allow_clipped: bool = False,
                           allow_ambiguous: bool = False,
-                          footprint_slab_m: float | None = None) -> dict:
+                          footprint_slab_m: float | None = None,
+                          object_mask=None) -> dict:
     """Return ``{'ok': True, ...}`` with the object position, or a labelled rejection.
+
+    ``object_mask`` (HxW bool, e.g. from a segmentation network) replaces the colour
+    threshold; everything after the mask is the same.
 
     ``point_world_m`` is the median of the back-projected surface points (the
     visible faces, not the geometric centre); ``aabb_center_world_m`` and
@@ -298,7 +302,13 @@ def localize_color_object(rgb, depth_m, K, T_world_optical, *,
     if min(fx, fy) <= 0:
         raise ValueError('K must carry positive focal lengths')
 
-    mask = color_mask(image, ranges, open_kernel_px=open_kernel_px)
+    if object_mask is None:
+        mask = color_mask(image, ranges, open_kernel_px=open_kernel_px)
+    else:
+        object_mask = np.asarray(object_mask, dtype=bool)
+        if object_mask.shape != image.shape[:2]:
+            raise ValueError('object_mask must match the image size')
+        mask = object_mask.astype(np.uint8) * 255
 
     roi = None
     cropped_out = None
@@ -562,19 +572,21 @@ def judge_stack(red: dict, green: dict, *, max_xy_m: float = 0.03,
 
 def localize_scene(rgb, depth_m, K, T_world_optical, objects: dict, *,
                    plane_filter: bool = True, min_height_m: float = 0.006,
-                   **options) -> dict:
+                   masks: dict | None = None, **options) -> dict:
     """Localize several colour objects against one shared support plane.
 
     Two objects must not each fit their own table plane: a small bias between the
     fits turns into a fake vertical gap, which is exactly the quantity a stacking
     judge reads. Detect first, fit one plane around the union of the boxes, then
-    re-measure both objects against it.
+    re-measure both objects against it. ``masks`` maps names to segmentation masks
+    that replace the colour thresholds.
     """
     if not isinstance(objects, dict) or not objects:
         raise ValueError('objects must map names to HSV ranges')
+    masks = masks or {}
     without_plane = {name: localize_color_object(rgb, depth_m, K, T_world_optical,
                                                  hsv_ranges=ranges, plane_filter=False,
-                                                 **options)
+                                                 object_mask=masks.get(name), **options)
                      for name, ranges in objects.items()}
     boxes = [estimate['bbox_xywh'] for estimate in without_plane.values()
              if estimate.get('ok')]
@@ -591,7 +603,8 @@ def localize_scene(rgb, depth_m, K, T_world_optical, objects: dict, *,
     return {'plane': plane,
             'objects': {name: localize_color_object(rgb, depth_m, K, T_world_optical,
                                                     hsv_ranges=ranges, plane=plane,
-                                                    min_height_m=min_height_m, **options)
+                                                    min_height_m=min_height_m,
+                                                    object_mask=masks.get(name), **options)
                         for name, ranges in objects.items()}}
 
 
