@@ -83,7 +83,25 @@ def build_server(station: Station, token: str) -> RpcServer:
     }
     for name, handler in reads.items():
         server.register('station.' + name, handler, readonly=name != 'stop', unlocked=True)
+    _register_block_task(server, station)
     return server
+
+
+def _register_block_task(server: RpcServer, station: Station) -> None:
+    """Block-task operations run beside the devices and SAM3, so a client needs only HTTP."""
+    from . import blocks
+
+    def reset_blocks(seed: int | None = None) -> dict:
+        return {'reset': not blocks.run(station, blocks.Settings(reset=True, seed=seed))}
+
+    def stack_verdict(green_anchor: dict | None = None, *, camera: str = 'external_camera',
+                      max_xy_m: float = 0.03, gap_range_m=(-0.01, 0.03)) -> dict:
+        settings = blocks.Settings(camera=camera, max_xy_m=float(max_xy_m),
+                                   gap_range_m=tuple(float(v) for v in gap_range_m))
+        return blocks.stack_verdict(station, settings, green_anchor)
+
+    server.register('task.reset_blocks', reset_blocks)
+    server.register('task.stack_verdict', stack_verdict, readonly=True, unlocked=True)
 
 
 def _token(path: Path) -> str:

@@ -153,8 +153,10 @@ state = station.read(); frames = station.capture()
 station.move_pose(target, gripper=1.0)
 ```
 
-- StrangeLoop：`ROBOT_STATION_URL=http://<机器人IP>:8770 ROBOT_STATION_TOKEN=... sl run environment=real_robot ...`
-  （`real_robot.yaml` 的 `station_url`；判定成功要用 OpenCV，客户端环境需装）；
+- StrangeLoop：`ROBOT_STATION_TOKEN=... sl run environment=real_station_rpc ...`，默认连
+  `http://10.76.7.228:8770`（`ROBOT_STATION_URL` 可改）；StrangeLoop 那边不需要部署 robot_toolkit：
+  识别（SAM3，只在本机 127.0.0.1:6767）、叠块判定和自动复位都由本机服务的 `task.stack_verdict` /
+  `task.reset_blocks` 执行，`REAL_AUTO_RESET=true` 才会在每个 episode 前自动复位；
 - 运动指令串行执行；`stop`、`read`、`capture` 在运动中也会立即应答，`stop` 会中断正在执行的移动；
 - 它机器上的 `nudge` / `red-cube` / `examples/stack_blocks.py` 加 `--station-url http://<机器人IP>:8770`
   （或设 `ROBOT_STATION_URL`）就会用这个服务，不再打开本地设备；`nudge` 和抓方块仍需 `--yes`，
