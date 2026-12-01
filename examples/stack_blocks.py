@@ -45,6 +45,13 @@ QUERIES = {'red': 'red cube', 'green': 'green cube', 'blue': 'blue cube'}
 # Reset spreads these on the table, at least SPACING_M apart.
 BLOCKS = ('red', 'green', 'blue')
 SPACING_M = 0.10
+# Reset only needs the block somewhere free: drop it from this height, no camera servo.
+RESET_DROP_M = 0.015
+# Gripper fully open, and the gap left on each side of a block before the fingers close.
+GRIPPER_MAX_M = 0.08
+FINGER_CLEARANCE_M = 0.008
+# Finger cross-section seen from above, as a radius around the finger's centre line.
+FINGER_RADIUS_M = 0.008
 
 
 class Segmenter:
@@ -214,11 +221,10 @@ def look_wrist(station, args, name, frames=3):
         frame = station.capture_fresh(['wrist_camera'], warmup=1)['wrist_camera']
         here = np.asarray(station.read().T_world_control, float)[:3, 3]
         roi = {'roi_lower_m': here - [0.10, 0.10, 0.20], 'roi_upper_m': here + [0.10, 0.10, 0.01]}
-        # All points, not a top slab: a tilted block's top slab is a strip.
+        # The top face is sliced along its own normal, so tilted blocks keep a whole face.
         estimate = localize_color_object(frame.rgb, frame.depth_m, frame.K, frame.T_world_optical,
                                          hsv_ranges=RED_HSV_RANGES, plane_filter=False,
                                          allow_ambiguous=True, allow_clipped=True,
-                                         footprint_slab_m=np.inf,
                                          object_mask=args.segment(frame, 'wrist_camera', (name,))[name],
                                          **roi)
         if not estimate.get('ok'):
@@ -242,7 +248,8 @@ def look_wrist(station, args, name, frames=3):
             normal = candidate
     yaws = np.array([r['footprint_yaw_rad'] for r in readings])
     yaw = float(np.angle(np.mean(np.exp(4j * yaws))) / 4.0)   # 90 deg symmetric mean
-    return {'partial': False, 'centre': np.median([r['top_center_world_m'] for r in readings], 0),
+    return {'partial': False,
+            'centre': np.median([r['top_face_center_world_m'] for r in readings], 0),
             'normal': normal, 'yaw': yaw,
             'size': float(np.median([r['footprint_short_m'] for r in readings]))}
 
@@ -286,27 +293,49 @@ def orientations(down, yaws, tilts=(0.0, 10.0, 20.0)):
                 yield rotvec_to_matrix(axis * np.radians(tilt)) @ R
 
 
-def grasp_poses(station, face, args):
-    """Pre-grasp and grasp control poses on the measured face, first reachable orientation."""
+def grasp_poses(station, face, args, neighbours=()):
+    """Pre-grasp and grasp control poses on the measured face, first reachable orientation
+    whose fingers stay clear of ``neighbours``.
+
+    Neighbours are ``(xy offset from this block, top z, edge)`` from the external camera: its
+    bias (~25 mm in x here) is common to all blocks, so offsets placed on the wrist's face
+    centre stay consistent where absolute external positions would not.
+    """
     inset = min(args.grasp_inset_m, 0.5 * face['size'])
     tip = face['centre'] - face['normal'] * inset
+    half_open = 0.5 * (face['size'] + 2 * FINGER_CLEARANCE_M)
     seed = stable_q(station)
     here = jaw_heading(np.asarray(station.read().T_world_control, float)[:3, :3])
     yaws = [face['yaw'] + k * np.pi / 2 for k in range(4)]
     yaws.sort(key=lambda a: abs(np.angle(np.exp(1j * (a - here)))))
     for R in orientations(-face['normal'], yaws):
+        fingers = [tip[:2] + side * half_open * R[:2, 0] for side in (-1, 1)]
+        # A neighbour whose top is below the finger tips cannot be hit from above.
+        if any(np.hypot(*(finger - face['centre'][:2] - offset)) < 0.71 * edge + FINGER_RADIUS_M
+               for finger in fingers for offset, top, edge in neighbours if top > tip[2] - 0.005):
+            continue
         grasp = pose(tip - R[:, 2] * FINGERTIP_M, R)
         above = pose(grasp[:3, 3] - R[:, 2] * 0.06, R)
         q = reachable(station, above, seed)
         if q is not None and reachable(station, grasp, q) is not None:
             return above, grasp
-    raise Refused('no jaw orientation on the red faces is reachable')
+    raise Refused('no reachable jaw orientation keeps the fingers clear of the other blocks')
 
 
 def run(station, args):
     if args.yes:
         station.prepare()
     start = np.asarray(station.read().T_world_control, float)
+    if start[2, 3] < TABLE_Z_M + 0.12:
+        # A run that stopped mid-grasp leaves the hand among the blocks: leave straight up first.
+        seed = stable_q(station)
+        for lift in (0.08, 0.05, 0.03):
+            up = start.copy()
+            up[2, 3] += lift
+            if reachable(station, up, seed) is not None:
+                move(station, up, args, straight=True)
+                start = up
+                break
     park = start
     if float(np.linalg.norm(start[:3, 3] - PARK_M)) > 0.02:
         # Parking only clears the external view, so any tilt that reaches it will do.
@@ -326,12 +355,20 @@ def run(station, args):
     if judge_stack(red, green, max_xy_m=args.max_xy_m).get('success'):
         print('already stacked')
         return 0
-    held = pick(station, args, red, start, 'red')
+    held = pick(station, args, red, start, 'red', neighbours_of(blocks, 'red'))
     if held is None:
         return 0
     place(station, args, green_xy, float(green['robust_z_range_m'][1]), held)
     move(station, park, args, straight=False)
     return judge(station, args, green)
+
+
+def neighbours_of(blocks, name):
+    """(xy offset from ``name``, top z, edge) of every other block, external camera."""
+    here = np.asarray(blocks[name]['top_center_world_m'][:2], float)
+    return [(np.asarray(b['top_center_world_m'][:2], float) - here,
+             float(b['robust_z_range_m'][1]), float(b['footprint_short_m']))
+            for n, b in blocks.items() if n != name]
 
 
 def reset(station, args, start, park, rounds=6):
@@ -360,18 +397,19 @@ def reset(station, args, start, park, rounds=6):
             return 0
         name = max(crowded, key=lambda n: top[n])
         print(f'reset: moving {name}', flush=True)
-        held = pick(station, args, blocks[name], start, name)
+        held = pick(station, args, blocks[name], start, name, neighbours_of(blocks, name))
         if held is None:
             return 0
         others = [xy[n] for n in BLOCKS if n != name]
-        place(station, args, free_spot(station, args, others, held, region), TABLE_Z_M, held)
+        place(station, args, free_spot(station, args, others, held, region), TABLE_Z_M, held,
+              precise=False)
         move(station, park, args, straight=False)
         start = park
     print('verdict: not reset within the round limit', flush=True)
     return 1
 
 
-def pick(station, args, block, start, name):
+def pick(station, args, block, start, name, neighbours=()):
     """Hover over the named block, read its top face from the wrist, grasp and lift it."""
     block_top = float(block['robust_z_range_m'][1])
     args.floor_z = TABLE_Z_M + 0.005
@@ -404,14 +442,16 @@ def pick(station, args, block, start, name):
     gripper(station, 1.0, args)
 
     face = look_wrist_whole(station, args, name)
-    above, grasp = grasp_poses(station, face, args)
+    above, grasp = grasp_poses(station, face, args, neighbours)
     move(station, above, args, straight=True)
     face = look_wrist_whole(station, args, name)      # closer view, one refinement
-    above, grasp = grasp_poses(station, face, args)
+    above, grasp = grasp_poses(station, face, args, neighbours)
     tilt = np.degrees(np.arccos(face['normal'][2]))
     print(f'2. {name} face {np.round(face["centre"], 3).tolist()} tilt {tilt:.0f} deg, '
           f'edge {face["size"] * 1000:.0f} mm', flush=True)
     move(station, above, args, straight=True)
+    # Open just past the block so the fingers fit between neighbours.
+    gripper(station, min(1.0, (face['size'] + 2 * FINGER_CLEARANCE_M) / GRIPPER_MAX_M), args)
     args.floor_z = float(face['centre'][2]) - face['size'] + 0.005
     move(station, grasp, args, straight=True)
     width = gripper(station, 0.0, args)
@@ -425,11 +465,11 @@ def pick(station, args, block, start, name):
     return {'name': name, 'face': face, 'grasp': grasp, 'held_tool': held_tool}
 
 
-def place_pose(station, args, target_xy, surface_z, held):
-    """Pose over ``target_xy`` that releases the held block ``release_gap_m`` above ``surface_z``."""
+def place_pose(station, args, target_xy, surface_z, held, gap_m):
+    """Pose over ``target_xy`` that releases the held block ``gap_m`` above ``surface_z``."""
     face = held['face']
-    release_z = surface_z + args.release_gap_m + face['size'] - min(args.grasp_inset_m,
-                                                                    0.5 * face['size']) + FINGERTIP_M
+    release_z = surface_z + gap_m + face['size'] - min(args.grasp_inset_m,
+                                                       0.5 * face['size']) + FINGERTIP_M
     seed = stable_q(station)
     # Level the held block again: the jaws turned with the face, so straight down puts it flat.
     yaws = [jaw_heading(held['grasp'][:3, :3]) + k * np.pi / 2 for k in range(4)]
@@ -444,16 +484,21 @@ def place_pose(station, args, target_xy, surface_z, held):
     return None
 
 
-def place(station, args, target_xy, surface_z, held):
-    """Carry the held block over ``target_xy``, servo it there with the external camera, release."""
+def place(station, args, target_xy, surface_z, held, *, precise=True):
+    """Carry the held block over ``target_xy`` and release it.
+
+    ``precise`` servos it there with the external camera and releases ``release_gap_m``
+    above the surface; otherwise it is dropped from ``RESET_DROP_M`` where the arm put it.
+    """
     target_xy = np.asarray(target_xy, float)
-    found = place_pose(station, args, target_xy, surface_z, held)
+    gap = args.release_gap_m if precise else RESET_DROP_M
+    found = place_pose(station, args, target_xy, surface_z, held, gap)
     if found is None:
         raise Refused(f'no pose over {np.round(target_xy, 3).tolist()} is reachable with the block')
     over, release_z = found
     args.floor_z = surface_z + 0.005
     move(station, over, args, straight=False)
-    for attempt in range(3):
+    for attempt in range(3 if precise else 0):
         held_now = held_block(station, args, target_xy, surface_z, held['face']['size'], held['name'])
         if held_now is None:
             print('   the external camera cannot see the held block; releasing as planned')
@@ -490,7 +535,7 @@ def free_spot(station, args, others_xy, held, region, half_m=0.05):
         # Measured 98th percentiles: bare table 5-11 mm (stereo noise), bowl/blocks 45-65 mm.
         if len(near) < 200 or np.percentile(near, 98) > TABLE_Z_M + 0.018:
             continue
-        if place_pose(station, args, xy, TABLE_Z_M, held):
+        if place_pose(station, args, xy, TABLE_Z_M, held, RESET_DROP_M):
             return xy
     raise Refused(f'no free, visible and reachable table spot for the {held["name"]} block')
 

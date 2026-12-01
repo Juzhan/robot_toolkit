@@ -460,6 +460,12 @@ def localize_color_object(rgb, depth_m, K, T_world_optical, *,
                               if footprint_slab_m is None else float(footprint_slab_m))
     outline = world_points[world_points[:, 2] >= slab]
     top_normal, top_fraction = top_face_normal(world_points)
+    if top_normal is not None and footprint_slab_m is None:
+        # Measure the slab along the top face's own normal: a tilted face is then still one
+        # slab, and side walls seen obliquely (off-centre in a close camera) stay out of it.
+        along = world_points @ top_normal
+        outline = world_points[along >= np.percentile(along, 95) - 0.005]
+    top_face_center = outline.mean(axis=0) if len(outline) >= 6 else top_center
     if len(outline) < 6:
         outline = top_band if len(top_band) >= 6 else world_points
     try:
@@ -494,6 +500,7 @@ def localize_color_object(rgb, depth_m, K, T_world_optical, *,
         'point_camera_m': [float(v) for v in center],
         'point_world_m': [float(v) for v in median],
         'top_center_world_m': [float(v) for v in top_center],
+        'top_face_center_world_m': [float(v) for v in top_face_center],
         'aabb_center_world_m': [float(v) for v in (lower + upper) / 2.0],
         'aabb_size_m': [float(v) for v in upper - lower],
         'robust_center_world_m': [float(v) for v in (robust_lower + robust_upper) / 2.0],
