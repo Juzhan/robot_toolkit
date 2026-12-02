@@ -9,6 +9,9 @@ or main distribution); the planner connects with
 
     python -m robot_toolkit.agent.uni ur5e_session --execute --run-id trial-001 \\
         --instruction "put the cube in the bowl" --output-dir ./env-runs/trial-001
+
+With ``--station-url`` (or ``ROBOT_STATION_URL``) it drives a served station instead of
+opening the devices itself, so UNI, StrangeLoop and other clients share one station.
 """
 
 from __future__ import annotations
@@ -260,13 +263,22 @@ def main(argv=None) -> int:
     parser.add_argument('task', help='robot_toolkit task config name or path')
     parser.add_argument('--execute', action='store_true', help='allow motion (default: observation only)')
     parser.add_argument('--mock', action='store_true')
+    parser.add_argument('--station-url', default='',
+                        help='use the served station (robot_toolkit.agent.remote serve) instead of opening '
+                             'the devices here; or set ROBOT_STATION_URL')
     parser.add_argument('--run-id', required=True)
     parser.add_argument('--instruction', required=True)
     parser.add_argument('--output-dir', required=True)
     parser.add_argument('--host', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=19320)
     args = parser.parse_args(argv)
-    station = Station.from_task(args.task, mock=args.mock).open(execute=args.execute)
+    from .remote import RemoteStation, remote_url
+
+    url = remote_url(args.station_url)
+    if url is not None and args.mock:
+        raise SystemExit('--mock is local; a served station runs its own devices')
+    station = (RemoteStation(url) if url is not None
+               else Station.from_task(args.task, mock=args.mock)).open(execute=args.execute)
     try:
         service = build_service(station, args.output_dir, episode_id=args.run_id, instruction=args.instruction)
     except BaseException:

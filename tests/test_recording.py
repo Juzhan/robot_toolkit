@@ -92,3 +92,28 @@ def test_a_station_records_when_configured_and_answers_over_http():
         server.stop()
         station.close()
     assert station.recorder is None
+
+
+def test_a_recording_exports_as_an_mp4_clip_locally_and_over_http(tmp_path):
+    recorder, clock = _recorder()
+    for _ in range(6):
+        recorder.sample()
+        clock.t += 0.5
+    clip = recorder.video(10.0, 'scene')
+    assert clip['frames'] == 6 and clip['mp4'][4:8] == b'ftyp'
+    station = make_station(recording={'fps': 20.0, 'window_s': 5.0, 'width': 32})
+    server = build_server(station, 'token')
+    host, port = server.start('127.0.0.1', 0)
+    remote = RemoteStation(f'http://{host}:{port}', token='token').open()
+    try:
+        deadline = time.monotonic() + 5.0
+        while station.describe()['recording']['recorded_s'] < 0.3 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        served = remote.look_back_video(1.0, 'scene')
+        assert served['frames'] >= 2 and served['mp4'][4:8] == b'ftyp'
+        with pytest.raises(Rejected, match='unknown camera'):
+            remote.look_back_video(1.0, 'nope')
+    finally:
+        remote.close()
+        server.stop()
+        station.close()

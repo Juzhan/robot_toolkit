@@ -132,6 +132,7 @@ python -m robot_toolkit.agent.uni ur5e_agent \
 - `--instruction` 只写进 episode 元数据，没有解析器会去执行它；
 - 服务自身不会产生动作，要等规划器客户端连端口发 `/steps`；
 - `--output-dir` 必须是不存在的新目录。
+- 加 `--station-url http://<机器人IP>:8770`（或设 `ROBOT_STATION_URL`）时不再自己打开设备，而是作为客户端连到已经在跑的工作站服务（见 4.1），和 StrangeLoop 等客户端共用同一个工作站。
 
 ## 4.1 远程工作站（通讯方式对接）
 
@@ -171,6 +172,11 @@ station.move_pose(target, gripper=1.0)
   一样写成数据文件 `configs/scene_tasks/<name>.json`（物体及其 SAM3 文字描述、目标谓词 `on`/`all`/`any`/`not`、
   容差、给 agent 的说明），客户端按名字调用 `task.scene_task` / `task.goal_verdict` / `task.locate_objects`，
   加新任务只需加一个文件；StrangeLoop 用 `REAL_TASK=<name>` 选任务（默认 `stack_red_on_green`）。
+  目标谓词有 `on`（叠在上面）、`in`（放进容器）、`near`（水平距离不超过给定值）、`in_region`（在世界坐标水平框内）、
+  `lifted`（离桌面至少给定高度），可用 `all`/`any`/`not` 组合；看不清的物体给出“无法判断”而不是失败。
+  任务也可以不写文件、直接以同样格式内联传入（按内容哈希得到 `inline-…` 身份）；`task.catalogue` 列出谓词、已打包任务和
+  本工位已知物体（`configs/scene_objects.json`），`task.inventory` 返回相机当前看到哪些物体。
+  自动复位只会摆开红绿蓝方块，任务含其他物体时拒绝，需人工布置。
   `task.reset_blocks` 负责自动复位，`REAL_AUTO_RESET=true` 才会在每个 episode 前自动复位；
   复位只做抓放、不推：每轮重新看一次，把最高的拥挤方块（叠着的从上往下）放到可达的空位；抓空时张开
   夹爪回到观察位重看再试，每块最多 2 次，仍失败就换它旁边拥挤的方块；夹爪可能还夹着方块时直接停下交给操作员；复位完成后回到 `agent.home_joints_rad`（未配置时停在观察位）；
@@ -193,6 +199,31 @@ python robot_toolkit/examples/stack_blocks.py --yes --station-url http://127.0.0
 速度只在任务配置一处设置：`agent.move_options` 的 `speed`（rad/s，关节峰值速度）和
 `accel`（rad/s²），station 的所有运动都用它；`robot.limits.max_velocity` 是机器人上限，
 `speed` 超过它时 station 启动即报错。
+
+### 独立客户端、伺服与录像导出
+
+`agent/station_client.py` 是单文件客户端，只依赖标准库和 NumPy，不需要安装 robot_toolkit：复制这一个文件
+即可在插件、notebook 或其他框架里连工作站（地址取 `ROBOT_STATION_URL`，令牌取 `ROBOT_STATION_TOKEN` 或
+`~/.config/robot_toolkit/station.token`）。它复用一条 HTTP/1.1 长连接（服务端已开启 keep-alive 并关闭 Nagle）。
+在机器人主机上实测：`read` 中位 0.28 ms，空调用约 0.08 ms；每次新建连接的旧客户端 `read` 为 0.64 ms。
+
+- `move_pose` / `move_joints` / `gripper` / `home`：规划后执行，返回回执；被拒绝时抛 `StationError(kind='Rejected')`，机械臂不动。
+- `servo_start(rate_hz=100, max_speed_rad_s, hold_timeout_s=0.2)` → 反复 `servo_target(joints=… 或 T_world_control=…, gripper=…)` → `servo_stop()`：
+  工作站后台按固定频率朝最新目标走，每步限速，并逐步经过关节限位、工作空间、指尖地板和障碍物检查；
+  目标不必按伺服频率发：工作站在相邻两个目标之间按实际到达间隔线性插补（多一个目标间隔的延迟），
+  稀疏目标（例如 10 Hz）也是匀速连续运动，而不是“冲一下、停一下”。
+  超过“目标间隔 + `hold_timeout_s`”没有新目标就原地保持，客户端断开也不会继续动。伺服期间其他运动命令会被拒绝。
+  `servo_target` 只返回关节、控制点位置、夹爪宽度、跟踪误差和状态。真机实测（关节 1 做 ±0.08 rad 正弦）：
+  流 100 Hz（发送间隔 p99 10.5 ms），`servo_target` 中位 1.2 ms，关节跟踪误差 ≤ 7.4 mrad；位姿目标每次多一次 IK（中位 1.2 ms）。
+- `video(seconds, camera, path)`：从持续录像导出最近一段为 MP4（每帧标注是几秒前），用于回看运动过程。
+
+### Agent 技能：`skills/robot-station`
+
+`skills/robot-station/SKILL.md` 是给编程 Agent（Antigravity/Gemini 机器人插件、Claude、Codex 等）的技能文档，
+配套 `scripts/station_cli.py`：describe、state、capture（RGB、深度、标定）、point（像素转世界坐标）、move、
+joints、gripper、home、stop、look-back、catalogue、inventory、verdict。客户端只需要 numpy 和可导入的
+robot_toolkit，设 `ROBOT_STATION_URL` 和令牌即可；运动命令必须加 `--yes`，规划和安全检查都在工作站里。
+放进 Agent 的技能目录即可使用，例如 `ln -s <robot_toolkit>/skills/robot-station <插件>/skills/robot-station`。
 
 ## 5. UR5e 上机前核对
 

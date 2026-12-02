@@ -63,7 +63,8 @@ def build_server(station: Station, token: str) -> RpcServer:
     motion = {'move_pose': station.move_pose, 'move_joints': station.move_joints,
               'hold': station.hold, 'home': station.home, 'clear_block': station.clear_block,
               'preview_pose': station.preview_pose, 'prepare': station.prepare,
-              'freedrive': station.freedrive}
+              'freedrive': station.freedrive, 'servo_start': station.servo_start,
+              'servo_target': station.servo_target, 'servo_stop': station.servo_stop}
     for name, handler in motion.items():
         server.register('station.' + name, handler)
     reads = {
@@ -72,7 +73,7 @@ def build_server(station: Station, token: str) -> RpcServer:
         'stationary': station.stationary,
         'options': lambda: dataclasses.asdict(station.options),
         'status': lambda: {'execute': station.execute, 'blocked': station.blocked,
-                           'physical': station.physical},
+                           'physical': station.physical, 'gripper_command': station.gripper_command},
         'joint_limits': station.joint_limits, 'control_pose': station.control_pose,
         'solve': station.solve, 'check_joint_path': station.check_joint_path,
         'capture': lambda names=None: {name: _wire_frame(frame)
@@ -82,6 +83,9 @@ def build_server(station: Station, token: str) -> RpcServer:
                 names, timeout_s=timeout_s, warmup=warmup).items()},
         'stereo_pair': station.stereo_pair,
         'look_back': station.look_back,
+        'look_back_video': lambda seconds, camera: {
+            **(clip := station.look_back_video(seconds, camera)),
+            'mp4': np.frombuffer(clip['mp4'], np.uint8)},
     }
     for name, handler in reads.items():
         server.register('station.' + name, handler, readonly=name != 'stop', unlocked=True)
@@ -92,33 +96,52 @@ def build_server(station: Station, token: str) -> RpcServer:
 def _register_block_task(server: RpcServer, station: Station) -> None:
     """Scene-task operations run beside the devices and SAM3, so a client needs only HTTP.
 
-    Tasks are the data files in ``configs/scene_tasks``; a client selects one by name.
+    A task is a packaged file in ``configs/scene_tasks`` selected by name, or an inline
+    definition in the same format; ``task.catalogue`` lists what tasks may be composed of
+    and ``task.inventory`` which known objects the camera sees now.
     """
     from . import blocks, scene_tasks
 
-    def reset_blocks(seed: int | None = None) -> dict:
+    def reset_blocks(seed: int | None = None, task=None) -> dict:
+        """Spread the coloured blocks; a given task must use only those blocks."""
+        if task is not None:
+            _, spec = scene_tasks.resolve_task(task)
+            others = sorted(name for name, item in spec['objects'].items()
+                            if item['query'] not in blocks.QUERIES.values())
+            if others:
+                raise Rejected(f'automatic reset only spreads the {list(blocks.QUERIES.values())}; '
+                               f'set up {others} by hand')
         return {'reset': not blocks.run(station, blocks.Settings(reset=True, seed=seed))}
 
-    def scene_task(name: str) -> dict:
-        return scene_tasks.load_task(name)
+    def segmenter(objects: dict):
+        return blocks.Segmenter(blocks.Settings.sam3_url, {key: spec['query'] for key, spec in objects.items()})
 
-    def goal_verdict(name: str, anchors: dict | None = None, *,
-                     camera: str = 'external_camera') -> dict:
-        task = scene_tasks.load_task(name)
-        segment = blocks.Segmenter(blocks.Settings.sam3_url,
-                                   {key: spec['query'] for key, spec in task['objects'].items()})
-        return scene_tasks.goal_verdict(station, task, segment, camera=camera, anchors=anchors)
+    def scene_task(task) -> dict:
+        identity, spec = scene_tasks.resolve_task(task)
+        return {**spec, 'identity': identity}
 
-    def locate_objects(name: str, *, camera: str = 'external_camera') -> dict:
-        task = scene_tasks.load_task(name)
-        segment = blocks.Segmenter(blocks.Settings.sam3_url,
-                                   {key: spec['query'] for key, spec in task['objects'].items()})
-        return scene_tasks.locate(station, task, segment, camera=camera)
+    def goal_verdict(task, anchors: dict | None = None, *, camera: str = 'external_camera') -> dict:
+        _, spec = scene_tasks.resolve_task(task)
+        return scene_tasks.goal_verdict(station, spec, segmenter(spec['objects']), camera=camera, anchors=anchors)
+
+    def locate_objects(task, *, camera: str = 'external_camera') -> dict:
+        _, spec = scene_tasks.resolve_task(task)
+        return scene_tasks.locate(station, spec, segmenter(spec['objects']), camera=camera)
+
+    def inventory(objects: dict | None = None, *, camera: str = 'external_camera') -> dict:
+        objects = scene_tasks.catalogue()['objects'] if objects is None else objects
+        if not isinstance(objects, dict) or not objects or not all(
+                isinstance(spec, dict) and isinstance(spec.get('query'), str) and spec['query'].strip()
+                for spec in objects.values()):
+            raise ValueError('objects maps names to {"query": text}')
+        return scene_tasks.inventory(station, segmenter(objects), objects, camera=camera)
 
     server.register('task.reset_blocks', reset_blocks)
     server.register('task.scene_task', scene_task, readonly=True, unlocked=True)
     server.register('task.goal_verdict', goal_verdict, readonly=True, unlocked=True)
     server.register('task.locate_objects', locate_objects, readonly=True, unlocked=True)
+    server.register('task.catalogue', scene_tasks.catalogue, readonly=True, unlocked=True)
+    server.register('task.inventory', inventory, readonly=True, unlocked=True)
 
 
 def _token(path: Path) -> str:
@@ -200,13 +223,21 @@ class RemoteStation:
         self.physical = bool(self.info['physical'])
 
     def _call(self, name, *args, **kwargs):
+        return self._rpc('station.' + name, *args, **kwargs)
+
+    def _rpc(self, method, *args, **kwargs):
         try:
-            return self._client.call('station.' + name, args=args, kwargs=kwargs)
+            return self._client.call(method, args=args, kwargs=kwargs)
         except RpcError as error:
             kind = _ERRORS.get(error.error_type or '')
             if kind is not None:
                 raise kind(error.message) from error
             raise
+
+    def task(self, operation: str, *args, **kwargs):
+        """Scene-task services served beside the station (``task.<operation>``): catalogue,
+        inventory, scene_task, goal_verdict, locate_objects and reset_blocks (which moves)."""
+        return self._rpc('task.' + operation, *args, **kwargs)
 
     @staticmethod
     def _state(data) -> StationState | None:
@@ -231,6 +262,11 @@ class RemoteStation:
     @property
     def blocked(self):
         return self._call('status')['blocked']
+
+    @property
+    def gripper_command(self):
+        """The last commanded gripper opening on the station, or None before any command."""
+        return self._call('status')['gripper_command']
 
     def describe(self) -> dict:
         return self._call('describe')
@@ -279,6 +315,10 @@ class RemoteStation:
                           sheet_seconds=sheet_seconds, count=int(count),
                           cameras=None if cameras is None else list(cameras))
 
+    def look_back_video(self, seconds: float, camera: str) -> dict:
+        clip = self._call('look_back_video', float(seconds), camera)
+        return {**clip, 'mp4': np.asarray(clip['mp4'], np.uint8).tobytes()}
+
     def preview_pose(self, T_world_control) -> dict:
         return self._call('preview_pose', np.asarray(T_world_control, float))
 
@@ -300,6 +340,20 @@ class RemoteStation:
 
     def move_pose(self, T_world_control, gripper: float | None = None) -> Receipt:
         return self._receipt(self._call('move_pose', np.asarray(T_world_control, float), gripper=gripper))
+
+    def servo_start(self, rate_hz: float = 100.0, max_speed_rad_s: float | None = None,
+                    hold_timeout_s: float = 0.2) -> dict:
+        return self._call('servo_start', rate_hz=rate_hz, max_speed_rad_s=max_speed_rad_s,
+                          hold_timeout_s=hold_timeout_s)
+
+    def servo_target(self, joints=None, T_world_control=None, gripper: float | None = None) -> dict:
+        return self._call('servo_target',
+                          joints=None if joints is None else np.asarray(joints, float),
+                          T_world_control=None if T_world_control is None else np.asarray(T_world_control, float),
+                          gripper=gripper)
+
+    def servo_stop(self) -> dict:
+        return self._call('servo_stop')
 
     def move_joints(self, joints, gripper: float | None = None) -> Receipt:
         return self._receipt(self._call('move_joints', np.asarray(joints, float), gripper=gripper))

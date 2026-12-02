@@ -5,13 +5,19 @@ names the objects (each with a segmenter text query), a goal and its tolerances,
 the instruction an agent reads. This module only loads, validates and evaluates them,
 so a new task (another colour pair, a three-block tower, other objects) is a new file.
 
-Goal grammar (JSON)::
+Goal grammar (JSON); positions are in the world frame, heights above the table plane::
 
-    {"on": [a, b]}            a rests on top of b (horizontal centre distance and
-                              vertical gap within the task tolerances)
-    {"all": [goal, ...]}      every goal holds
-    {"any": [goal, ...]}      at least one goal holds
-    {"not": goal}             the goal does not hold
+    {"on": [a, b]}                    a rests on top of b (horizontal centre distance and
+                                      vertical gap within the task tolerances)
+    {"in": [a, b]}                    a's centre lies within b's footprint and a's bottom is
+                                      below b's rim (a container such as a bowl or a box)
+    {"near": [a, b, distance_m]}      horizontal centre distance at most distance_m
+    {"in_region": [a, {"lower_m": [x, y], "upper_m": [x, y]}]}
+                                      a's centre lies in that horizontal box
+    {"lifted": [a, height_m]}         a's bottom is at least height_m above the table
+    {"all": [goal, ...]}              every goal holds
+    {"any": [goal, ...]}              at least one goal holds
+    {"not": goal}                     the goal does not hold
 
 Every predicate is three-valued: an object that the camera cannot measure well
 enough makes the predicate undecided (``decided: False``), never a failure.
@@ -19,12 +25,14 @@ enough makes the predicate undecided (``decided: False``), never a failure.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
 import numpy as np
 
 TASK_DIR = Path(__file__).resolve().parents[1] / 'configs' / 'scene_tasks'
+OBJECTS_FILE = TASK_DIR.parent / 'scene_objects.json'
 DEFAULT_TOLERANCES = {'max_xy_m': 0.03, 'gap_range_m': [-0.01, 0.03]}
 
 
@@ -32,22 +40,62 @@ def task_names() -> list[str]:
     return sorted(path.stem for path in TASK_DIR.glob('*.json'))
 
 
+PREDICATES = {
+    'on': 'a rests on top of b',
+    'in': 'a is inside container b',
+    'near': 'a and b are horizontally within distance_m',
+    'in_region': 'a lies in a horizontal world box',
+    'lifted': 'a is at least height_m above the table',
+}
+OPERATORS = ('all', 'any', 'not')
+# Reference objects (containers) may look larger than blocks.
+_CONTAINER_SPREAD_M = 0.25
+
+
+def _number(value, name, low, high) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= float(value) <= high:
+        raise ValueError(f'{name} must be a number in [{low}, {high}]')
+    return float(value)
+
+
 def _objects_in(goal) -> set[str]:
     if not isinstance(goal, dict) or len(goal) != 1:
         raise ValueError(f'a goal is one object with a single operator, got {goal!r}')
     (operator, value), = goal.items()
-    if operator == 'on':
+    if operator in ('on', 'in'):
         if (not isinstance(value, list) or len(value) != 2 or not all(isinstance(v, str) for v in value)
                 or value[0] == value[1]):
-            raise ValueError('"on" takes two different object names')
+            raise ValueError(f'"{operator}" takes two different object names')
         return set(value)
+    if operator == 'near':
+        if (not isinstance(value, list) or len(value) != 3 or not all(isinstance(v, str) for v in value[:2])
+                or value[0] == value[1]):
+            raise ValueError('"near" takes two different object names and a distance in metres')
+        _number(value[2], 'near distance_m', 0.005, 1.0)
+        return set(value[:2])
+    if operator == 'in_region':
+        region = value[1] if isinstance(value, list) and len(value) == 2 else None
+        if (not isinstance(value[0] if isinstance(value, list) and value else None, str)
+                or not isinstance(region, dict) or set(region) != {'lower_m', 'upper_m'}):
+            raise ValueError('"in_region" takes an object name and {"lower_m": [x, y], "upper_m": [x, y]}')
+        lower, upper = region['lower_m'], region['upper_m']
+        if (not isinstance(lower, list) or not isinstance(upper, list) or len(lower) != 2 or len(upper) != 2
+                or any(_number(lo, 'region lower_m', -2, 2) >= _number(hi, 'region upper_m', -2, 2)
+                       for lo, hi in zip(lower, upper))):
+            raise ValueError('"in_region" bounds are two [x, y] lists with lower < upper')
+        return {value[0]}
+    if operator == 'lifted':
+        if not isinstance(value, list) or len(value) != 2 or not isinstance(value[0], str):
+            raise ValueError('"lifted" takes an object name and a height in metres')
+        _number(value[1], 'lifted height_m', 0.005, 1.0)
+        return {value[0]}
     if operator in ('all', 'any'):
         if not isinstance(value, list) or not value:
             raise ValueError(f'"{operator}" takes a nonempty list of goals')
         return set().union(*(_objects_in(item) for item in value))
     if operator == 'not':
         return _objects_in(value)
-    raise ValueError(f'unknown goal operator {operator!r}; use on, all, any or not')
+    raise ValueError(f'unknown goal operator {operator!r}; use {", ".join([*PREDICATES, *OPERATORS])}')
 
 
 def validate_task(task: dict) -> dict:
@@ -76,6 +124,29 @@ def validate_task(task: dict) -> dict:
             'objects': {name: {'query': spec['query'].strip()} for name, spec in objects.items()},
             'goal': json.loads(json.dumps(task['goal'])),
             'tolerances': {'max_xy_m': float(tolerances['max_xy_m']), 'gap_range_m': [low, high]}}
+
+
+def resolve_task(task) -> tuple[str, dict]:
+    """``(identity, validated task)`` for a packaged task name or an inline task definition.
+
+    An inline task (a dict as in the files) lets a caller compose a new goal over this
+    workcell's objects without adding a file; its identity is a content hash, so equal
+    definitions are the same task.
+    """
+    if isinstance(task, str):
+        return task, load_task(task)
+    validated = validate_task(task)
+    digest = hashlib.sha256(json.dumps(validated, sort_keys=True).encode()).hexdigest()[:12]
+    return f'inline-{digest}', validated
+
+
+def catalogue() -> dict:
+    """What a task may be composed of here: the predicates, operators, packaged task names and
+    the workcell's known objects (``configs/scene_objects.json``: name -> segmenter query)."""
+    objects = json.loads(OBJECTS_FILE.read_text(encoding='utf-8')) if OBJECTS_FILE.is_file() else {}
+    return {'predicates': dict(PREDICATES), 'operators': list(OPERATORS), 'tasks': task_names(),
+            'objects': {name: {'query': spec['query']} for name, spec in objects.items()},
+            'tolerances': dict(DEFAULT_TOLERANCES)}
 
 
 def load_task(name: str) -> dict:
@@ -108,6 +179,8 @@ def evaluate(goal: dict, estimates: dict, tolerances: dict) -> dict:
             if key in verdict:
                 result[key] = verdict[key]
         return result
+    if operator in ('in', 'near', 'in_region', 'lifted'):
+        return _geometric(operator, value, goal, estimates)
     if operator == 'not':
         inner = evaluate(value, estimates, tolerances)
         return {'goal': goal, 'decided': inner['decided'],
@@ -125,6 +198,49 @@ def evaluate(goal: dict, estimates: dict, tolerances: dict) -> dict:
         else:
             success = False if len(decided) == len(parts) else None
     return {'goal': goal, 'decided': success is not None, 'success': success, 'parts': parts}
+
+
+def _gate(estimate, max_spread_m: float = 0.08) -> str | None:
+    """Why an estimate cannot be trusted (as ``judge_stack`` gates blocks), or None."""
+    if not isinstance(estimate, dict) or not estimate.get('ok'):
+        return 'not_detected'
+    if float(estimate.get('spread_m', float('inf'))) > max_spread_m:
+        return 'mask_spread'
+    if float(estimate.get('depth_mad_m', float('inf'))) > 0.02:
+        return 'depth_noise'
+    return None
+
+
+def _geometric(operator: str, value: list, goal: dict, estimates: dict) -> dict:
+    """``in``, ``near``, ``in_region`` and ``lifted`` over measured centres and height ranges."""
+    names = value[:2] if operator in ('in', 'near') else value[:1]
+    for name in names:
+        # The reference object of in/near may be a large container; the moved object is gated as a block.
+        problem = _gate(estimates.get(name), _CONTAINER_SPREAD_M if name == names[-1] and len(names) == 2
+                        else 0.08)
+        if problem is not None:
+            return {'goal': goal, 'decided': False, 'success': None,
+                    'reason': 'not_detected' if problem == 'not_detected' else 'quality_gate',
+                    'object': name, 'detail': problem}
+    a = estimates[names[0]]
+    point = np.asarray(a['point_world_m'], float)
+    bottom, _ = (float(v) for v in a.get('robust_z_range_m', a.get('z_range_m')))
+    if operator == 'lifted':
+        return {'goal': goal, 'decided': True, 'success': bottom >= float(value[1]), 'bottom_z_m': bottom}
+    if operator == 'in_region':
+        lower, upper = np.asarray(value[1]['lower_m'], float), np.asarray(value[1]['upper_m'], float)
+        inside = bool(np.all(point[:2] >= lower) and np.all(point[:2] <= upper))
+        return {'goal': goal, 'decided': True, 'success': inside, 'xy_m': point[:2].tolist()}
+    b = estimates[names[1]]
+    distance = float(np.linalg.norm(point[:2] - np.asarray(b['point_world_m'], float)[:2]))
+    if operator == 'near':
+        return {'goal': goal, 'decided': True, 'success': distance <= float(value[2]), 'xy_distance_m': distance}
+    # in: the container's measured footprint (or visible spread) bounds the centre distance.
+    radius = 0.5 * float(b.get('footprint_long_m') or 0.0) or float(b.get('spread_m', 0.0))
+    rim = float(b.get('robust_z_range_m', b.get('z_range_m'))[1])
+    success = distance <= radius and bottom < rim
+    return {'goal': goal, 'decided': True, 'success': success, 'xy_distance_m': distance,
+            'container_radius_m': radius, 'bottom_below_rim_m': rim - bottom}
 
 
 def _measure(station, task: dict, camera: str, segment) -> tuple[dict, float]:
@@ -179,3 +295,8 @@ def locate(station, task: dict, segment, *, camera: str = 'external_camera') -> 
             found[name]['footprint'] = {key: float(estimate[f'footprint_{key}'])
                                         for key in ('yaw_rad', 'short_m', 'long_m', 'fill')}
     return {'camera': camera, 'frame_time_s': frame_time, 'objects': found}
+
+
+def inventory(station, segment, objects: dict, *, camera: str = 'external_camera') -> dict:
+    """Which of ``objects`` (name -> {'query'}) one camera frame shows, and where (no motion)."""
+    return locate(station, {'objects': objects}, segment, camera=camera)

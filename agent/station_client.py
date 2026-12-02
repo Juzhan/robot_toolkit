@@ -1,0 +1,224 @@
+"""Standalone client for a served robot_toolkit station: standard library and NumPy only.
+
+Copy this one file next to any program (an agent plugin, a notebook, another framework) to
+observe and move a robot whose station runs ``python -m robot_toolkit.agent.remote serve``;
+robot_toolkit itself does not need to be installed. One persistent HTTP connection is reused,
+so short calls (``read``, ``servo_target``) cost well under a millisecond on the robot host.
+
+    from station_client import StationClient
+    station = StationClient('http://<robot host>:8770')     # token: ROBOT_STATION_TOKEN or the token file
+    state = station.read()                                    # joints, control pose, gripper width
+    frames = station.capture()                                # rgb, depth_m, K, T_world_optical per camera
+    receipt = station.move_pose(T_world_control, gripper=0.0) # planned, checked; see receipt['outcome']
+    station.servo_start(rate_hz=100)                          # stream: send targets as often as you like
+    station.servo_target(joints=q)                            # returns a compact state
+    station.servo_stop()
+
+Motion is planned and safety-checked by the station; a refusal raises ``StationError`` with
+``kind == 'Rejected'`` and leaves the arm unmoved. Read ``describe()`` first.
+"""
+
+from __future__ import annotations
+
+import base64
+import http.client
+import json
+import os
+import socket
+import threading
+import urllib.parse
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+TOKEN_ENV = 'ROBOT_STATION_TOKEN'
+DEFAULT_TOKEN_FILE = Path.home() / '.config' / 'robot_toolkit' / 'station.token'
+
+
+class StationError(RuntimeError):
+    """A failed station call; ``kind`` is the station's error type (``Rejected``, ...)."""
+
+    def __init__(self, method: str, message: str, kind: str = ''):
+        super().__init__(f'{method}: {message}')
+        self.method, self.kind = method, kind
+
+
+def _encode(value: Any) -> Any:
+    if isinstance(value, np.ndarray):
+        return {'__ndarray__': base64.b64encode(np.ascontiguousarray(value).tobytes()).decode('ascii'),
+                'dtype': str(value.dtype), 'shape': list(value.shape)}
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, dict):
+        return {str(key): _encode(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_encode(item) for item in value]
+    return value
+
+
+def _decode(value: Any) -> Any:
+    if isinstance(value, dict):
+        if '__ndarray__' in value and set(value) <= {'__ndarray__', 'dtype', 'shape'}:
+            array = np.frombuffer(base64.b64decode(value['__ndarray__']), dtype=value.get('dtype'))
+            return array.reshape(value.get('shape', (-1,))).copy()
+        if '__npscalar__' in value and set(value) <= {'__npscalar__', 'dtype'}:
+            return np.dtype(value['dtype']).type(value['__npscalar__'])
+        return {key: _decode(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_decode(item) for item in value]
+    return value
+
+
+class StationClient:
+    """Calls ``station.*`` and ``task.*`` on one station over a persistent connection."""
+
+    def __init__(self, url: str | None = None, token: str | None = None, *, timeout_s: float = 120.0,
+                 token_file: str | os.PathLike | None = None):
+        url = url or os.environ.get('ROBOT_STATION_URL', '')
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme != 'http' or not parsed.hostname:
+            raise ValueError('url is the served station, http://<robot host>:<port>')
+        if token is None:
+            token = os.environ.get(TOKEN_ENV, '').strip()
+        path = Path(token_file or DEFAULT_TOKEN_FILE).expanduser()
+        if not token and path.is_file():
+            token = path.read_text(encoding='utf-8').strip()
+        if not token:
+            raise ValueError(f'set {TOKEN_ENV} or pass token= (or put the station token in {path})')
+        self.url, self._host, self._port = url, parsed.hostname, parsed.port or 80
+        self._token, self._timeout_s = token, float(timeout_s)
+        self._lock = threading.Lock()
+        self._connection: http.client.HTTPConnection | None = None
+
+    # ---------------------------------------------------------------- transport
+    def call(self, method: str, *args: Any, timeout_s: float | None = None, **kwargs: Any) -> Any:
+        """One RPC; returns the decoded result or raises ``StationError``."""
+        body = json.dumps({'method': method, 'args': _encode(list(args)), 'kwargs': _encode(kwargs),
+                           'session_id': None}, separators=(',', ':')).encode('utf-8')
+        headers = {'Content-Type': 'application/json', 'Authorization': f'Bearer {self._token}'}
+        with self._lock:
+            for attempt in (0, 1):
+                connection = self._connection or http.client.HTTPConnection(
+                    self._host, self._port, timeout=timeout_s or self._timeout_s)
+                try:
+                    if connection.sock is None:
+                        connection.connect()
+                        # Header and body are separate writes; Nagle would hold the body for an ACK.
+                        connection.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    connection.request('POST', '/call', body, headers)
+                    response = connection.getresponse()
+                    payload = response.read()
+                except (ConnectionError, http.client.HTTPException, OSError) as exc:
+                    connection.close()
+                    self._connection = None
+                    # A kept-alive connection the server closed is retried once on a fresh one.
+                    if attempt == 0 and not isinstance(exc, TimeoutError):
+                        continue
+                    raise StationError(method, f'connection failed: {exc}', 'ConnectionError') from exc
+                self._connection = connection if response.getheader('Connection', '').lower() != 'close' else None
+                break
+        envelope = json.loads(payload)
+        if response.status == 401:
+            raise StationError(method, 'missing or wrong token', 'PermissionError')
+        if not envelope.get('ok'):
+            raise StationError(method, envelope.get('error', 'call failed'), envelope.get('type', ''))
+        return _decode(envelope.get('result'))
+
+    def close(self) -> None:
+        with self._lock:
+            if self._connection is not None:
+                self._connection.close()
+                self._connection = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    # ------------------------------------------------------------------ observe
+    def describe(self) -> dict:
+        """Robot, cameras, control point (``control_site``), limits, home and recording."""
+        return self.call('station.describe')
+
+    def read(self) -> dict:
+        """``q`` joints (rad), ``T_world_control`` 4x4, ``gripper`` opening, ``gripper_width`` (m)."""
+        return self.call('station.read')
+
+    def capture(self, cameras: list[str] | None = None, *, fresh: bool = True) -> dict:
+        """Per camera: ``rgb`` uint8, ``depth_m`` float (0 = no match), ``K``, ``T_world_optical``."""
+        frames = self.call('station.capture_fresh' if fresh else 'station.capture', cameras)
+        for frame in frames.values():
+            if frame.get('depth_mm') is not None:
+                frame['depth_m'] = np.asarray(frame.pop('depth_mm'), np.float32) / 1000.0
+        return frames
+
+    def pixel_to_world(self, frame: dict, pixel_uv, radius: int = 2) -> np.ndarray | None:
+        """World point under pixel ``(u, v)`` of a captured frame (median depth in a window)."""
+        depth = np.asarray(frame['depth_m'])
+        u, v = (round(float(c)) for c in pixel_uv)
+        window = depth[max(0, v - radius):v + radius + 1, max(0, u - radius):u + radius + 1]
+        valid = window[np.isfinite(window) & (window > 0)]
+        if valid.size == 0:
+            return None
+        optical = np.linalg.inv(frame['K']) @ np.array([float(pixel_uv[0]), float(pixel_uv[1]), 1.0])
+        world = np.asarray(frame['T_world_optical'], float)
+        return world[:3, :3] @ (optical * float(np.median(valid))) + world[:3, 3]
+
+    def look_back(self, seconds_ago=(0.0,), cameras=None) -> dict:
+        """Recorded frames nearest each age, with the arm record of that moment."""
+        return self.call('station.look_back', list(seconds_ago), cameras=cameras)
+
+    def video(self, seconds: float, camera: str, path: str | os.PathLike | None = None) -> dict:
+        """The last ``seconds`` of ``camera`` as an MP4; written to ``path`` when given."""
+        clip = self.call('station.look_back_video', float(seconds), camera)
+        data = np.asarray(clip.pop('mp4'), np.uint8).tobytes()
+        if path is not None:
+            Path(path).write_bytes(data)
+            clip['path'] = str(path)
+        return {**clip, 'mp4': data}
+
+    def solve(self, T_world_control, seed=None) -> np.ndarray:
+        return np.asarray(self.call('station.solve', np.asarray(T_world_control, float),
+                                    seed=None if seed is None else np.asarray(seed, float)), float)
+
+    def task(self, operation: str, *args: Any, **kwargs: Any) -> Any:
+        """Scene-task services: catalogue, inventory, scene_task, goal_verdict, locate_objects."""
+        return self.call('task.' + operation, *args, **kwargs)
+
+    # ------------------------------------------------------------------- motion
+    def move_pose(self, T_world_control, gripper: float | None = None) -> dict:
+        """Planned move of the control point; receipt ``outcome``: completed/none/partial/unknown."""
+        return self.call('station.move_pose', np.asarray(T_world_control, float), gripper=gripper)
+
+    def move_joints(self, joints, gripper: float | None = None) -> dict:
+        return self.call('station.move_joints', np.asarray(joints, float), gripper=gripper)
+
+    def gripper(self, opening: float) -> dict:
+        """Open (1.0) or close (0.0) in place; afterwards ``read()['gripper_width']`` is what it holds."""
+        return self.call('station.hold', gripper=float(opening))
+
+    def home(self) -> dict:
+        return self.call('station.home', gripper=1.0)
+
+    def stop(self) -> dict:
+        return self.call('station.stop')
+
+    # -------------------------------------------------------------------- servo
+    def servo_start(self, rate_hz: float = 100.0, max_speed_rad_s: float | None = None,
+                    hold_timeout_s: float = 0.2) -> dict:
+        """Stream toward the newest ``servo_target``; holds still when targets stop coming."""
+        return self.call('station.servo_start', rate_hz=rate_hz, max_speed_rad_s=max_speed_rad_s,
+                         hold_timeout_s=hold_timeout_s)
+
+    def servo_target(self, joints=None, T_world_control=None, gripper: float | None = None) -> dict:
+        """New target (joints or a control pose); returns ``q``, ``position_m``, ``gripper_width_m``,
+        ``tracking_rad``, ``holding`` and ``active``."""
+        return self.call('station.servo_target',
+                         joints=None if joints is None else np.asarray(joints, float),
+                         T_world_control=None if T_world_control is None else np.asarray(T_world_control, float),
+                         gripper=gripper)
+
+    def servo_stop(self) -> dict:
+        return self.call('station.servo_stop')

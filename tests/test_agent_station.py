@@ -1,3 +1,5 @@
+import time
+
 import numpy as np
 import pytest
 
@@ -254,4 +256,67 @@ def test_a_rest_pose_just_past_a_limit_moves_back_in_and_farther_is_refused():
     robot.inner._mock_robot._q = middle + np.eye(6)[1] * (limits['lower'][1] - middle[1] - 0.2)
     with pytest.raises(Rejected, match='joint 2 rests 0.200 rad outside'):
         station.move_joints(goal)
+    station.close()
+
+
+def test_servo_follows_the_newest_target_at_a_capped_speed_and_holds_without_targets():
+    station = _station()
+    start = station.read().q.copy()
+    report = station.servo_start(rate_hz=100.0, max_speed_rad_s=0.5, hold_timeout_s=0.2)
+    assert report['active'] and report['max_speed_rad_s'] == pytest.approx(0.5)
+    with pytest.raises(Rejected, match='servo session'):
+        station.move_pose(_shifted(station.read().T_world_control, 0.01))
+    target = start.copy()
+    target[0] += 0.05
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        state = station.servo_target(joints=target)
+        if abs(state['q'][0] - target[0]) < 2e-3:
+            break
+        time.sleep(0.01)
+    assert state['q'][0] == pytest.approx(target[0], abs=2e-3)
+    far = target.copy()
+    far[0] += 0.2
+    station.servo_target(joints=far)          # one target, then silence: the stream holds
+    time.sleep(0.5)
+    held = station.read().q[0]
+    assert held < far[0] - 0.05 and station._servo.holding
+    result = station.servo_stop()
+    assert result['reason'] == 'stopped' and result['stop_confirmed'] is True and result['targets'] >= 2
+    assert station.move_pose(_shifted(station.read().T_world_control, 0.01)).accepted
+    station.close()
+
+
+def test_sparse_servo_targets_are_interpolated_instead_of_dash_and_stop():
+    station = _station()
+    sent = []
+    servo_j = station.robot.servo_j
+    station.robot.servo_j = lambda q, dt: (sent.append(np.asarray(q, float).copy()), servo_j(q, dt))[1]
+    start = station.read().q.copy()
+    station.servo_start(rate_hz=100.0, max_speed_rad_s=1.0, hold_timeout_s=0.2)
+    for index in range(1, 11):                 # 10 Hz targets, 0.01 rad apart: 0.1 rad/s
+        target = start.copy()
+        target[0] += 0.01 * index
+        station.servo_target(joints=target)
+        time.sleep(0.1)
+    station.servo_stop()
+    steps = np.abs(np.diff([q[0] for q in sent]))
+    moving = steps[20:80]                      # the middle of the motion
+    # Interpolated: every tick advances about 1 mrad; dash-and-stop would idle most ticks.
+    assert np.mean(moving > 2e-4) > 0.8 and moving.max() < 3e-3
+    station.close()
+
+
+def test_an_abandoned_servo_session_is_released_by_the_next_command():
+    station = _station()
+    station.servo_start(rate_hz=100.0, hold_timeout_s=0.05)
+    station.servo_target(joints=station.read().q)   # then the client goes away
+    time.sleep(0.3)
+    report = station.servo_start(rate_hz=100.0)      # a new client takes over
+    assert report['active']
+    station.servo_target(joints=station.read().q)    # actively streaming: other motion is refused
+    with pytest.raises(Rejected, match='streaming targets'):
+        station.move_pose(_shifted(station.read().T_world_control, 0.01))
+    station.servo_stop()
+    assert station.move_pose(_shifted(station.read().T_world_control, 0.01)).accepted
     station.close()

@@ -143,3 +143,19 @@ def test_capture_fresh_waits_for_a_new_frame(served):
     assert second['scene'].depth_m.dtype == np.float32
     warmed = remote.capture_fresh(['scene'], timeout_s=2.0, warmup=2)
     assert warmed['scene'].rgb.shape == (24, 32, 3)
+
+
+def test_tasks_are_named_or_inline_and_the_catalogue_is_served(served):
+    _, _, url = served
+    client = make_client(url, token=TOKEN)
+    catalogue = client.call('task.catalogue')
+    assert 'in' in catalogue['predicates'] and 'red' in catalogue['objects']
+    named = client.call('task.scene_task', args=('stack_red_on_green',))
+    assert named['identity'] == 'stack_red_on_green' and named['goal'] == {'on': ['red', 'green']}
+    inline = {'instruction': 'red near blue', 'objects': {'red': {'query': 'red cube'},
+                                                         'blue': {'query': 'blue cube'}},
+              'goal': {'near': ['red', 'blue', 0.06]}}
+    assert client.call('task.scene_task', args=(inline,))['identity'].startswith('inline-')
+    with pytest.raises(RpcError, match='undeclared'):
+        client.call('task.scene_task', args=({**inline, 'goal': {'on': ['red', 'green']}},))
+    client.close()

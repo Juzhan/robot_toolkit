@@ -21,14 +21,22 @@ def _free_port():
         return sock.getsockname()[1]
 
 
-@pytest.fixture
-def served(tmp_path):
+@pytest.fixture(params=['local', 'served_station'])
+def served(tmp_path, request):
+    """UNI over a local station, or over a station served on HTTP like other clients use."""
     import uvicorn
     from fastapi import FastAPI
     from uni_robot_agent.services.environment.routes import build_router
+    from robot_toolkit.agent.remote import RemoteStation, build_server
     from robot_toolkit.agent.uni import build_service
     station = make_station(robot_id='test-arm')
-    service = build_service(station, tmp_path / 'env', episode_id='trial-1', instruction='touch the block')
+    rpc = None
+    client = station
+    if request.param == 'served_station':
+        rpc = build_server(station, 'token')
+        host, port = rpc.start('127.0.0.1', 0)
+        client = RemoteStation(f'http://{host}:{port}', token='token').open(execute=True)
+    service = build_service(client, tmp_path / 'env', episode_id='trial-1', instruction='touch the block')
     app = FastAPI()
     app.include_router(build_router(service))
     port = _free_port()
@@ -42,6 +50,9 @@ def served(tmp_path):
     server.should_exit = True
     thread.join(5)
     service.close()
+    if rpc is not None:
+        rpc.stop()
+        station.close()
 
 
 def test_uni_tools_drive_a_toolkit_station(served):

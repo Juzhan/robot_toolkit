@@ -215,3 +215,39 @@ class Recorder:
             sheets[name] = grid
         return {'now': now, 'seconds': seconds, 'frame_ages_s': ages, 'sheets': sheets,
                 'robot': {'first': picked[0].robot, 'last': picked[-1].robot}}
+
+    def video(self, seconds: float, camera: str) -> dict:
+        """The last ``seconds`` of one camera as an MP4 (bytes) at the recording rate.
+
+        Each frame is labelled with its age; returns ``{'mp4', 'frames', 'fps', 'seconds'}``.
+        """
+        import tempfile
+
+        import cv2
+
+        seconds = min(float(seconds), self.options.window_s)
+        samples, now = self._snapshot(), float(self.clock())
+        frames = [(s.t, s.jpegs[camera]) for s in samples if s.t >= now - seconds and camera in s.jpegs]
+        if not frames:
+            raise ValueError(f'nothing recorded from {camera!r} in the last {seconds} s')
+        first = self._decode(frames[0][1])
+        height, width = first.shape[:2]
+        with tempfile.TemporaryDirectory(prefix='station-video-') as directory:
+            path = Path(directory) / 'clip.mp4'
+            writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*'mp4v'), float(self.options.fps),
+                                     (width, height))
+            try:
+                for t, data in frames:
+                    image = np.ascontiguousarray(self._decode(data))
+                    if image.shape[:2] != (height, width):
+                        image = cv2.resize(image, (width, height))
+                    for colour, thickness in (((0, 0, 0), 3), ((255, 255, 255), 1)):
+                        cv2.putText(image, f'{camera} -{now - t:.1f}s', (6, 18), cv2.FONT_HERSHEY_SIMPLEX,
+                                    0.5, colour, thickness)
+                    writer.write(cv2.cvtColor(image, cv2.COLOR_RGB2BGR))
+            finally:
+                writer.release()
+            data = path.read_bytes()
+        return {'camera': camera, 'mp4': data, 'frames': len(frames), 'fps': float(self.options.fps),
+                'seconds': round(now - frames[0][0], 2)}
+

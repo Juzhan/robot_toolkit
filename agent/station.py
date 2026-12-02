@@ -11,6 +11,7 @@ station refuses motion until an operator calls ``clear_block``.
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from dataclasses import dataclass, field
@@ -26,6 +27,8 @@ from .options import AgentOptions
 # IK is followed along the straight line in samples this fine; a larger joint change
 # between neighbouring samples means the solver switched branch.
 _LINE_SAMPLE_M, _LINE_SAMPLE_RAD, _IK_BRANCH_JUMP_RAD = 0.01, 0.05, 0.3
+_log = logging.getLogger(__name__)
+
 # Servo period of every station motion.
 _DT = 0.01
 
@@ -112,6 +115,7 @@ class Station:
         self.last_stillness = None
         self._prepared = False
         self._abort = threading.Event()
+        self._servo = None
         # The one motion profile: every station move peaks at this joint speed and accel.
         self.speed = float(self.options.move_options.get('speed', 0.5))
         self.accel = float(self.options.move_options.get('accel', 1.0))
@@ -427,6 +431,18 @@ class Station:
         except ValueError as exc:
             raise Rejected(str(exc)) from exc
 
+    def look_back_video(self, seconds: float, camera: str) -> dict:
+        """The last ``seconds`` of ``camera`` from the recording as MP4 bytes (``mp4``) with
+        ``frames``, ``fps`` and the covered ``seconds``; nothing moves."""
+        if self.recorder is None:
+            raise Rejected('this station does not record (configure agent.recording)')
+        if camera not in self.cameras.names:
+            raise Rejected(f'unknown camera {camera!r}')
+        try:
+            return self.recorder.video(seconds, camera)
+        except ValueError as exc:
+            raise Rejected(str(exc)) from exc
+
     def capture_fresh(self, names=None, *, timeout_s: float = 3.0,
                       warmup: int = 0) -> dict[str, StationFrame]:
         """Capture only after every camera publishes a new frame.
@@ -512,6 +528,13 @@ class Station:
     def _admit(self) -> Receipt | None:
         if not self.execute:
             raise Rejected('the station is open read-only; no command was sent')
+        if self._servo is not None and (not self._servo.active or self._servo.holding):
+            # Ended, or abandoned by its client (holding still with no targets): release it.
+            _log.warning('servo: releasing a session its client left (%s, %d targets)',
+                         self._servo.reason or 'holding', self._servo.targets)
+            self.servo_stop()
+        if self._servo is not None and self._servo.active:
+            raise Rejected('a servo session is streaming targets; call servo_stop first')
         if self.blocked is not None:
             return self._receipt(False, 'none', 'operator_recovery_required', stop=self.stationary(),
                                  operator=True, blocked_reason=self.blocked)
@@ -798,6 +821,78 @@ class Station:
         # control is re-asserted first, as prepare() does.
         self._prepared = False
         return self.move_joints(self.home_joints, gripper)
+
+    # ------------------------------------------------------------- servo
+    def servo_start(self, rate_hz: float = 100.0, max_speed_rad_s: float | None = None,
+                    hold_timeout_s: float = 0.2) -> dict:
+        """Start streaming toward client targets (``servo_target``) at ``rate_hz``.
+
+        Joint speed is capped at ``max_speed_rad_s`` (default: the station's motion profile
+        speed); targets older than ``hold_timeout_s`` make the stream hold still. Other motion
+        commands are refused until ``servo_stop``.
+        """
+        from .servo import ServoSession
+
+        refusal = self._admit()
+        if refusal is not None:
+            raise Rejected(f'station blocked: {refusal.reason}')
+        self._prepare()
+        self._abort.clear()
+        speed = self.speed if max_speed_rad_s is None else float(max_speed_rad_s)
+        session = ServoSession(self.robot, rate_hz=rate_hz, max_speed_rad_s=min(speed, self.speed),
+                               hold_timeout_s=hold_timeout_s, abort=self._abort,
+                               stream_limits=getattr(self.robot, 'stream_limits', None))
+        session.start()
+        self._servo = session
+        _log.info('servo: started at %.0f Hz, max %.2f rad/s', 1.0 / session.dt, session.max_step / session.dt)
+        return {'active': True, 'rate_hz': round(1.0 / session.dt, 3),
+                'max_speed_rad_s': round(session.max_step / session.dt, 4),
+                'hold_timeout_s': session.hold_timeout_s}
+
+    def servo_target(self, joints=None, T_world_control=None, gripper: float | None = None) -> dict:
+        """Set the newest target (joints, or a control pose solved from the current target) and
+        return a compact state: joints, control position, gripper width, tracking and status."""
+        session = self._servo
+        if session is None or not session.active:
+            reason = 'no servo session' if session is None else f'servo session ended: {session.reason}'
+            raise Rejected(reason)
+        if (joints is None) == (T_world_control is None):
+            raise Rejected('give joints or T_world_control')
+        if joints is None:
+            joints = self.solve(_matrix(T_world_control, 'target'), seed=session.target)
+        joints = np.asarray(joints, float).ravel()
+        try:
+            self.check_joint_path([session.commanded, joints])
+        except Rejected as exc:
+            _log.info('servo: target refused (%s); the stream keeps its previous target', exc)
+            raise
+        session.set_target(joints)
+        if gripper is not None and self.gripper is not None:
+            opening = float(np.clip(gripper, 0.0, 1.0))
+            if self.gripper_command is None or abs(opening - self.gripper_command) >= 1e-3:
+                self.gripper_command = opening
+                self.gripper.move(self._width(opening), wait=False)
+        sample = self.robot.state()
+        q = np.asarray(sample.q, float)
+        width, _ = self._gripper_reading(sample)
+        return {'t': float(sample.t), 'q': np.round(q, 5).tolist(),
+                'position_m': np.round(self._control_from_tcp(sample.tcp)[:3, 3], 5).tolist(),
+                'gripper_width_m': None if width is None else round(float(width), 5),
+                'tracking_rad': round(float(np.max(np.abs(session.commanded - q))), 5),
+                'holding': session.holding, 'active': session.active}
+
+    def servo_stop(self) -> dict:
+        """End the servo session; returns its report and the observed stillness."""
+        session, self._servo = self._servo, None
+        if session is None:
+            return {'active': False, 'reason': 'no servo session'}
+        session.stop()
+        still = self.stationary()
+        if session.reason != 'stopped' and still is not True and self.blocked is None:
+            self.blocked = f'servo_{session.reason}'
+        _log.info('servo: stopped (%s%s), %d targets, still=%s', session.reason,
+                  f': {session.error}' if session.error else '', session.targets, still)
+        return {**session.summary(), 'stop_confirmed': still, 'blocked': self.blocked}
 
     def stop(self) -> dict:
         """Best-effort software stop plus observed stillness; never a certified E-stop."""

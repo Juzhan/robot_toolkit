@@ -13,7 +13,7 @@ from robot_toolkit import RobotPlatform, with_reports
 from robot_toolkit.core.conventions import RobotSpec
 from robot_toolkit.core.mathutils import euler_to_matrix, rotvec_to_matrix
 from robot_toolkit.safety.limits import JointLimits, SafetyGuard
-from robot_toolkit.errors import ConnectionFailed, NotSupported
+from robot_toolkit.errors import ConfigurationError, ConnectionFailed, NotSupported
 from robot_toolkit.runtime.profiles import build_gripper, build_robot
 from robot_toolkit.robot import (AgxPiperConfig, AgxPiperRobot, SafeRobot,
                                  scan_piper_can, set_piper_linkage)
@@ -463,6 +463,12 @@ def test_profile_builds_safe_piper_and_gripper(monkeypatch):
     gripper = build_gripper('agx', robot=robot)
     assert gripper.max_width == pytest.approx(0.08)
     assert gripper.close(wait=True)
+    # "Open" may stop short of the mechanical end stop; it cannot exceed the stroke.
+    short = build_gripper('agx', robot=robot, options={'max_width': 0.076})
+    assert short.max_width == pytest.approx(0.076)
+    assert short.open(wait=True) and robot.gripper_width == pytest.approx(0.076, abs=1e-3)
+    with pytest.raises(ConfigurationError, match='max_width'):
+        build_gripper('agx', robot=robot, options={'max_width': 0.09})
     robot.disconnect()
 
 

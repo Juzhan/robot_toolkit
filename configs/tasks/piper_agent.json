@@ -61,7 +61,8 @@
   "gripper": {
     "kind": "agx",
     "options": {
-      "close_time_s": 1.0
+      "close_time_s": 1.0,
+    "max_width": 0.076
     }
   },
   "collect": {

@@ -195,17 +195,24 @@ class _HttpServer(ThreadingHTTPServer):
 
 class _Handler(BaseHTTPRequestHandler):
     server_version = 'robot-toolkit-agent-rpc/1'
+    # Persistent connections: a client may reuse one TCP connection for many calls (a servo
+    # loop at 100 Hz would otherwise pay a handshake per call). Every reply sets its length.
+    protocol_version = 'HTTP/1.1'
+    # Headers and body are separate writes; with Nagle on, a kept-alive reply waits ~40 ms for an ACK.
+    disable_nagle_algorithm = True
 
     def log_message(self, fmt, *args):
         return
 
     def do_GET(self):  # noqa: N802 - BaseHTTPRequestHandler API
         self.send_response(404)
+        self.send_header('Content-Length', '0')
         self.end_headers()
 
     def do_POST(self):  # noqa: N802 - BaseHTTPRequestHandler API
         if self.path != '/call':
             self.send_response(404)
+            self.send_header('Content-Length', '0')
             self.end_headers()
             return
         length = int(self.headers.get('Content-Length', 0))

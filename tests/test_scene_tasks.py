@@ -25,7 +25,11 @@ def test_every_packaged_task_loads():
 @pytest.mark.parametrize('task, message', [
     ({'instruction': 'x', 'objects': {'a': {'query': 'a'}}, 'goal': {'on': ['a', 'b']}}, 'undeclared'),
     ({'instruction': 'x', 'objects': {'a': {'query': 'a'}, 'b': {'query': 'b'}},
-      'goal': {'near': ['a', 'b']}}, 'unknown goal operator'),
+      'goal': {'beside': ['a', 'b']}}, 'unknown goal operator'),
+    ({'instruction': 'x', 'objects': {'a': {'query': 'a'}, 'b': {'query': 'b'}},
+      'goal': {'near': ['a', 'b']}}, 'distance'),
+    ({'instruction': 'x', 'objects': {'a': {'query': 'a'}},
+      'goal': {'in_region': ['a', {'lower_m': [0.3, 0], 'upper_m': [0.2, 0.1]}]}}, 'lower < upper'),
     ({'instruction': 'x', 'objects': {'a': {}}, 'goal': {'not': {'on': ['a', 'a']}}}, 'query'),
     ({'instruction': '', 'objects': {'a': {'query': 'a'}}, 'goal': {'on': ['a', 'a']}}, 'instruction'),
 ])
@@ -102,3 +106,36 @@ def test_locate_reports_the_footprint_orientation(monkeypatch):
                                lambda frame, camera, names: {})['objects']
     assert found['red']['footprint'] == {'yaw_rad': 0.3, 'short_m': 0.05, 'long_m': 0.05, 'fill': 0.95}
     assert 'footprint' not in found['blue'] and found['green'] == {'seen': False, 'reason': 'not_detected'}
+
+
+def test_container_proximity_region_and_lift_predicates():
+    bowl = {**_block(0.40, 0.00, 0.0, 0.06), 'spread_m': 0.12, 'footprint_long_m': 0.14}
+    inside, outside = _block(0.42, 0.02, 0.01, 0.05), _block(0.55, 0.0, 0.0, 0.04)
+    above = _block(0.40, 0.0, 0.07, 0.11)                     # resting on the rim, not in it
+    region = {'lower_m': [0.3, -0.1], 'upper_m': [0.5, 0.1]}
+    cases = [({'in': ['a', 'bowl']}, inside, True), ({'in': ['a', 'bowl']}, outside, False),
+             ({'in': ['a', 'bowl']}, above, False), ({'near': ['a', 'bowl', 0.05]}, inside, True),
+             ({'near': ['a', 'bowl', 0.05]}, outside, False), ({'in_region': ['a', region]}, inside, True),
+             ({'in_region': ['a', region]}, outside, False), ({'lifted': ['a', 0.05]}, above, True),
+             ({'lifted': ['a', 0.05]}, inside, False)]
+    for goal, a, expected in cases:
+        verdict = scene_tasks.evaluate(goal, {'a': a, 'bowl': bowl}, TOLERANCES)
+        assert verdict['decided'] and verdict['success'] is expected, (goal, verdict)
+    unseen = scene_tasks.evaluate({'in': ['a', 'bowl']}, {'a': {'ok': False}, 'bowl': bowl}, TOLERANCES)
+    assert not unseen['decided'] and unseen['object'] == 'a'
+
+
+def test_an_inline_task_is_validated_and_identified_by_its_content():
+    task = {'instruction': 'put the red block near the blue one',
+            'objects': {'red': {'query': 'red cube'}, 'blue': {'query': 'blue cube'}},
+            'goal': {'near': ['red', 'blue', 0.06]}}
+    identity, spec = scene_tasks.resolve_task(task)
+    assert identity.startswith('inline-') and spec['goal'] == task['goal']
+    assert scene_tasks.resolve_task(dict(task))[0] == identity
+    assert scene_tasks.resolve_task({**task, 'instruction': 'other'})[0] != identity
+    assert scene_tasks.resolve_task('stack_red_on_green')[0] == 'stack_red_on_green'
+    with pytest.raises(ValueError, match='undeclared'):
+        scene_tasks.resolve_task({**task, 'goal': {'near': ['red', 'green', 0.06]}})
+    catalogue = scene_tasks.catalogue()
+    assert {'on', 'in', 'near', 'in_region', 'lifted'} <= set(catalogue['predicates'])
+    assert set(catalogue['objects']) >= {'red', 'green', 'blue'} and 'stack_red_on_green' in catalogue['tasks']

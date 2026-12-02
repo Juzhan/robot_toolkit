@@ -131,7 +131,12 @@ def build_gripper(kind: str = 'mock', spec: GripperSpec | None = None,
         robot = options.pop('robot', None)
         if robot is None:
             raise ConfigurationError('AgxGripper 需要传入 robot=AgxPiperRobot')
-        return AgxGripper(robot, name=spec.name, max_width=spec.max_width,
+        # ``max_width`` may sit below the hardware stroke: commanding the mechanical end stop
+        # keeps the finger motor pushing against it (audible) while it holds "open".
+        max_width = float(options.pop('max_width', spec.max_width))
+        if not spec.min_width < max_width <= spec.max_width:
+            raise ConfigurationError(f'gripper max_width must be in ({spec.min_width}, {spec.max_width}] m')
+        return AgxGripper(robot, name=spec.name, max_width=max_width,
                           min_width=spec.min_width,
                           force=float(options.pop('force', 1.0)),
                           close_time_s=float(options.pop('close_time_s', 0.0)),
