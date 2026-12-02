@@ -28,8 +28,6 @@ from .options import AgentOptions
 _LINE_SAMPLE_M, _LINE_SAMPLE_RAD, _IK_BRANCH_JUMP_RAD = 0.01, 0.05, 0.3
 # Servo period of every station motion.
 _DT = 0.01
-# The Piper refuses or clamps targets within a few degrees of a joint limit.
-JOINT_MARGIN_RAD = 0.09
 
 
 class Rejected(ValueError):
@@ -124,6 +122,12 @@ class Station:
             raise ConfigurationError(
                 f'agent.move_options.speed {self.speed} rad/s exceeds the robot limit '
                 f'robot.limits.max_velocity {float(np.min(guard.limits.max_velocity))} rad/s')
+        margin = self.options.joint_margin_rad
+        if isinstance(margin, bool) or not isinstance(margin, (int, float)) or not 0 <= margin < 0.5:
+            raise ConfigurationError('agent.joint_margin_rad must be a number in [0, 0.5) rad')
+        tolerance = self.options.start_limit_tolerance_rad
+        if isinstance(tolerance, bool) or not isinstance(tolerance, (int, float)) or not 0 <= tolerance <= 0.1:
+            raise ConfigurationError('agent.start_limit_tolerance_rad must be a number in [0, 0.1] rad')
         home = np.asarray(self.options.home_joints_rad, dtype=float).ravel()
         if home.size and (home.size != self.robot.spec.dof or not np.all(np.isfinite(home))):
             raise ConfigurationError(
@@ -131,6 +135,17 @@ class Station:
         if home.size and guard is not None and guard.limits.violates(home):
             raise ConfigurationError('agent.home_joints_rad violates the robot joint limits')
         self.home_joints = home if home.size else None
+        self.recorder = None
+        if self.options.recording:
+            from .recording import RecordingOptions
+
+            settings = dict(self.options.recording)
+            if settings.get('directory'):
+                settings['directory'] = _resolve(settings['directory'])
+            try:
+                self._recording_options = RecordingOptions(**settings)
+            except (TypeError, ValueError) as exc:
+                raise ConfigurationError(f'agent.recording: {exc}') from exc
 
     # ------------------------------------------------------------- building
     @classmethod
@@ -180,8 +195,23 @@ class Station:
                 self.robot.connect()
         if self.cameras is not None and len(self.cameras):
             self._open_cameras()
+            if self.options.recording:
+                from .recording import Recorder
+
+                self.recorder = Recorder(self._recording_sample, self._recording_options)
+                self.recorder.start()
         self.execute = bool(execute)
         return self
+
+    def _recording_sample(self):
+        """Cached camera buffers and the arm feedback now, for the recorder; moves nothing."""
+        frames = self.cameras.snapshot(strict=False)
+        images = {name: frame.rgb for name, frame in frames.items() if frame.rgb is not None}
+        state = self.read()
+        robot = {'q': [round(float(v), 5) for v in state.q],
+                 'control_position_m': [round(float(v), 5) for v in state.T_world_control[:3, 3]],
+                 'gripper_width_m': None if state.gripper_width is None else round(float(state.gripper_width), 5)}
+        return images, robot
 
     def _open_cameras(self) -> None:
         """Open and warm up; a camera that delivers nothing gets one hardware reset and a retry.
@@ -204,6 +234,9 @@ class Station:
 
     def close(self) -> None:
         errors = []
+        if self.recorder is not None:
+            self.recorder.stop()
+            self.recorder = None
         for device in (self.cameras, self.gripper):
             if device is not None:
                 try:
@@ -256,8 +289,9 @@ class Station:
             'limits': {'workspace_m': self.workspace_bounds(),
                        'joint_speed_rad_s': self.speed, 'joint_accel_rad_s2': self.accel,
                        'position_tolerance_m': self.options.position_tolerance_m,
-                       'joint_margin_rad': JOINT_MARGIN_RAD},
+                       'joint_margin_rad': self.options.joint_margin_rad},
             'home_joints_rad': None if self.home_joints is None else self.home_joints.tolist(),
+            'recording': None if self.recorder is None else self.recorder.describe(),
         }
 
     # ---------------------------------------------------------------- state
@@ -366,6 +400,32 @@ class Station:
                                      baseline_m=calibration['baseline_m'])
         return register_depth(result.depth, result.intrinsics, np.asarray(K, float),
                               np.asarray(calibration['T_color_left'], float), shape)
+
+    def look_back(self, seconds_ago=None, *, sheet_seconds: float | None = None, count: int = 8,
+                  cameras=None) -> dict:
+        """Recorded frames and arm records from the last ``recording.window_s`` seconds.
+
+        ``seconds_ago`` (list, default ``[0]``) returns the frames nearest to each age;
+        ``sheet_seconds`` returns one labelled contact sheet per camera of ``count`` evenly spaced
+        frames over that span. Images are RGB uint8 arrays; nothing moves.
+        """
+        if self.recorder is None:
+            raise Rejected('this station does not record (configure agent.recording)')
+        if cameras is not None:
+            unknown = set(cameras) - set(self.cameras.names)
+            if unknown:
+                raise Rejected(f'unknown cameras: {sorted(unknown)}')
+        if sheet_seconds is not None:
+            if seconds_ago is not None:
+                raise Rejected('give seconds_ago or sheet_seconds, not both')
+            return self.recorder.sheet(sheet_seconds, count, cameras)
+        ages = [0.0] if seconds_ago is None else list(seconds_ago)
+        if not 1 <= len(ages) <= 8:
+            raise Rejected('seconds_ago holds 1 to 8 ages')
+        try:
+            return self.recorder.look_back(ages, cameras)
+        except ValueError as exc:
+            raise Rejected(str(exc)) from exc
 
     def capture_fresh(self, names=None, *, timeout_s: float = 3.0,
                       warmup: int = 0) -> dict[str, StationFrame]:
@@ -534,7 +594,8 @@ class Station:
         waypoints = waypoints.reshape(-1, state.q.size)
         if gripper is not None and not 0.0 <= float(gripper) <= 1.0:
             raise Rejected('gripper opening must be in [0, 1]')
-        path = self._plan(state.q, waypoints) if len(waypoints) else state.q[None]
+        start = self._limited_start(state.q)
+        path = self._plan(start, waypoints) if len(waypoints) else start[None]
         if len(path) > 1:
             self.check_joint_path(path)
         self._prepare()
@@ -542,7 +603,7 @@ class Station:
         if len(path) > 1:
             diagnostics['joint_jump_rad'] = float(np.max(np.abs(path[-1] - state.q)))
             try:
-                result = self._stream(path)
+                result = self._stream(path, float(np.max(np.abs(start - state.q), initial=0.0)))
             except Exception as exc:
                 return self._receipt(False, 'unknown', 'stream_error', stop=self.stationary(),
                                      error=f'{type(exc).__name__}: {exc}', **diagnostics)
@@ -570,11 +631,13 @@ class Station:
                 return self._receipt(False, 'partial', 'tolerance_not_met', stop=stop, **diagnostics)
         return self._receipt(True, 'completed', 'completed', stop=stop, **diagnostics)
 
-    def _stream(self, path) -> dict:
+    def _stream(self, path, start_offset: float = 0.0) -> dict:
+        """Stream ``path``; ``start_offset`` is how far ``_limited_start`` moved its first sample."""
         from ..control.trajectory import run_trajectory
 
         self._abort.clear()
         return run_trajectory(self.robot, path, _DT, wait=True, abort_event=self._abort,
+                              start_tolerance=0.02 + start_offset,
                               tolerance=self.options.joint_tolerance_rad,
                               timeout=len(path) * _DT + self.options.move_timeout_s,
                               stream_limits=getattr(self.robot, 'stream_limits', None)).as_dict()
@@ -628,11 +691,13 @@ class Station:
         return {'enabled': bool(enabled), 'ok': bool(toggle(bool(enabled)))}
 
     def joint_limits(self) -> dict:
+        """Hardware joint limits and the configured margin paths may not enter."""
         guard = getattr(self.robot, 'guard', None)
+        margin = float(self.options.joint_margin_rad)
         if guard is None:
-            return {'lower': None, 'upper': None}
+            return {'lower': None, 'upper': None, 'margin_rad': margin}
         return {'lower': np.asarray(guard.limits.lower, float),
-                'upper': np.asarray(guard.limits.upper, float)}
+                'upper': np.asarray(guard.limits.upper, float), 'margin_rad': margin}
 
     def control_pose(self, joints) -> np.ndarray:
         """Control point in world for one joint vector, from forward kinematics alone."""
@@ -647,9 +712,29 @@ class Station:
             raise Rejected('no inverse-kinematics solution for the target pose')
         return np.asarray(joints, float).ravel()
 
+    def _limited_start(self, q) -> np.ndarray:
+        """Where a path from the measured joints ``q`` starts: ``q`` itself, or the nearest pose
+        inside the hardware limits when ``q`` rests just outside them (a folded rest pose can sit
+        a few hundredths of a radian past a limit). Farther outside is refused: nothing moves.
+        """
+        q = np.asarray(q, float).ravel()
+        guard = getattr(self.robot, 'guard', None)
+        if guard is None:
+            return q
+        inside = guard.limits.clamp(q)
+        excess = np.abs(q - inside)
+        tolerance = self.options.start_limit_tolerance_rad
+        if np.max(excess, initial=0.0) > tolerance:
+            joint = int(np.argmax(excess))
+            raise Rejected(f'joint {joint + 1} rests {excess[joint]:.3f} rad outside its hardware limit, '
+                           f'beyond agent.start_limit_tolerance_rad {tolerance}; move it back by hand')
+        return inside
+
     def check_joint_path(self, path) -> dict:
         """Refuse a joint path that breaks the joint limits or the workspace box."""
         path = [np.asarray(joints, float).ravel() for joints in path]
+        if path:
+            path[0] = self._limited_start(path[0])
         guard = getattr(self.robot, 'guard', None)
         for joints in path:
             if guard is not None and guard.limits.violates(joints):
@@ -657,14 +742,15 @@ class Station:
         if guard is not None and path:
             # Inside the margin the firmware clamps the target and the stream stalls on a
             # tracking error; a path may stay there but not go deeper than it started.
-            lower = np.asarray(guard.limits.lower, float) + JOINT_MARGIN_RAD
-            upper = np.asarray(guard.limits.upper, float) - JOINT_MARGIN_RAD
+            margin = self.options.joint_margin_rad
+            lower = np.asarray(guard.limits.lower, float) + margin
+            upper = np.asarray(guard.limits.upper, float) - margin
             allowed = np.maximum(np.maximum(lower - path[0], path[0] - upper), 0.0) + 1e-6
             for joints in path[1:]:
                 depth = np.maximum(lower - joints, joints - upper)
                 if np.any(depth > allowed):
                     joint = int(np.argmax(depth - allowed))
-                    raise Rejected(f'path comes within {JOINT_MARGIN_RAD} rad of joint {joint + 1} limit')
+                    raise Rejected(f'path comes within {margin} rad of joint {joint + 1} limit')
         if hasattr(self.robot, 'check_workspace_path'):
             for index in range(1, len(path)):
                 if index % 10 == 0 or index == len(path) - 1:

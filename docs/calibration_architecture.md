@@ -8,7 +8,7 @@
 | 视角规划 | `calibrate/view_plan.py` | 通过 FK 回调和工作空间约束生成固定 train/verify 清单 |
 | 通用安全 | `core/safety_envelope.py`、`workspace_guard.py` | 示教范围存储、启用轴约束、离散关节路径的 TCP 检查、夹持物整体高度检查 `held_object_slack` |
 | 采集编排 | `calibrate/protocol.py` | 新帧聚合、机械臂与标定板双重停稳检查、数据与报告保存 |
-| 自动执行 | `calibrate/auto.py`（`plan_capture.py` 为兼容入口） | 位姿来源（随机扫描 / 固定清单）→ 统一安全筛选 → 预检、使能、夹紧、逐站运动、防滑、采集；眼在手上/手外共用 |
+| 自动执行 | `calibrate/auto.py` | 位姿来源（随机扫描 / 固定清单）→ 统一安全筛选 → 预检、使能、夹紧、逐站运动、防滑、采集；眼在手上/手外共用 |
 | 配置 | `calibrate/options.py` | `CalibrateOptions`，对应任务 JSON 的 `calibrate` 段 |
 | 设备适配 | `robot/*`、`camera/*` | SDK、协议、单位与坐标约定转换 |
 | 任务配置 | `runtime/profiles.py`、`tasks/`、`configs/tasks/*` | 选择设备与参数；安全设置和标定是独立任务 |

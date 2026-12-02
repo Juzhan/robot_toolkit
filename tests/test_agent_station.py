@@ -76,7 +76,7 @@ def test_a_stream_stopped_at_a_still_measured_pose_is_partial_and_keeps_the_stat
     station = _station()
     real = station._stream
 
-    def lagged(path):
+    def lagged(path, *rest):
         return {**real(path[:1]), 'ok': False, 'reason': 'tracking_error: 0.4 rad', 'servo_commands': 5}
 
     monkeypatch.setattr(station, '_stream', lagged)
@@ -92,7 +92,7 @@ def test_unknown_outcome_blocks_motion_until_operator_clears(monkeypatch):
     station = _station()
     real = station._stream
 
-    def timed_out(path):
+    def timed_out(path, *rest):
         return {**real(path[:1]), 'ok': False, 'reason': 'timeout', 'servo_commands': 5}
 
     monkeypatch.setattr(station, '_stream', timed_out)
@@ -148,7 +148,7 @@ def test_home_is_planned_around_obstacles_from_wherever_the_arm_stopped():
                       physical=False).open(execute=True)
     streamed = []
     real = station._stream
-    station._stream = lambda path: (streamed.append(path), real(path))[1]
+    station._stream = lambda path, *rest: (streamed.append(path), real(path, *rest))[1]
     prepared = []
     real_prepare = robot.prepare_motion
     robot.prepare_motion = lambda: (prepared.append(True), real_prepare())[1]
@@ -194,10 +194,64 @@ def test_one_target_is_planned_around_obstacles_at_the_station_profile():
                       physical=False).open(execute=True)
     streamed = []
     real = station._stream
-    station._stream = lambda path: (streamed.append(path), real(path))[1]
+    station._stream = lambda path, *rest: (streamed.append(path), real(path, *rest))[1]
     receipt = station.move_joints(goal)
     assert receipt.accepted, receipt.reason
     path = streamed[0]
     assert robot.collision.clearances(path).min() >= robot.collision.margin_m
     assert np.max(np.abs(np.diff(path, axis=0))) / 0.01 <= 1.0 + 1e-6
+    station.close()
+
+
+def test_joint_margin_is_configured_per_station():
+    from robot_toolkit.agent import AgentOptions, Station
+    from robot_toolkit.runtime.profiles import build_robot
+    from robot_toolkit.runtime.robot_platform import RobotPlatform
+
+    def station(margin):
+        robot = build_robot('piper_x', mock=True)
+        robot.connect()
+        return Station(RobotPlatform(robot), AgentOptions(joint_margin_rad=margin), physical=False)
+
+    limits = station(0.0).joint_limits()
+    upper = limits['upper']
+    start = 0.5 * (limits['lower'] + upper)         # mid-range, clear of every margin
+    near = start.copy()
+    near[1] = upper[1] - 0.05                       # 0.05 rad short of the joint-2 limit
+    tight, loose = station(0.09), station(0.0)
+    assert tight.joint_limits()['margin_rad'] == 0.09
+    with pytest.raises(Rejected, match='within 0.09 rad of joint 2'):
+        tight.check_joint_path([start, near])
+    loose.check_joint_path([start, near])
+    with pytest.raises(ConfigurationError, match='joint_margin_rad'):
+        station(-0.1)
+
+
+def test_a_rest_pose_just_past_a_limit_moves_back_in_and_farther_is_refused():
+    from robot_toolkit.agent import AgentOptions, Station
+    from robot_toolkit.runtime.profiles import build_robot
+    from robot_toolkit.runtime.robot_platform import RobotPlatform
+
+    robot = build_robot('piper_x', mock=True)
+    robot.connect()
+    station = Station(RobotPlatform(robot), AgentOptions(move_options={'speed': 1.0, 'accel': 3.0}),
+                      physical=False).open(execute=True)
+    limits = station.joint_limits()
+    middle = 0.5 * (limits['lower'] + limits['upper'])
+    rest = middle.copy()
+    rest[1], rest[2] = limits['lower'][1] - 0.009, limits['upper'][2] + 0.021   # the folded Piper
+    robot.inner._mock_robot._q = rest.copy()
+    robot.inner._mock_robot._fk = lambda q: np.zeros(6)
+    goal = rest.copy()
+    goal[1], goal[2] = limits['lower'][1] + 0.3, limits['upper'][2] - 0.3
+    streamed = []
+    real = station._stream
+    station._stream = lambda path, *rest_: (streamed.append(path), real(path, *rest_))[1]
+    receipt = station.move_joints(goal)
+    assert receipt.accepted and receipt.outcome == 'completed'
+    path = streamed[0]
+    assert np.all(path >= limits['lower'] - 1e-9) and np.all(path <= limits['upper'] + 1e-9)
+    robot.inner._mock_robot._q = middle + np.eye(6)[1] * (limits['lower'][1] - middle[1] - 0.2)
+    with pytest.raises(Rejected, match='joint 2 rests 0.200 rad outside'):
+        station.move_joints(goal)
     station.close()

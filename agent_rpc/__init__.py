@@ -1,17 +1,10 @@
-"""Agent-facing ``env.*`` RPC for robot_toolkit.
+"""Agent-facing HTTP RPC transport: method registry, client and numpy-aware codec.
 
-The wire format follows the RPent-style convention, but this package does not
-import or depend on RPent.  Simulator and real-robot backends implement the same
-``EnvService`` contract.
+The served station (:mod:`robot_toolkit.agent.remote`) registers its methods on
+:class:`RpcServer`; any robot or simulator can be exposed the same way.
 """
 
 from .client import RpcClient, RpcError, make_client, parse_endpoint, wait_for_ready
-from .env import EnvClient, EnvService
-from .piper_env import PiperEnvConfig, PiperRealBackend, build_piper_env_service
 from .server import RpcServer
 
-__all__ = [
-    'RpcClient', 'RpcError', 'RpcServer', 'EnvClient', 'EnvService',
-    'PiperEnvConfig', 'PiperRealBackend', 'build_piper_env_service',
-    'make_client', 'parse_endpoint', 'wait_for_ready',
-]
+__all__ = ['RpcClient', 'RpcError', 'RpcServer', 'make_client', 'parse_endpoint', 'wait_for_ready']

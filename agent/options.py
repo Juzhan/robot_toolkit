@@ -23,6 +23,12 @@ class AgentOptions:
     position_tolerance_m: float = 0.01
     rotation_tolerance_rad: float = 0.05
     joint_tolerance_rad: float = 0.02
+    # Paths may not go deeper into this band at each joint limit than they start; drivers
+    # that clamp or refuse targets near a limit would otherwise stall on tracking errors.
+    joint_margin_rad: float = 0.09
+    # A path may start from joints resting this far outside a hardware limit (folded rest
+    # poses do); it then begins at the nearest in-limit pose. Farther outside is refused.
+    start_limit_tolerance_rad: float = 0.05
     move_timeout_s: float = 20.0
     # The station's one motion profile: peak joint speed (rad/s) and accel (rad/s^2).
     move_options: dict = field(default_factory=dict)
@@ -36,3 +42,6 @@ class AgentOptions:
     max_episode_steps: int = 400
     # Joint pose that ``Station.home`` returns to; empty means no home pose is configured.
     home_joints_rad: list = field(default_factory=list)
+    # Continuous camera/arm recording for looking back (agent/recording.py RecordingOptions:
+    # fps, window_s, width, jpeg_quality, directory, keep_s); empty disables it.
+    recording: dict = field(default_factory=dict)

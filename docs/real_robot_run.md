@@ -139,7 +139,17 @@ python -m robot_toolkit.agent.uni ur5e_agent \
 `RemoteStation(url)` 代替 `Station`，调用完全相同（`read` / `capture` / `move_pose` /
 `move_joints` / `hold` / `home` / `stop` / `clear_block`）。限位、工作空间、速度、标定都只在服务端的任务配置里。
 `home` 回到任务配置 `agent.home_joints_rad` 的关节角（未配置时拒绝）；`describe()` 返回该 home 和
-关节安全余量 `limits.joint_margin_rad`。
+关节安全余量 `limits.joint_margin_rad`（任务配置 `agent.joint_margin_rad`，默认 0.09 rad：路径不能比起点更深地
+进入各关节限位旁的这段区间）。
+机械臂停在略超硬件限位的折叠休息位时（Piper 关节 2/3 约超 0.01–0.02 rad），运动从最近的限位内姿态起步、先回到限位内；
+超出 `agent.start_limit_tolerance_rad`（默认 0.05 rad）则拒绝并提示手动推回。
+
+任务配置 `agent.recording`（`agent/recording.py`）让工作站在打开期间持续录制：每个相机的 RGB（不算双目深度）
+和机械臂状态按 `fps` 采样，最近 `window_s` 秒保存在内存里；配置了 `directory` 时同时写到
+`<directory>/<UTC 分钟>/<相机>/<毫秒>.jpg` 和 `robot.jsonl`，超过 `keep_s` 的分钟目录会被删除。
+`station.look_back(seconds_ago=[...])` 取最接近这些时刻的帧和当时的机械臂记录，
+`look_back(sheet_seconds=..., count=...)` 取一段时间内等间隔帧拼成的缩略图；都只读、运动中也能调用。
+StrangeLoop 的真机后端把它作为 `invoke(operation="look_back")` 开放给 Agent。
 
 ```bash
 # 机器人机器：默认只观察、只监听本机；--execute 允许运动，--host 0.0.0.0 才对外开放
@@ -162,6 +172,8 @@ station.move_pose(target, gripper=1.0)
   容差、给 agent 的说明），客户端按名字调用 `task.scene_task` / `task.goal_verdict` / `task.locate_objects`，
   加新任务只需加一个文件；StrangeLoop 用 `REAL_TASK=<name>` 选任务（默认 `stack_red_on_green`）。
   `task.reset_blocks` 负责自动复位，`REAL_AUTO_RESET=true` 才会在每个 episode 前自动复位；
+  复位只做抓放、不推：每轮重新看一次，把最高的拥挤方块（叠着的从上往下）放到可达的空位；抓空时张开
+  夹爪回到观察位重看再试，每块最多 2 次，仍失败就换它旁边拥挤的方块；夹爪可能还夹着方块时直接停下交给操作员；复位完成后回到 `agent.home_joints_rad`（未配置时停在观察位）；
 - 运动指令串行执行；`stop`、`read`、`capture` 在运动中也会立即应答，`stop` 会中断正在执行的移动；
 - 它机器上的 `nudge` / `red-cube` / `examples/stack_blocks.py` 加 `--station-url http://<机器人IP>:8770`
   （或设 `ROBOT_STATION_URL`）就会用这个服务，不再打开本地设备；`nudge` 和抓方块仍需 `--yes`，

@@ -81,6 +81,7 @@ def build_server(station: Station, token: str) -> RpcServer:
             name: _wire_frame(frame) for name, frame in station.capture_fresh(
                 names, timeout_s=timeout_s, warmup=warmup).items()},
         'stereo_pair': station.stereo_pair,
+        'look_back': station.look_back,
     }
     for name, handler in reads.items():
         server.register('station.' + name, handler, readonly=name != 'stop', unlocked=True)
@@ -271,6 +272,12 @@ class RemoteStation:
         """Wait on the station for frames newer than now; only the returned one is processed."""
         return self._frames(self._call('capture_fresh', None if names is None else list(names),
                                        timeout_s=float(timeout_s), warmup=int(warmup)))
+
+    def look_back(self, seconds_ago=None, *, sheet_seconds: float | None = None, count: int = 8,
+                  cameras=None) -> dict:
+        return self._call('look_back', None if seconds_ago is None else [float(a) for a in seconds_ago],
+                          sheet_seconds=sheet_seconds, count=int(count),
+                          cameras=None if cameras is None else list(cameras))
 
     def preview_pose(self, T_world_control) -> dict:
         return self._call('preview_pose', np.asarray(T_world_control, float))

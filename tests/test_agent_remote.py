@@ -55,7 +55,7 @@ def test_stop_interrupts_a_move_in_progress(served, monkeypatch):
     station, remote, _ = served
     real = station._stream
 
-    def slow(path):
+    def slow(path, *rest):
         result = real(path[:1])
         deadline = time.monotonic() + 5.0
         while not station._abort.is_set() and time.monotonic() < deadline:
@@ -97,7 +97,7 @@ def test_nudge_uses_the_served_station(served, monkeypatch, capsys):
 def test_planning_primitives_work_over_http(served):
     station, remote, _ = served
     limits = remote.joint_limits()
-    assert set(limits) == {'lower', 'upper'}
+    assert set(limits) == {'lower', 'upper', 'margin_rad'}
     q = remote.read().q
     pose = remote.control_pose(q)
     np.testing.assert_allclose(pose[:3, 3], station.control_pose(q)[:3, 3])
