@@ -1,0 +1,116 @@
+{
+  "version": 1,
+  "urdf": "robot_toolkit/assets/piperx_assets/assets/piper_x.urdf",
+  "joint_names": [
+    "joint1",
+    "joint2",
+    "joint3",
+    "joint4",
+    "joint5",
+    "joint6"
+  ],
+  "fixed_joints": {
+    "gripper_joint1": 0.038,
+    "gripper_joint2": -0.038
+  },
+  "base_link": "base_link",
+  "model": "k*gravity + c*tanh(qd/0.02) + v*qd + b (quasi-static)",
+  "thresholds": "change of the residual since the motion started",
+  "parameters": [
+    [
+      0.0,
+      0.265568,
+      0.320156,
+      0.108029
+    ],
+    [
+      1.284647,
+      0.540651,
+      0.702922,
+      -0.640616
+    ],
+    [
+      1.196892,
+      0.624904,
+      0.093924,
+      0.008813
+    ],
+    [
+      1.322754,
+      0.08332,
+      0.189172,
+      0.095721
+    ],
+    [
+      1.881534,
+      0.059826,
+      0.045234,
+      -0.014043
+    ],
+    [
+      0.0,
+      -0.020806,
+      0.190708,
+      -0.038759
+    ]
+  ],
+  "thresholds_nm": [
+    2.4226,
+    4.2408,
+    3.2823,
+    0.806,
+    0.3024,
+    0.3
+  ],
+  "samples": 1804,
+  "fit": {
+    "joint1": {
+      "k": 0.0,
+      "coulomb_nm": 0.2656,
+      "viscous_nm_s": 0.3202,
+      "bias_nm": 0.108,
+      "residual_rms_nm": 0.2714,
+      "threshold_nm": 2.4226
+    },
+    "joint2": {
+      "k": 1.2846,
+      "coulomb_nm": 0.5407,
+      "viscous_nm_s": 0.7029,
+      "bias_nm": -0.6406,
+      "residual_rms_nm": 0.5321,
+      "threshold_nm": 4.2408
+    },
+    "joint3": {
+      "k": 1.1969,
+      "coulomb_nm": 0.6249,
+      "viscous_nm_s": 0.0939,
+      "bias_nm": 0.0088,
+      "residual_rms_nm": 0.4434,
+      "threshold_nm": 3.2823
+    },
+    "joint4": {
+      "k": 1.3228,
+      "coulomb_nm": 0.0833,
+      "viscous_nm_s": 0.1892,
+      "bias_nm": 0.0957,
+      "residual_rms_nm": 0.0953,
+      "threshold_nm": 0.806
+    },
+    "joint5": {
+      "k": 1.8815,
+      "coulomb_nm": 0.0598,
+      "viscous_nm_s": 0.0452,
+      "bias_nm": -0.014,
+      "residual_rms_nm": 0.0368,
+      "threshold_nm": 0.3024
+    },
+    "joint6": {
+      "k": 0.0,
+      "coulomb_nm": -0.0208,
+      "viscous_nm_s": 0.1907,
+      "bias_nm": -0.0388,
+      "residual_rms_nm": 0.025,
+      "threshold_nm": 0.3
+    }
+  }
+}

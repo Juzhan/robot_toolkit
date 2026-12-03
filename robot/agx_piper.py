@@ -165,25 +165,38 @@ class AgxPiperRobot(RobotBackend):
             self._attach_default_ik()
 
     def _attach_default_ik(self):
-        """Attach the bundled robokit host IK unless unavailable."""
+        """Attach a host IK: ``drake`` (CPU), ``robokit`` (Warp/GPU) or ``auto``.
+
+        ``auto`` prefers robokit, then Drake, and attaches nothing when neither is
+        installed; naming a backend makes its absence a configuration error.
+        """
         backend = str(self.config.ik_backend or 'auto').lower()
-        if backend not in ('auto', 'robokit', 'none'):
+        if backend not in ('auto', 'robokit', 'drake', 'none'):
             raise ConfigurationError(
-                f"ik_backend must be 'auto', 'robokit' or 'none', got {backend!r}")
+                f"ik_backend must be 'auto', 'robokit', 'drake' or 'none', got {backend!r}")
         if backend == 'none':
             return
-        # A bare `robokit` source checkout in the cwd is a namespace package
-        # that find_spec('robokit') reports as present; probe the solver.
-        try:
-            installed = importlib.util.find_spec('robokit.helpers.ik') is not None
-        except Exception:
-            installed = False
-        required = backend == 'robokit'
-        if not installed:
-            if required:
+
+        def installed(module):
+            # A bare source checkout in the cwd is a namespace package that find_spec
+            # reports as present; probe the solver module itself.
+            try:
+                return importlib.util.find_spec(module) is not None
+            except Exception:
+                return False
+
+        if backend == 'auto':
+            backend = ('robokit' if installed('robokit.helpers.ik')
+                       else 'drake' if installed('pydrake') else None)
+            required = False
+            if backend is None:
+                return
+        else:
+            required = True
+            module = 'robokit.helpers.ik' if backend == 'robokit' else 'pydrake'
+            if not installed(module):
                 raise ConfigurationError(
-                    'ik_backend="robokit" but robokit is not installed; see robot/ik.py')
-            return
+                    f'ik_backend="{backend}" but {module} is not installed; see robot/ik.py')
         urdf = self.config.ik_urdf or str(
             Path(__file__).resolve().parent.parent
             / 'assets' / 'piperx_assets' / 'assets' / 'piper_x.urdf')
@@ -191,8 +204,11 @@ class AgxPiperRobot(RobotBackend):
             if required or self.config.ik_urdf:
                 raise ConfigurationError(f'IK URDF not found: {urdf}')
             return
-        from .ik import RobokitIK
-        self.set_inverse_kinematics(RobokitIK(
+        if backend == 'drake':
+            from .drake_ik import DrakeIK as Solver
+        else:
+            from .ik import RobokitIK as Solver
+        self.set_inverse_kinematics(Solver(
             urdf,
             target_link_name=self.config.ik_target_link,
             joint_names=self.config.ik_joint_names,
@@ -553,6 +569,7 @@ class AgxPiperRobot(RobotBackend):
             pass
 
         gripper_width, gripper_force = self._read_gripper()
+        effort = self._read_joint_torques()
         extra = {
             'arm_status': arm_status,
             'motion_status': motion_status,
@@ -576,8 +593,26 @@ class AgxPiperRobot(RobotBackend):
                        'tcp': ('unavailable' if tcp is None else
                            'forward_kinematics' if self._freedrive else 'controller'),
                        'protective_stop': 'arm_status_mapping',
-                       'extra.enabled': 'cached_command_state'},
-                          extra=extra)
+                       'extra.enabled': 'cached_command_state',
+                       'effort': 'unavailable' if effort is None else 'motor_current_torque'},
+                          extra=extra, effort=effort)
+
+    def _read_joint_torques(self):
+        """Joint torques (N·m) the drivers derive from motor current, or None if any is missing."""
+        reader = getattr(self._robot, 'get_motor_states', None)
+        if self.mock or reader is None:
+            return None
+        torques = []
+        try:
+            for joint in range(1, 7):
+                message = self._msg_value(reader(joint))
+                torque = None if message is None else getattr(message, 'torque', None)
+                if torque is None:
+                    return None
+                torques.append(float(torque))
+        except Exception:
+            return None
+        return np.asarray(torques, float)
 
     def _safe_call(self, name, default=None):
         try:

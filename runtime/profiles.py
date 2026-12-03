@@ -101,8 +101,9 @@ def build_robot(profile: RobotProfile | dict | str = 'mock', mock: bool | None =
         collision = None
         obstacles = profile.limits.get('obstacles')
         if obstacles:
-            from ..core.collision import CollisionGuard
-            collision = CollisionGuard.from_config(obstacles)
+            from ..core.collision import build_collision_guard
+            collision = build_collision_guard(
+                obstacles, joint_limits=(joint_limits.lower, joint_limits.upper))
         robot = SafeRobot(robot, guard, workspace=workspace, collision=collision,
                           raise_on_limit=bool(profile.limits.get('raise_on_limit', True)))
     return robot

@@ -649,10 +649,10 @@ def test_pbvs_goal_stops_at_a_virtual_wall(monkeypatch):
         def __init__(self):
             self.margin_m, self.step_rad = .02, .002
 
-        def clearance(self, q):
+        def clearance(self, q, buffer_m=0.):
             return .10 - q[0], 'link6', 'wall'
 
-        def clearances(self, qs):
+        def clearances(self, qs, buffer_m=0.):
             return .10 - np.asarray(qs)[:, 0]
 
     ramp = [[.005 * i, 0., 0.] for i in range(41)]     # hand to x = 0.2 m, past the wall
@@ -681,10 +681,10 @@ def test_servo_stream_never_commands_inside_the_margin():
         def __init__(self):
             self.margin_m, self.step_rad = .02, .01
 
-        def clearance(self, q):
+        def clearance(self, q, buffer_m=0.):
             return .5 - q[0], 'link6', 'wall'
 
-        def clearances(self, qs):
+        def clearances(self, qs, buffer_m=0.):
             return .5 - np.asarray(qs)[:, 0]   # joint 1 "position" against a wall at 0.5
 
     sent = []
@@ -718,10 +718,10 @@ def test_ibvs_stream_brakes_before_a_virtual_wall(monkeypatch):
         def __init__(self):
             self.margin_m, self.step_rad = .02, .01
 
-        def clearance(self, q):
+        def clearance(self, q, buffer_m=0.):
             return .5 - q[0], 'link6', 'wall'
 
-        def clearances(self, qs):
+        def clearances(self, qs, buffer_m=0.):
             return .5 - np.asarray(qs)[:, 0]
 
     args = probe.parse_args(['--control', 'ibvs', '--motion', 'servo', '--reference-speed', '.8',

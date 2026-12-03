@@ -45,3 +45,11 @@ class AgentOptions:
     # Continuous camera/arm recording for looking back (agent/recording.py RecordingOptions:
     # fps, window_s, width, jpeg_quality, directory, keep_s); empty disables it.
     recording: dict = field(default_factory=dict)
+    # Contact model fitted from free motion (control/contact.py); when set, a motion stops
+    # as soon as the measured joint torque departs from it (e.g. the gripper pressing on
+    # an object) and its receipt says contact_detected. Empty disables the monitor.
+    contact_calibration: str = ''
+    # Sensitivity without refitting: thresholds become max(scale * fitted, min_threshold_nm)
+    # (one value or one per joint), and a contact must last ``consecutive`` samples at
+    # ``rate_hz``. Larger values tolerate more pushing before a motion stops.
+    contact_options: dict = field(default_factory=dict)

@@ -51,12 +51,12 @@ class RRTConnectPlanner:
     # ----------------------------------------------------------- validity
     def _clearance(self, qs):
         qs = np.atleast_2d(qs)
-        distance = self.guard.clearances(qs)
+        distance = self.guard.clearances(qs, self.clearance_m)
         if self._extra:
             saved = self.guard.dynamic
             self.guard.dynamic = saved + list(self._extra)
             try:
-                distance = np.minimum(distance, self.guard.clearances(qs))
+                distance = np.minimum(distance, self.guard.clearances(qs, self.clearance_m))
             finally:
                 self.guard.dynamic = saved
         return distance
@@ -138,8 +138,9 @@ class RRTConnectPlanner:
         band = self.guard.margin_m + self.clearance_m
         start_clear, goal_clear = self._clearance(np.stack([q_start, q_goal]))
         if goal_clear < band:
-            raise PlanningFailed(f'goal is {goal_clear*1000:.0f} mm from an obstacle '
-                                 f'(needs {band*1000:.0f} mm)')
+            distance, link, obstacle = self.guard.clearance(q_goal, self.clearance_m)
+            raise PlanningFailed('at the goal ' + self.guard.describe_clearance(
+                distance, link, obstacle, self.clearance_m))
         if np.any(q_goal < self.lower) or np.any(q_goal > self.upper):
             raise PlanningFailed('goal outside joint limits')
         # A start already inside the band may still leave it (never below margin_m).

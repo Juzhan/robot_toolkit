@@ -1,4 +1,4 @@
-"""Optional host-side IK adapter.
+"""Optional host-side IK adapter (robokit, Warp/GPU); ``drake_ik.DrakeIK`` is the CPU alternative.
 
 The toolkit itself stays NumPy-only.  This module lazily imports robokit/Warp
 only when the solver is used, so importing ``robot_toolkit`` does not pull it in.

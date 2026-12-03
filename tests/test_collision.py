@@ -161,3 +161,30 @@ def test_invalid_config():
         CollisionGuard(SphereRobot(UrdfChain(URDF), {'link1': [([0, 0, 0], .1)]}), margin_m=-1)
     with pytest.raises(SafetyViolation):
         piper_guard().check_position([0.] * 5)
+
+
+PIPER_LIMITS = ([-2.618, 0., -2.967, -1.553, -1.553, -2.967], [2.618, 3.142, 0., 1.553, 1.553, 2.967])
+
+
+def test_self_collision_rejects_the_gripper_folded_onto_the_base_links():
+    guard = CollisionGuard.from_config({'self_collision': {'margin_m': 0.}}, joint_limits=PIPER_LIMITS)
+    # Measured on the real arm: the gripper pressed into link2 next to the base.
+    pressed = [-1.058, 0.41, -0.457, 1.437, -0.408, -1.205]
+    home = [-0.0586, 0.5261, -1.0381, 1.2926, -0.0363, -0.2477]
+    grasp = [-1.192, 0.919, -0.109, 0.409, -0.791, -1.216]   # a reached grasp pose, links close
+    with pytest.raises(SafetyViolation, match='same arm'):
+        guard.check_position(pressed)
+    guard.check_position(home)
+    guard.check_position(grasp)
+    with pytest.raises(SafetyViolation):
+        guard.check_path(home, pressed)
+    # Without the option the same pose passes: only obstacles are checked.
+    piper_guard().check_position(pressed)
+
+
+def test_self_collision_needs_joint_limits_and_known_keys():
+    from robot_toolkit.errors import ConfigurationError
+    with pytest.raises(ConfigurationError):
+        CollisionGuard.from_config({'self_collision': {}})
+    with pytest.raises(ConfigurationError):
+        CollisionGuard.from_config({'self_collision': {'pad': 1}}, joint_limits=PIPER_LIMITS)

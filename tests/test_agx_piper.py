@@ -598,18 +598,22 @@ def test_set_linkage_follower_and_bad_role(monkeypatch):
 
 
 @pytest.mark.parametrize('installed, expected', [
-    ({'robokit.helpers.ik'}, 'RobokitIK'),
+    ({'robokit.helpers.ik', 'pydrake'}, 'RobokitIK'),
+    ({'pydrake'}, 'DrakeIK'),
     (set(), None),
 ])
-def test_auto_ik_prefers_robokit(monkeypatch, installed, expected):
+def test_auto_ik_prefers_robokit_then_drake(monkeypatch, installed, expected):
     import importlib.util
 
     from robot_toolkit.robot import agx_piper
 
+    if 'pydrake' in installed and importlib.util.find_spec('pydrake') is None:
+        pytest.skip('Drake is not installed')
     real = importlib.util.find_spec
+    probed = ('robokit.helpers.ik', 'pydrake')
     monkeypatch.setattr(agx_piper.importlib.util, 'find_spec',
                         lambda name, *a: object() if name in installed
-                        else (None if name == 'robokit.helpers.ik' else real(name, *a)))
+                        else (None if name in probed else real(name, *a)))
     robot = AgxPiperRobot(AgxPiperConfig(firmware='default'), mock=True)
     solver = robot._ik_solver
     assert (None if solver is None else type(solver).__name__) == expected

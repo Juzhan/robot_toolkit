@@ -1,0 +1,132 @@
+"""Contact-detection calibration: free-motion torque samples -> ``control.contact.ContactModel``.
+
+``collect`` moves an arm through joint poses spread around its home while sampling
+joints and measured joint torque; nothing may touch the arm meanwhile. ``fit`` turns
+the samples into the calibration file a task config names as
+``agent.contact_calibration``. ``python -m robot_toolkit.cli calib-contact`` runs both.
+
+Poses are offsets from home within the joint limits; the station plans and
+collision-checks every move and refuses unsafe ones. Objects on the table are not in
+the collision model, so a pose whose control point would pass below ``min_height``
+is skipped.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+
+# Offsets from home (rad) for joints 1..5; each row is visited in order and back home.
+_OFFSETS = [
+    [0.0, 0.0, 0.0, 0.0, 0.0],
+    [0.6, 0.0, 0.0, 0.0, 0.0], [-0.6, 0.0, 0.0, 0.0, 0.0],
+    [0.0, 0.3, 0.0, 0.0, 0.0], [0.0, 0.3, 0.15, 0.0, 0.0], [0.0, -0.2, 0.3, -0.4, 0.0],
+    [0.3, 0.2, 0.2, -0.5, 0.5], [-0.3, 0.2, 0.2, -0.5, -0.5],
+    [0.0, 0.0, 0.0, -0.6, 0.6], [0.0, 0.0, 0.0, -0.6, -0.6],
+    [0.4, 0.25, 0.15, -0.3, 0.3], [-0.4, 0.25, 0.15, -0.3, -0.3],
+    [0.0, -0.3, -0.2, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0, 0.0],
+]
+
+
+def _sampler(read, stop, rows, period):
+    while not stop.is_set():
+        started = time.monotonic()
+        try:
+            state = read()
+        except Exception:
+            continue
+        if state.effort is not None:
+            rows.append((time.monotonic(), np.asarray(state.q, float), np.asarray(state.effort, float)))
+        stop.wait(max(0., period - (time.monotonic() - started)))
+
+
+def _clear_path(station, start, target):
+    """Lowest control-point height (m) along the straight joint path, from forward kinematics."""
+    return min(float(np.asarray(station.control_pose(start + (target - start) * a), float)[2, 3])
+               for a in np.linspace(0., 1., 15))
+
+
+def collect(station, out, read=None, rate_hz=50.0, offsets=None, min_height=0.2):
+    """Move ``station`` through the poses, sampling joints and torque; returns the sample count.
+
+    ``station`` is a ``Station`` or ``RemoteStation`` (``read``, ``move_joints``, ``home``,
+    ``joint_limits``, ``control_pose``, ``describe``); ``read`` samples concurrently with
+    the motion (for a remote station, a second connection's ``read``).
+
+    The collision model knows only configured obstacles (a table), not objects on it, so
+    a pose whose control point would pass below ``min_height`` (world z, m) on the way
+    is skipped rather than risk sweeping through them.
+    """
+    home = np.asarray(station.describe().get('home_joints_rad') or station.options.home_joints_rad, float)
+    if home.size == 0:
+        raise ValueError('the station has no home pose (agent.home_joints_rad)')
+    limits = station.joint_limits()
+    lower = np.asarray(limits['lower'], float) + 0.15
+    upper = np.asarray(limits['upper'], float) - 0.15
+    if station.read().effort is None:
+        raise ValueError('this arm does not report joint torque (RobotState.effort)')
+    rows, stop = [], threading.Event()
+    sampler = threading.Thread(target=_sampler, args=(read or station.read, stop, rows, 1. / rate_hz),
+                               daemon=True)
+    sampler.start()
+    visited = 0
+    try:
+        for offset in offsets or _OFFSETS:
+            target = home.copy()
+            target[:len(offset)] += offset
+            target = np.clip(target, lower, upper)
+            lowest = _clear_path(station, np.asarray(station.read().q, float), target)
+            if lowest < min_height:
+                print(f'pose {np.round(target, 2).tolist()}: skipped (control point down to '
+                      f'{lowest:.3f} m < {min_height} m)', flush=True)
+                continue
+            receipt = station.move_joints(target)
+            print(f'pose {np.round(target, 2).tolist()}: {receipt.outcome} ({receipt.reason})', flush=True)
+            if receipt.accepted:
+                visited += 1
+                time.sleep(0.5)                       # rest samples: friction at zero speed
+    finally:
+        stop.set()
+        sampler.join(timeout=2.)
+        station.home()
+    if visited < 3 or len(rows) < 200:
+        raise ValueError(f'too little data: {visited} poses, {len(rows)} samples')
+    t = np.array([row[0] for row in rows])
+    q = np.stack([row[1] for row in rows])
+    effort = np.stack([row[2] for row in rows])
+    # Central differences of the sampled joints; the station does not report velocity.
+    qd = np.gradient(q, t, axis=0)
+    Path(out).parent.mkdir(parents=True, exist_ok=True)
+    np.savez(out, t=t, q=q, qd=qd, effort=effort)
+    print(f'{len(rows)} samples over {visited} poses -> {out}')
+    return len(rows)
+
+
+def fit(samples, out, urdf=None, joint_names=None, fixed_joints=None, margin=1.5, floor_nm=0.3):
+    from ..control.contact import ContactModel
+
+    data = np.load(samples)
+    package = Path(__file__).resolve().parents[1]
+    urdf = urdf or package / 'assets' / 'piperx_assets' / 'assets' / 'piper_x.urdf'
+    names = list(joint_names or [f'joint{i + 1}' for i in range(data['q'].shape[1])])
+    model = ContactModel(urdf, names, fixed_joints=fixed_joints)
+    # Drop samples where the finite-difference speed is implausible (sampling jitter).
+    keep = np.all(np.abs(data['qd']) < 3.0, axis=1)
+    report = model.fit(data['q'][keep], data['qd'][keep], data['effort'][keep],
+                       margin=margin, floor_nm=floor_nm)
+    relative = Path(urdf)
+    try:
+        relative = relative.resolve().relative_to(package.parent)
+    except ValueError:
+        pass
+    Path(out).write_text(json.dumps(model.to_dict(urdf=relative, samples=int(keep.sum()),
+                                                  fit=report), indent=2) + '\n')
+    for name, row in report.items():
+        print(f'{name}: k={row["k"]:.3f} rms={row["residual_rms_nm"]:.3f} N·m '
+              f'threshold={row["threshold_nm"]:.3f} N·m')
+    print(f'-> {out}')
+    return report

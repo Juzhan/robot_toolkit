@@ -356,7 +356,8 @@ Piper 真机允许 `use_native=False`，但 `servo_j` 底层仍是 SDK 的点对
 ### 宿主侧 IK（默认自动配置）
 
 `AgxPiperRobot` 默认 `ik_backend='auto'`：环境里装了 robokit 就用 robokit
-（`RobokitIK`，Warp GPU），没装则不挂 IK。
+（`RobokitIK`，Warp GPU）；没装 robokit 但装了 Drake 就用 `DrakeIK`（CPU，`robot/drake_ik.py`）；
+两者都没有时不挂 IK。
 它用随包提供的 `assets/piperx_assets/assets/piper_x.urdf`、目标 link `link6` 和
 `joint1..joint6` 建一个宿主 IK：
 
@@ -368,7 +369,12 @@ robot.move_j(q)
 ```
 
 - `ik_backend='none'` 可关闭自动 IK；
-- `ik_backend='robokit'` 强制要求 robokit，缺失时构造阶段报错；`'auto'`（默认）未安装时不挂 IK；
+- `ik_backend='robokit'` / `'drake'` 强制使用对应后端，缺失时构造阶段报错；`'auto'`（默认）都未安装时不挂 IK；
+- `DrakeIK` 在关节限位内解一个小规模非线性规划：末端位姿满足容差，同时尽量靠近种子，所以连续目标
+  会留在同一组解上；种子失败时再试几个固定随机起点，取离种子最近的解。它不考虑碰撞，碰撞由碰撞检查负责。
+  在同一批 300 个随机目标（固定 home 种子）上，`DrakeIK` 成功 232 个，`RobokitIK` 成功 234 个；
+  耗时分别约 6.9 ms 和 0.8 ms（小步跟随时 Drake 约 1 ms）。沿直线小步跟随时，Drake 的关节跳变
+  p99 为 0.10 rad，robokit 为 0.28 rad。工作站配置 `piper_agent` 用的是 `drake`；
 - 选 robokit 的依据：同一批 1000 个可达随机目标（5 mm / 0.05 rad，固定 home
   种子），robokit 成功 99.6%、约 1.4 ms/次（已移除的 PyRoki 后端为 79.9%、约 1.2 s/次）；
 - robokit 自带的 PiPER 模型和 Piper X 运动学不同（link6 最多差 169 mm），

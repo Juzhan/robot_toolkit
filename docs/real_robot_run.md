@@ -23,6 +23,10 @@ python -m robot_toolkit.cli doctor
 | `pyrealsense2` | 相机打不开 | `pip install -r requirements/cameras.txt` |
 | `pyAgxArm` | Piper 连不上 CAN | `pip install -r requirements/piper.txt` |
 | `fastapi` / `uvicorn` | agent 服务起不来 | `pip install -r requirements/server.txt` |
+| `pydrake` | Piper 工作站启动时报缺 Drake（碰撞检查、IK、规划都用它） | `pip install -r requirements/collision.txt` |
+
+Piper X agent 工作站一次装齐：`pip install -r requirements/piper_station.txt`
+（机械臂、RealSense、连续运动和 Drake）。SAM3 分割和双目深度是单独运行的服务，不在这份清单里。
 
 ## 2. 只读检查（不动机器人）
 
@@ -144,6 +148,81 @@ python -m robot_toolkit.agent.uni ur5e_agent \
 进入各关节限位旁的这段区间）。
 机械臂停在略超硬件限位的折叠休息位时（Piper 关节 2/3 约超 0.01–0.02 rad），运动从最近的限位内姿态起步、先回到限位内；
 超出 `agent.start_limit_tolerance_rad`（默认 0.05 rad）则拒绝并提示手动推回。
+
+碰撞检查（`robot.limits.obstacles`）有两种实现，用 `backend` 选择，接口相同，规划、路径检查、
+`SafeRobot` 和 servo 的每一拍都经过它：
+
+- `"backend": "drake"`（`core/drake_collision.py`，需要 `pip install drake` 或 `.[collision]`）：
+  直接用 URDF 里每个连杆的碰撞网格（取凸包）计算距离，换机器人只需要它的 URDF。
+  STL 网格会在第一次使用时转成 OBJ，缓存在 `~/.cache/robot_toolkit/drake/`。
+  不在受检关节里的关节（夹爪手指）固定在 `fixed_joints` 给出的位置。Piper 配置用的是这一种。
+- `"backend": "spheres"`（默认，`core/collision.py`）：用每个连杆上拟合的球体近似，
+  额外支持深度障碍物和挂在连杆上的工具盒；需要为每台机器人维护球体文件。
+
+`margin_m` 是连杆到障碍物（桌面等）的最小距离，障碍物的 `ignore_links` 列出允许靠近它的连杆。
+加上 `"self_collision": {"margin_m": m}` 后，还检查同一机械臂上连杆之间的距离，
+比如夹爪折回压到底座附近的 link1、link2。和 MoveIt 的 SRDF 一样，以下连杆对不检查：
+用关节直接相连的连杆，包括固定关节焊在一起的连杆，例如焊在 link6 上的夹爪底座和 link5；
+在关节范围中点或几乎所有采样姿态下都贴在一起的连杆对；以及 `ignore_pairs` 里手动列出的连杆对。
+规划器和刹车额外要求的安全距离只作用于障碍物，自碰撞只按它自己的余量判断，
+因为有些连杆在结构上一直只隔几毫米（Piper 的 link2 经过底座时约 5 mm）。
+Piper 的 3 mm 余量是用历次真机运行记录的姿态核对过的：正常姿态里最近的一对连杆间距约 5.4 mm，
+夹爪压到 link2 时为 −10 mm。机械臂当前已经处在碰撞姿态时，所有运动都会被拒绝，需要手动把机械臂移出该姿态。
+
+碰撞模型里可以给连杆附加盒子（`attached`），例如腕部相机：
+`{"link": "link6", "camera": "wrist_camera", "camera_calibration": "<手眼标定文件>"}`
+会按标定里相机相对连杆的位姿放一个 D435 大小的盒子，重新标定后盒子跟着移动。
+附加的盒子和它所在连杆一样参与障碍物检查和自碰撞检查；不检查的连杆对按「几何组」划分
+（每个连杆自身的网格、每个附加物各算一组），所以相机总是贴着 link4 不会让 link4 和 link6 之间不再检查。
+桌上的方块不是障碍物，碰撞模型不知道它们在哪里。
+
+运动回执里的 `position_offset_m` 是停下时控制点减去目标点（世界坐标），比如 `[0, 0, 0.007]`
+表示停在目标上方 7 mm。在容差（`position_tolerance_m`，Piper 为 1 cm）之内仍算到达，
+所以夹爪被方块托住时也会报告到达，要看这个偏移才能发现。中途停止时也会报告。
+
+接触检测（`control/contact.py`）：机械臂上报关节力矩（`RobotState.effort`，Piper 来自电机电流）时，
+用准静态模型 `k·重力 + c·tanh(qd/0.02) + v·qd + b` 预测无接触时的力矩，实测减预测得到残差。
+判断看的是**残差相对这次运动开始时的变化**，而不是残差本身：静止时静摩擦和随姿态变化的模型误差
+会留下最多约 1 N·m 的偏置，若按绝对值判断，机械臂停在偏置大的姿态后就再也动不了，连离开接触都不行。
+开始时已经顶着东西的话，往外退残差变小，不报警；继续往里推则会报警。
+重力项由 Drake 按 URDF 计算，参数和每个关节的阈值从空载运动中拟合：
+
+```bash
+python -m robot_toolkit.cli calib-contact collect --url http://HOST:8770 --out data/contact_samples.npz --yes
+python -m robot_toolkit.cli calib-contact fit data/contact_samples.npz \
+    --out robot_toolkit/configs/calibration/piper_x_contact.json --fixed gripper_joint1=0.038 gripper_joint2=-0.038
+```
+
+`collect` 会让机械臂在 home 附近的一组姿态之间运动，期间不能碰到任何东西（`calibrate/contact.py`；
+用 `--task` 代替 `--url` 时在本进程打开任务配置）。碰撞模型不知道桌上的物体，
+所以控制点会低于 `--min-height`（默认 0.2 m）的姿态会被跳过。
+在任务配置里设置 `agent.contact_calibration` 指向拟合结果后，每次运动期间都会监测；
+残差变化连续 3 个采样（约 30 ms）超过阈值时停止运动，回执原因为 `contact_detected`，
+`diagnostics.contact` 给出关节和残差。没有停下的运动同样会报告 `diagnostics.contact`：
+这次运动中最接近停止阈值的关节、它的力矩增加量和 `ratio`（增加量除以阈值，0 表示完全没阻力，1 是停止线），
+`stopped` 为 false。比例在上升，说明已经顶到了东西，可以在被停下之前就收手。
+一次运动因接触被停下后，工作站会记住这次运动的方向和停下的位置。在控制点沿反方向退开 1 cm 之前，
+目标点继续朝这个方向推进（超过 2 mm）的运动会直接被拒绝，什么都不会动，拒绝原因以 `contact_in_path` 开头；
+往回退或横向移动不受影响。另外，工作站还会记住当时受力关节的力矩水平：接触解除之前，后续运动只要让这些关节的力矩
+超过记住的水平（或这次运动起点，取较高者）四分之一个阈值以上，就会停下。
+这两条都在工作站内实现，不依赖客户端。客户端反复发同一个目标（例如 StrangeLoop 的 `move_to` 会一步步重试到达），
+不会因此一次比一次压得更深：run_hard3 里，夹爪约 5 秒内被连续重试 8 次，j2 残差从 5.7 N·m 涨到 10.3 N·m；
+现在第一次停下之后，后面的重试都会被拒绝，真机后端把拒绝当作错误返回，重试循环也就结束了。没有设置时不监测。servo 模式目前不做这项监测。
+这是接触检测，不是精确的力测量；最小能检测到的推力由摩擦和模型误差决定，标定结果里按关节给出。
+灵敏度不需要重新标定就能调整：任务配置 `agent.contact_options` 的 `scale` 把标定出的阈值整体放大，
+`min_threshold_nm`（一个数，或按关节给一组）是阈值的下限，`consecutive` 是需要连续超过的采样数
+（`rate_hz` 默认 100）。Piper 配置用的是 `{"scale": 1.0, "min_threshold_nm": [2.5, 4.5, 3.5, 1.0, 0.6, 0.6],
+"consecutive": 5}`：手腕两个关节的残差很小，按标定只有 0.3 N·m，相当于夹爪处约 3 N 就会停下，推一下碗这类动作
+都会被打断，所以下限放到 0.6 N·m（约 6 N）。重新拟合时也可以用 `calib-contact fit --margin --floor` 改变规则。
+
+用 Drake 碰撞检查时，工作站的单目标运动由 `control/drake_planner.py` 规划：
+Drake 的 `KinematicTrajectoryOptimization` 先从起点到终点的直线出发优化一条 B 样条路径，
+约束条件与碰撞检查一致：连杆和障碍物保持 `margin_m` 加 1 cm 规划缓冲，连杆之间保持自碰撞余量。
+直线出发解不出来时，先用 RRT-Connect 找一条可行路径，再从它出发重新优化。
+优化结果仍由工作站原来的时间参数化在速度、加速度、加加速度限制下排出时间，并逐段经过碰撞检查；
+任何一步失败都退回 RRT 的路径，所以优化只会改进规划，不会绕过最后的检查。
+在一个必须绕开方块的场景里，RRT 的运动时长为 12.9 s，优化后为 7.7 s，规划耗时约 0.5 s。
+`move_pose` 沿直线运动时每一步的 IK 用 `DrakeIK`（任务配置 `robot.options.ik_backend`）。
 
 任务配置 `agent.recording`（`agent/recording.py`）让工作站在打开期间持续录制：每个相机的 RGB（不算双目深度）
 和机械臂状态按 `fps` 采样，最近 `window_s` 秒保存在内存里；配置了 `directory` 时同时写到

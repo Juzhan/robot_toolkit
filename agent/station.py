@@ -49,6 +49,7 @@ class StationState:
     fault: bool | None
     timestamp_clock: str
     extra: dict = field(default_factory=dict)
+    effort: np.ndarray | None = None       # measured joint torque (N·m), when the arm reports it
 
 
 @dataclass
@@ -116,6 +117,19 @@ class Station:
         self._prepared = False
         self._abort = threading.Event()
         self._servo = None
+        self.contact_model = None
+        if self.options.contact_calibration:
+            from ..control.contact import ContactModel
+            self.contact_model = ContactModel.load(_resolve(self.options.contact_calibration))
+            settings = dict(self.options.contact_options)
+            unknown = set(settings) - {'scale', 'min_threshold_nm', 'consecutive', 'rate_hz'}
+            if unknown:
+                raise ConfigurationError(f'agent.contact_options does not accept {sorted(unknown)}')
+            self.contact_model.thresholds = np.maximum(
+                float(settings.get('scale', 1.0)) * self.contact_model.thresholds,
+                np.asarray(settings.get('min_threshold_nm', 0.0), float))
+            self._contact_monitor = {'consecutive': int(settings.get('consecutive', 3)),
+                                     'rate_hz': float(settings.get('rate_hz', 100.0))}
         # The one motion profile: every station move peaks at this joint speed and accel.
         self.speed = float(self.options.move_options.get('speed', 0.5))
         self.accel = float(self.options.move_options.get('accel', 1.0))
@@ -215,6 +229,8 @@ class Station:
         robot = {'q': [round(float(v), 5) for v in state.q],
                  'control_position_m': [round(float(v), 5) for v in state.T_world_control[:3, 3]],
                  'gripper_width_m': None if state.gripper_width is None else round(float(state.gripper_width), 5)}
+        if state.effort is not None:
+            robot['effort_nm'] = [round(float(v), 4) for v in state.effort]
         return images, robot
 
     def _open_cameras(self) -> None:
@@ -346,7 +362,9 @@ class Station:
                             gripper_width=width, gripper_measured=measured,
                             protective_stop=bool(sample.protective_stop), fault=sample.fault,
                             timestamp_clock=sample.timestamp_clock,
-                            extra=dict(getattr(sample, 'extra', None) or {}))
+                            extra=dict(getattr(sample, 'extra', None) or {}),
+                            effort=(None if getattr(sample, 'effort', None) is None
+                                    else np.asarray(sample.effort, float).copy()))
 
     def capture(self, names=None) -> dict[str, StationFrame]:
         if self.cameras is None:
@@ -591,18 +609,20 @@ class Station:
     def _plan(self, q, waypoints) -> np.ndarray:
         """Samples every ``_DT`` from ``q`` through ``waypoints`` at the station profile.
 
-        One target with obstacles configured is planned around them; a given path is
+        One target with obstacles configured is planned around them (Drake trajectory
+        optimization for a Drake collision guard, else RRT-Connect); a given path is
         followed as is (a spline through it) and only checked.
         """
-        from ..control.joint_planner import PlanningFailed, RRTConnectPlanner
+        from ..control.drake_planner import make_joint_planner
+        from ..control.joint_planner import PlanningFailed
         from ..control.trajectory import TrajectoryLimits, retime
 
         limits = TrajectoryLimits(velocity=self.speed, acceleration=self.accel)
         collision = getattr(self.robot, 'collision', None)
         if collision is not None and len(waypoints) == 1:
             bounds = self.joint_limits()
-            planner = RRTConnectPlanner(collision, bounds['lower'], bounds['upper'],
-                                        limits=limits, dt=_DT)
+            planner = make_joint_planner(collision, bounds['lower'], bounds['upper'],
+                                         limits=limits, dt=_DT)
             try:
                 return planner.plan(q, waypoints[0])
             except PlanningFailed as exc:
@@ -617,6 +637,20 @@ class Station:
         waypoints = waypoints.reshape(-1, state.q.size)
         if gripper is not None and not 0.0 <= float(gripper) <= 1.0:
             raise Rejected('gripper opening must be in [0, 1]')
+        here = np.asarray(state.T_world_control, float)[:3, 3]
+
+        def goal_position():
+            if target_pose is not None:
+                return np.asarray(target_pose, float)[:3, 3]
+            try:
+                return np.asarray(self.control_pose(waypoints[-1]), float)[:3, 3]
+            except NotSupported:
+                return None                       # no forward kinematics: no direction to check
+
+        if len(waypoints) and getattr(self, '_contact_block', None) is not None:
+            goal = goal_position()
+            if goal is not None:
+                self._check_contact_block(here, goal)
         start = self._limited_start(state.q)
         path = self._plan(start, waypoints) if len(waypoints) else start[None]
         if len(path) > 1:
@@ -625,18 +659,38 @@ class Station:
         diagnostics = {}
         if len(path) > 1:
             diagnostics['joint_jump_rad'] = float(np.max(np.abs(path[-1] - state.q)))
+            contact = None
             try:
-                result = self._stream(path, float(np.max(np.abs(start - state.q), initial=0.0)))
+                with self._contact_watch() as contact:
+                    result = self._stream(path, float(np.max(np.abs(start - state.q), initial=0.0)))
             except Exception as exc:
                 return self._receipt(False, 'unknown', 'stream_error', stop=self.stationary(),
                                      error=f'{type(exc).__name__}: {exc}', **diagnostics)
             diagnostics['execution'] = result
+            if contact is not None:
+                # Carry a contact into the next motion until the arm has backed off it.
+                self._contact_memory = contact.memory
+                if contact.memory is None:
+                    self._contact_block = None
+                goal = goal_position() if contact.detected is not None else None
+                if goal is not None:
+                    heading = goal - here
+                    if np.linalg.norm(heading) > 1e-3:
+                        self._contact_block = {'direction': heading / np.linalg.norm(heading),
+                                               'at': np.asarray(self.read().T_world_control, float)[:3, 3]}
+            if contact is not None and contact.peak is not None:
+                diagnostics['contact'] = dict(contact.detected or contact.peak, stopped=contact.detected is not None)
+            if contact is not None and contact.detected is not None:
+                # The monitor aborted the stream: the arm met resistance along the path.
+                result = {**result, 'ok': False, 'reason': 'contact_detected'}
             if not result.get('ok'):
                 # A stream that stopped early (tracking, timeout, abort) left the arm at a measured
                 # pose once stillness is confirmed: a known partial move, not an unknown outcome.
                 stop = self.stationary()
                 outcome = ('none' if not result.get('servo_commands') else
                            'partial' if stop is True else 'unknown')
+                if target_pose is not None and stop is True:
+                    diagnostics.update(self._pose_offset(target_pose))
                 return self._receipt(False, outcome, result.get('reason') or 'stream_failed',
                                      stop=stop, **diagnostics)
         if gripper is not None:
@@ -647,12 +701,60 @@ class Station:
                                      gripper_error=f'{type(exc).__name__}: {exc}', **diagnostics)
         stop = self.stationary()
         if target_pose is not None:
-            after = self.read()
-            dp, angle = pose_error(matrix_to_pose(after.T_world_control), matrix_to_pose(target_pose))
-            diagnostics.update(position_error_m=dp, rotation_error_rad=angle)
-            if dp > self.options.position_tolerance_m or angle > self.options.rotation_tolerance_rad:
+            diagnostics.update(self._pose_offset(target_pose))
+            if (diagnostics['position_error_m'] > self.options.position_tolerance_m
+                    or diagnostics['rotation_error_rad'] > self.options.rotation_tolerance_rad):
                 return self._receipt(False, 'partial', 'tolerance_not_met', stop=stop, **diagnostics)
         return self._receipt(True, 'completed', 'completed', stop=stop, **diagnostics)
+
+    def _pose_offset(self, target_pose) -> dict:
+        """Where the control point stopped relative to ``target_pose`` (world frame).
+
+        ``position_offset_m`` is measured minus target, so ``[0, 0, +0.007]`` means it
+        stopped 7 mm above the target: what an arm held up by an object looks like.
+        """
+        after = self.read()
+        dp, angle = pose_error(matrix_to_pose(after.T_world_control), matrix_to_pose(target_pose))
+        offset = np.asarray(after.T_world_control, float)[:3, 3] - np.asarray(target_pose, float)[:3, 3]
+        return {'position_error_m': dp, 'rotation_error_rad': angle,
+                'position_offset_m': [float(v) for v in offset]}
+
+    def _check_contact_block(self, here, goal) -> None:
+        """Refuse to push on along a direction a contact has just stopped.
+
+        After a motion stops on contact, a client that repeats it (or steps towards the
+        same goal) would press harder each time. Until the arm has backed off the stop
+        point by 1 cm, a motion whose goal lies further along the blocked direction is
+        refused before anything moves; moving back or sideways stays allowed.
+        """
+        block = getattr(self, '_contact_block', None)
+        if block is None:
+            return
+        direction = block['direction']
+        if float(np.dot(here - block['at'], direction)) < -0.01:
+            self._contact_block = None
+            return
+        along = float(np.dot(goal - here, direction))
+        if along > 0.002:
+            raise Rejected(f'contact_in_path: the last motion was stopped by contact while moving '
+                           f'{np.round(direction, 2).tolist()} (world); this goal goes {along * 1000:.0f} mm '
+                           f'further that way. Move back or sideways first.')
+
+    def _contact_watch(self):
+        """A contact monitor for one streamed motion, or a no-op without a contact model."""
+        import contextlib
+
+        if self.contact_model is None:
+            return contextlib.nullcontext()
+        from ..control.contact import ContactMonitor
+
+        def stop(hit):
+            _log.warning('contact: %s; stopping the motion', hit)
+            self._abort.set()
+
+        return ContactMonitor(self.contact_model, self.robot, stop,
+                              memory=getattr(self, '_contact_memory', None),
+                              **getattr(self, '_contact_monitor', {}))
 
     def _stream(self, path, start_offset: float = 0.0) -> dict:
         """Stream ``path``; ``start_offset`` is how far ``_limited_start`` moved its first sample."""

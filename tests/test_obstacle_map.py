@@ -108,10 +108,10 @@ def test_collision_brake_stops_short_of_the_band():
         def __init__(self):
             self.margin_m, self.step_rad = .02, .01
 
-        def clearance(self, q):
+        def clearance(self, q, buffer_m=0.):
             return .5 - q[0], 'link6', 'wall'
 
-        def clearances(self, qs):
+        def clearances(self, qs, buffer_m=0.):
             return .5 - np.asarray(qs)[:, 0]
 
     brake = CollisionBrake(Wall(), accel=4, jerk=30, dt=.01, clearance_m=.015)

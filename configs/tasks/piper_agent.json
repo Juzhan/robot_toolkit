@@ -14,16 +14,25 @@
       "enable_on_connect": false,
       "configure_on_connect": true,
       "speed_percent": 20,
+      "ik_backend": "drake",
       "has_gripper": true
     },
     "limits": {
       "max_velocity": 1.5,
       "max_step_rad": 0.5,
       "obstacles": {
-        "note": "Base frame. Station plans every single-target move around these; the table plane is at the height measured for this desk (blocks.py TABLE_Z_M). The gripper may approach the table to grasp; link1 only spins above the base.",
+        "note": "Base frame. backend drake checks the URDF's link meshes (convex hulls): margin_m from the obstacles, self_collision.margin_m between non-adjacent links (e.g. the gripper folding onto link1/link2 near the base). Fingers are checked at their widest commanded opening (max_width 0.076 m). The table plane is at the height measured for this desk (blocks.py TABLE_Z_M); the gripper may approach it to grasp; link1 only spins above the base.",
+        "backend": "drake",
+        "margin_m": 0.02,
+        "self_collision": {"margin_m": 0.003},
+        "fixed_joints": {"gripper_joint1": 0.038, "gripper_joint2": -0.038},
+        "attached": [
+          {"link": "link6", "camera": "wrist_camera",
+           "camera_calibration": "robot_toolkit/configs/calibration/piper_x_wrist_d435.json"}
+        ],
         "obstacles": [
           {"type": "plane", "name": "table", "point": [0, 0, -0.0065], "normal": [0, 0, 1],
-           "ignore_links": ["link1", "gripper_base"]}
+           "ignore_links": ["link1", "gripper_base", "gripper_link1", "gripper_link2"]}
         ]
       },
       "workspace": {
@@ -144,6 +153,8 @@
     },
     "control_frequency_hz": 1.0,
     "max_episode_steps": 200,
+    "contact_calibration": "robot_toolkit/configs/calibration/piper_x_contact.json",
+    "contact_options": {"scale": 1.0, "min_threshold_nm": [2.5, 4.5, 3.5, 1.0, 0.6, 0.6], "consecutive": 5},
     "home_joints_rad": [-0.0586, 0.5261, -1.0381, 1.2926, -0.0363, -0.2477]
   }
 }

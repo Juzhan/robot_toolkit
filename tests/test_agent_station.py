@@ -35,6 +35,26 @@ def test_move_pose_completes_and_confirms_stillness():
     station.close()
 
 
+def test_receipts_say_where_the_arm_stopped_relative_to_the_target(monkeypatch):
+    from dataclasses import replace
+
+    station = _station()
+    target = _shifted(station.read().T_world_control, 0.03)
+    real = station.read
+
+    def held_up():
+        # The arm ends 7 mm above the commanded point, as when the gripper rests on a block.
+        state = real()
+        pose = state.T_world_control.copy()
+        pose[2, 3] += 0.007
+        return replace(state, T_world_control=pose)
+
+    monkeypatch.setattr(station, 'read', held_up)
+    receipt = station.move_pose(target)
+    np.testing.assert_allclose(receipt.diagnostics['position_offset_m'], [0., 0., 0.007], atol=1e-3)
+    station.close()
+
+
 def test_long_move_runs_in_one_command():
     station = _station()
     receipt = station.move_pose(_shifted(station.read().T_world_control, 0.2))

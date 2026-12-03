@@ -262,11 +262,93 @@ def obstacle_from_dict(item):
 
 
 # ---------------------------------------------------------------------- guard
-class CollisionGuard:
+class JointPathGuard:
+    """Checks over joint vectors and straight joint paths, shared by every collision backend.
+
+    A backend sets ``margin_m`` and ``step_rad`` and implements ``clearances(qs, buffer_m)``
+    (N joint vectors -> N distances in metres, compared against ``margin_m``) and
+    ``clearance(q, buffer_m)`` -> ``(distance_m, link, obstacle)`` naming the closest pair.
+    ``buffer_m`` is the extra clearance a caller asks for (a planner's band, a brake's
+    stopping room): it applies to obstacles, while self-collision pairs keep exactly
+    their own margin, because some links (e.g. a shoulder over its base) always pass
+    within a few millimetres of each other. Backends add ``buffer_m`` to self-collision
+    distances so one comparison against ``margin_m + buffer_m`` serves both.
+    """
+
+    margin_m: float
+    step_rad: float
+    checks_self_collision: bool = False
+    self_margin_m: float | None = None
+
+    def clearances(self, qs, buffer_m=0.):
+        raise NotImplementedError
+
+    def clearance(self, q, buffer_m=0.):
+        raise NotImplementedError
+
+    def check_position(self, q, clearance_m=0.):
+        distance, link, obstacle = self.clearance(q, clearance_m)
+        if distance < self.margin_m + clearance_m:
+            raise SafetyViolation(self.describe_clearance(distance, link, obstacle, clearance_m))
+
+    def describe_clearance(self, distance, link, obstacle, clearance_m=0.):
+        """Readable form of a ``clearance(q, clearance_m)`` result for a rejection reason."""
+        if self.self_margin_m is not None and str(obstacle).startswith('itself ('):
+            gap = distance - self.margin_m - clearance_m + self.self_margin_m
+            return (f'{link} is {gap*1000:.0f} mm from {obstacle[8:-1]} of the same arm '
+                    f'(self-collision needs {self.self_margin_m*1000:.0f} mm)')
+        return (f'{link} is {distance*1000:.0f} mm from {obstacle} '
+                f'(needs {(self.margin_m + clearance_m)*1000:.0f} mm)')
+
+    def _samples(self, start, target):
+        start, target = np.asarray(start, float), np.asarray(target, float)
+        if (start.ndim != 1 or target.shape != start.shape or
+                not np.isfinite([start, target]).all()):
+            raise SafetyViolation('invalid joint path')
+        steps = max(1, int(np.ceil(np.max(np.abs(target - start)) / self.step_rad)))
+        if steps > 10000:
+            raise SafetyViolation('joint path exceeds sampling budget')
+        return start, target, steps
+
+    def _path(self, start, target):
+        start, target, steps = self._samples(start, target)
+        return start + (target - start) * (np.arange(steps + 1) / steps)[:, None], steps
+
+    def check_path(self, start, target, clearance_m=0.):
+        path, _ = self._path(start, target)
+        bad = np.flatnonzero(self.clearances(path, clearance_m) < self.margin_m + clearance_m)
+        if len(bad):
+            self.check_position(path[bad[0]], clearance_m)   # raises with the details
+
+    def safe_fraction(self, start, target, clearance_m=0.):
+        """Largest sampled fraction of the straight joint path that stays clear.
+
+        A start already inside ``margin_m + clearance_m`` may still move as long as
+        it never gets closer than it already is (backing away is always allowed),
+        but never below ``margin_m``.
+        """
+        path, steps = self._path(start, target)
+        distance = self.clearances(path, clearance_m)
+        limit = min(self.margin_m + clearance_m, max(distance[0] - 1e-4, self.margin_m))
+        bad = np.flatnonzero(distance[1:] < limit)
+        return 1. if not len(bad) else bad[0] / steps
+
+    def check_feedback(self, state):
+        if state.q is None:
+            raise SafetyViolation('collision guard needs joint feedback')
+        self.check_position(state.q)
+
+
+class CollisionGuard(JointPathGuard):
     """Rejects configurations/paths whose spheres come within ``margin_m`` of an obstacle."""
 
     def __init__(self, robot: SphereRobot, obstacles=(), margin_m=0.02, step_rad=0.01,
-                 ignore_links=('base_link',)):
+                 ignore_links=('base_link',), self_collision=None):
+        """``self_collision``: ``None`` (off) or ``{'pairs': {link: [link, ...]}, 'margin_m': m}``.
+
+        Listed link pairs must keep their unpadded spheres at least ``margin_m`` apart;
+        ``self_collision_pairs`` derives the pairs worth checking from the joint limits.
+        """
         if not np.isfinite(margin_m) or margin_m < 0 or not step_rad > 0:
             raise ValueError('invalid collision margin or sampling step')
         self.robot = robot
@@ -276,15 +358,37 @@ class CollisionGuard:
         self.ignore_links = set(ignore_links)
         self.dynamic = []                   # replaced wholesale, e.g. by a depth thread
         self._masks = {}
+        self._self = None
+        self.checks_self_collision = self_collision is not None
+        if self_collision is not None:
+            margin = float(self_collision.get('margin_m', 0.))
+            if not np.isfinite(margin) or margin < 0:
+                raise ValueError('invalid self-collision margin')
+            self.self_margin_m = margin
+            first, second, labels = [], [], []
+            for a, others in self_collision['pairs'].items():
+                for b in others:
+                    for i in np.flatnonzero(robot.links == a):
+                        for j in np.flatnonzero(robot.links == b):
+                            first.append(i), second.append(j), labels.append(f'{a}/{b}')
+            if first:
+                first, second = np.array(first), np.array(second)
+                # A pair counts as clear at the shared margin once its unpadded spheres keep
+                # ``margin`` apart, so one threshold serves obstacles and self-collision alike.
+                offset = 2 * robot.padding_m + self.margin_m - margin
+                self._self = (first, second, robot.radii[first] + robot.radii[second] - offset,
+                              labels)
 
     @classmethod
-    def from_config(cls, config, base_dir=None, attached=None):
+    def from_config(cls, config, base_dir=None, attached=None, joint_limits=None):
         """``config``: dict or JSON path.
 
         Keys: ``obstacles`` (list of plane/box/sphere dicts in the base frame),
         ``attached`` (boxes on links), ``padding_m`` (added to every robot sphere,
         default 0.01), ``margin_m`` (required clearance, default 0.02),
-        ``ignore_links``, ``step_rad``, ``urdf``, ``spheres`` (default Piper X).
+        ``ignore_links``, ``step_rad``, ``urdf``, ``spheres`` (default Piper X),
+        ``self_collision`` (``{"margin_m": m}`` checks link pairs against each other;
+        needs ``joint_limits`` = (lower, upper) to choose the pairs).
         ``attached`` (argument) adds ``{link: [(center, radius), ...]}``.
         """
         if not isinstance(config, dict):
@@ -306,9 +410,17 @@ class CollisionGuard:
             resolve(config.get('urdf'), 'assets/piperx_assets/assets/piper_x.urdf'),
             resolve(config.get('spheres'), 'assets/piperx_assets/piper_x_spheres.json'),
             float(config.get('padding_m', 0.01)), attached)
+        self_collision = config.get('self_collision')
+        if self_collision is not None:
+            if not isinstance(self_collision, dict) or set(self_collision) - {'margin_m'}:
+                raise ConfigurationError('self_collision accepts {"margin_m": metres}')
+            if joint_limits is None:
+                raise ConfigurationError('self_collision needs the joint limits to choose link pairs')
+            self_collision = {'margin_m': float(self_collision.get('margin_m', 0.)),
+                              'pairs': self_collision_pairs(robot, *joint_limits)}
         return cls(robot, [obstacle_from_dict(o) for o in config.get('obstacles', [])],
                    float(config.get('margin_m', 0.02)), float(config.get('step_rad', 0.01)),
-                   config.get('ignore_links', ['base_link']))
+                   config.get('ignore_links', ['base_link']), self_collision)
 
     def set_dynamic(self, obstacles):
         self.dynamic = list(obstacles)
@@ -328,17 +440,29 @@ class CollisionGuard:
                 yield obstacle, index, (obstacle.distance(centers[:, index])
                                         - self.robot.radii[index])
 
-    def clearances(self, qs):
-        """Closest sphere/obstacle distance for each joint vector in ``qs`` (N, dof)."""
+    def _self_gaps(self, qs):
+        first, second, reach, _ = self._self
+        centers = self.robot.spheres_batch(qs)
+        return np.linalg.norm(centers[:, first] - centers[:, second], axis=-1) - reach
+
+    def clearances(self, qs, buffer_m=0.):
+        """Closest sphere/obstacle distance for each joint vector in ``qs`` (N, dof).
+
+        Self-collision pairs report their clearance against the same ``margin_m``
+        (plus ``buffer_m``, see ``JointPathGuard``).
+        """
         best = np.full(len(qs), np.inf)
         for start in range(0, len(qs), 256):          # bounded memory
             chunk = np.asarray(qs[start:start+256], float)
             for _, _, gaps in self._gaps(chunk):
                 best[start:start+len(chunk)] = np.minimum(best[start:start+len(chunk)],
                                                           gaps.min(axis=1))
+            if self._self is not None:
+                best[start:start+len(chunk)] = np.minimum(
+                    best[start:start+len(chunk)], self._self_gaps(chunk).min(axis=1) + buffer_m)
         return best
 
-    def clearance(self, q):
+    def clearance(self, q, buffer_m=0.):
         """(distance_m, link, obstacle) of the closest sphere/obstacle pair."""
         best = (np.inf, None, None)
         for obstacle, index, gaps in self._gaps(np.asarray(q, float)[None]):
@@ -346,52 +470,13 @@ class CollisionGuard:
             if gaps[0, closest] < best[0]:
                 best = (float(gaps[0, closest]), str(self.robot.links[index[closest]]),
                         obstacle.name)
+        if self._self is not None:
+            gaps = self._self_gaps(np.asarray(q, float)[None])[0] + buffer_m
+            closest = int(np.argmin(gaps))
+            if gaps[closest] < best[0]:
+                a, b = self._self[3][closest].split('/')
+                best = (float(gaps[closest]), a, f'itself ({b})')
         return best
-
-    def check_position(self, q, clearance_m=0.):
-        distance, link, obstacle = self.clearance(q)
-        if distance < self.margin_m + clearance_m:
-            raise SafetyViolation(f'{link} is {distance*1000:.0f} mm from {obstacle} '
-                                  f'(needs {(self.margin_m + clearance_m)*1000:.0f} mm)')
-
-    def _samples(self, start, target):
-        start, target = np.asarray(start, float), np.asarray(target, float)
-        if (start.ndim != 1 or target.shape != start.shape or
-                not np.isfinite([start, target]).all()):
-            raise SafetyViolation('invalid joint path')
-        steps = max(1, int(np.ceil(np.max(np.abs(target - start)) / self.step_rad)))
-        if steps > 10000:
-            raise SafetyViolation('joint path exceeds sampling budget')
-        return start, target, steps
-
-    def _path(self, start, target):
-        start, target, steps = self._samples(start, target)
-        return start + (target - start) * (np.arange(steps + 1) / steps)[:, None], steps
-
-    def check_path(self, start, target, clearance_m=0.):
-        path, _ = self._path(start, target)
-        bad = np.flatnonzero(self.clearances(path) < self.margin_m + clearance_m)
-        if len(bad):
-            self.check_position(path[bad[0]], clearance_m)   # raises with the details
-
-    def safe_fraction(self, start, target, clearance_m=0.):
-        """Largest sampled fraction of the straight joint path that stays clear.
-
-        A start already inside ``margin_m + clearance_m`` may still move as long as
-        it never gets closer than it already is (backing away is always allowed),
-        but never below ``margin_m``.
-        """
-        path, steps = self._path(start, target)
-        distance = self.clearances(path)
-        limit = min(self.margin_m + clearance_m, max(distance[0] - 1e-4, self.margin_m))
-        bad = np.flatnonzero(distance[1:] < limit)
-        return 1. if not len(bad) else bad[0] / steps
-
-    def check_feedback(self, state):
-        if state.q is None:
-            raise SafetyViolation('collision guard needs joint feedback')
-        self.check_position(state.q)
-
 
 def d435_spheres(link_camera, sphere_radius=0.02):
     """Spheres for a RealSense D435 body given the link -> colour-optical-frame pose.
@@ -442,3 +527,41 @@ def self_collision_ignore(robot: SphereRobot, lower, upper, samples=2000, seed=0
         if adjacent or touching[a, b][0] or touching[a, b][1:].mean() >= .95:
             ignore.setdefault(a, []).append(b)
     return ignore
+
+
+def self_collision_pairs(robot: SphereRobot, lower, upper, samples=2000, seed=0):
+    """``{link: [link, ...]}`` of the link pairs a self-collision check should test.
+
+    Every pair of distinct links except those ``self_collision_ignore`` skips
+    (adjacent links and pairs that touch in nearly every configuration).
+    """
+    ignore = self_collision_ignore(robot, lower, upper, samples, seed)
+    links = sorted(set(map(str, robot.links)), key=robot.chain.links.index)
+    pairs = {}
+    for index, a in enumerate(links):
+        for b in links[index + 1:]:
+            if b not in ignore.get(a, []) and a not in ignore.get(b, []):
+                pairs.setdefault(a, []).append(b)
+    return pairs
+
+
+def build_collision_guard(config, base_dir=None, attached=None, joint_limits=None) -> JointPathGuard:
+    """The collision guard a robot profile selects with ``backend``.
+
+    ``spheres`` (default) is ``CollisionGuard``: padded spheres fitted per link, depth
+    obstacles and attached tool boxes. ``drake`` is ``DrakeCollisionGuard``: the URDF's
+    own meshes, needing only the URDF (``pip install drake``).
+    """
+    if not isinstance(config, dict):
+        path = Path(config)
+        config, base_dir = json.loads(path.read_text()), path.parent
+    backend = config.get('backend', 'spheres')
+    if backend == 'drake':
+        if attached:
+            raise ConfigurationError('the Drake collision backend does not take attached spheres')
+        from .drake_collision import DrakeCollisionGuard
+        return DrakeCollisionGuard.from_config(config, base_dir, joint_limits)
+    if backend != 'spheres':
+        raise ConfigurationError(f'unknown collision backend {backend!r}; use spheres or drake')
+    return CollisionGuard.from_config({k: v for k, v in config.items() if k != 'backend'},
+                                      base_dir, attached, joint_limits)

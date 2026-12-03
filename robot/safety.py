@@ -87,7 +87,8 @@ class SafeRobot(RobotBackend):
             'velocity_semantics': 'servo_command_to_previous_command',
             'workspace_guard': self.workspace is not None,
             'collision_guard': self.collision is not None,
-            # Padded link spheres vs configured obstacles; no self-collision check.
+            'self_collision_check': bool(getattr(self.collision, 'checks_self_collision', False)),
+            # Only configured obstacles (and, when enabled, the arm's own links) are checked.
             'full_collision_check': False,
         }
         return description

@@ -60,7 +60,8 @@ class RobotState:
     """One synchronized sample of robot state.
 
     ``q`` and ``qd`` are in radians; ``tcp`` is ``[x, y, z, rx, ry, rz]`` in the
-    frame given by ``tcp_frame``. ``t`` is in seconds on ``timestamp_clock``; a backend
+    frame given by ``tcp_frame``. ``effort`` is the measured joint torque in N·m where
+    the backend reports one (e.g. derived from motor current), else ``None``. ``t`` is in seconds on ``timestamp_clock``; a backend
     clock is not necessarily comparable with the host monotonic clock.
     """
 
@@ -77,6 +78,7 @@ class RobotState:
     protective_stop_known: bool = False
     sources: dict = field(default_factory=dict)
     tcp_frame: str = 'base'
+    effort: np.ndarray | None = None
 
     def __post_init__(self):
         if self.q is not None:

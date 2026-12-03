@@ -1,0 +1,8 @@
+# Everything a Piper X agent station needs (python -m robot_toolkit.agent.remote serve
+# piper_agent --execute): CAN arm, RealSense cameras, continuous motion and Drake
+# collision checking / IK / planning. Perception services (SAM3, stereo depth) run
+# separately; see docs/real_robot_run.md.
+-r piper.txt
+-r cameras.txt
+-r control.txt
+-r collision.txt

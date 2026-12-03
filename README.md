@@ -81,18 +81,23 @@ robot_toolkit/
 ├── control/
 │   ├── chunks.py             # 绝对动作块 + 本地 SequenceSource
 │   ├── continuous.py         # 连续参考、共享动作时钟、跟踪/夹爪门控
-│   └── robokit_planner.py    # robokit 规划器 + 本库安全校验（可选依赖）
+│   ├── robokit_planner.py    # robokit 规划器 + 本库安全校验（可选依赖）
+│   ├── drake_planner.py      # Drake 轨迹优化规划（RRT 兜底，碰撞检查复核；可选依赖）
+│   └── contact.py            # 关节力矩残差 -> 接触检测模型与运动中监测
 ├── core/
 │   ├── conventions.py        # RobotSpec / GripperSpec，7 维契约
 │   ├── mathutils.py          # 位姿/旋转/四元数/齐次变换（纯 NumPy）
 │   ├── reference.py          # 连续运动参考生成（Ruckig；旧回退仅供离线实验）
-│   └── rate.py               # 定频循环 + 超时统计
+│   ├── rate.py               # 定频循环 + 超时统计
+│   ├── collision.py          # 碰撞检查接口 + 球体后端（障碍物、自碰撞、深度障碍）
+│   └── drake_collision.py    # Drake 后端：URDF 网格凸包、附加物（如腕部相机）、自碰撞
 ├── robot/
 │   ├── base.py               # RobotBackend / RobotState / Capabilities
 │   ├── mock.py               # 一阶关节模型（可带 FK/IK），测试与演示用
 │   ├── mujoco.py             # 通用 MuJoCo 机械臂后端 + DLS IK
 │   ├── ur_rtde.py            # UR3/UR5/UR10（CB3 & e-Series）
 │   ├── agx_piper.py          # AgileX Piper / Piper X（pyAgxArm）
+│   ├── ik.py / drake_ik.py   # 宿主侧 IK：robokit（GPU）/ Drake（CPU）
 │   └── safety.py             # SafeRobot 装饰器
 ├── safety/
 │   ├── limits.py             # JointLimits / SafetyGuard / WorkspaceBox / Watchdog
@@ -135,7 +140,8 @@ robot_toolkit/
 │   ├── intrinsics.py         # 纯 NumPy Zhang 标定（可选 OpenCV 精修）
 │   ├── handeye.py            # 纯 NumPy Park-Martin AX=XB
 │   ├── session.py            # 棋盘格/机器人位姿采集 + 求解 + 保存
-│   └── store.py              # JSON 标定存储、旧配置导入/导出
+│   ├── store.py              # JSON 标定存储、旧配置导入/导出
+│   └── contact.py            # 接触检测标定：空载运动采集力矩 + 拟合（cli calib-contact）
 ├── examples/
 │   ├── mock_pipeline.py      # 完整离线链路示例
 │   ├── piper_control.py      # Piper / Piper X 真机读写示例
@@ -246,6 +252,7 @@ RobotSpec.ur5e().state_names
 | 离线自检 / mock / 示教回放 / 无相机采集 | 无 | 仅 `numpy` |
 | 标定、ChArUco、图像质量评估、标定位姿规划 | `vision` | `opencv-python`、`scipy` |
 | 连续动作流（`auto` / `ruckig`） | `control` | `ruckig` |
+| 网格碰撞检查、IK、轨迹规划（Piper 工作站配置必需） | `collision` | `drake`（CPU，pip 直接安装） |
 | UR3 / UR5 / UR10 真机（CB3 与 e-Series） | `ur` | `ur_rtde` |
 | RealSense 彩色 + 对齐深度 | `cameras` | `pyrealsense2`、`opencv-python` |
 | USB 摄像头 | `vision` 或 `cameras` | `opencv-python` |
@@ -257,7 +264,7 @@ RobotSpec.ur5e().state_names
 | MuJoCo 仿真示例 | `sim` | `mujoco`、`Pillow`、`imageio` |
 | Joy-Con 遥操 | `joycon` | `hidapi`、`PyGLM`、`scipy`（库本体已内置） |
 | Windows 语音播报（`hand_demo` / 提示音） | `voice` | `comtypes`（仅 Windows，其余平台自动降级） |
-| 宿主 IK / 运动规划 | `ik` | `robokit` + `warp`，需从源码安装 |
+| GPU 宿主 IK（可选，Piper 默认用 Drake） | `ik` | `robokit` + `warp`，从 GitHub 安装 |
 | 跑单元测试 | `dev` | `pytest` |
 
 ```powershell
@@ -265,7 +272,8 @@ RobotSpec.ur5e().state_names
 pip install -e .                                      # 只跑离线链路
 pip install -e ".[vision,control]"                    # 标定 + 连续动作流
 pip install -e ".[ur,cameras,server,dev]"             # UR 真机 + 相机 + agent 服务 + 测试
-pip install -e ".[piper]"                             # Piper / Piper X
+pip install -e ".[piper]"                             # Piper / Piper X 单独控制
+pip install -e ".[piper,cameras,control,collision]"   # Piper X agent 工作站（等同 requirements/piper_station.txt）
 
 # 发布版等价写法
 pip install "robot-toolkit[ur,cameras,server]"
@@ -287,6 +295,7 @@ pip install -r requirements/piper.txt      # Piper
 python -m pip install numpy                                        # 核心，必需
 python -m pip install "opencv-python>=4.8,<5" "scipy>=1.10"         # vision
 python -m pip install "ruckig>=0.12"                                # control
+python -m pip install "drake>=1.58"                                 # collision
 python -m pip install "ur_rtde>=1.6,<2"                             # ur
 python -m pip install "pyrealsense2>=2.54"                          # cameras
 python -m pip install "fastapi>=0.110" "uvicorn>=0.29"              # server
@@ -298,7 +307,7 @@ python -m pip install "hidapi>=0.14" "PyGLM>=2.7"                   # joycon
 python -m pip install "comtypes>=1.2"                                # voice（仅 Windows）
 python -m pip install "pytest>=7"                                   # dev
 
-# Piper 与宿主 IK 只能从源码装，见 docs/piper.md 和 robot/ik.py 的说明
+# Piper 驱动只能从 GitHub 装，见 docs/piper.md；GPU 宿主 IK（robokit）见 robot/ik.py
 python -m pip install "python-can>=4.0"
 python -m pip install "git+https://github.com/agilexrobotics/pyAgxArm.git"
 python -m pip install "git+https://github.com/agilexrobotics/python-can-agx-cando.git"

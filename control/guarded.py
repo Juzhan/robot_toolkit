@@ -46,7 +46,7 @@ class CollisionBrake:
             self.guard.check_position(q)
             return None
         stop = self.stopping_point(q, v, a)
-        here, ahead = self.guard.clearances(np.stack([q, stop]))    # one batched FK
+        here, ahead = self.guard.clearances(np.stack([q, stop]), self.clearance_m)    # one batched FK
         if here < self.guard.margin_m:
             self.guard.check_position(q)   # raises with the details
         if ahead >= min(self.guard.margin_m + self.clearance_m, here):
@@ -67,7 +67,7 @@ class CollisionBrake:
             return 1.
         direction = np.asarray(v, float) / speed
         here, near, far = self.guard.clearances(
-            np.stack([q, q + direction * .01, q + direction * .05]))
+            np.stack([q, q + direction * .01, q + direction * .05]), self.clearance_m)
         rate = max((here - near) / .01, (here - far) / .05)
         if rate <= 0.:
             return 1.

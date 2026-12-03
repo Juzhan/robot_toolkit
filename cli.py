@@ -7,6 +7,7 @@
     python -m projects.robot_toolkit.cli calib-handeye --demo
     python -m projects.robot_toolkit.cli calib-intrinsics --synthetic
     python -m projects.robot_toolkit.cli calib-show path/to/calibration.json
+    python -m projects.robot_toolkit.cli calib-contact collect --url http://HOST:8770 --out s.npz --yes
 
 Nothing in the demo touches hardware.
 """
@@ -138,6 +139,7 @@ _DOCTOR_GROUPS = (
     ('核心（必需）', None, ('numpy',)),
     ('标定 / 视觉（ChArUco、质量评估、位姿规划）', 'vision', ('cv2', 'scipy')),
     ('连续运动（auto/ruckig 动作流）', 'control', ('ruckig',)),
+    ('网格碰撞检查（obstacles.backend = drake）', 'collision', ('pydrake',)),
     ('UR3/UR5/UR10 真机', 'ur', ('rtde_control', 'rtde_receive')),
     ('Piper / Piper X', 'piper', ('can', 'pyAgxArm')),
     ('Robotiq Modbus', 'modbus', ('pymodbus',)),
@@ -466,6 +468,32 @@ def cmd_calib_intrinsics(args) -> int:
     return 0
 
 
+def cmd_calib_contact(args) -> int:
+    """Collect free-motion torque samples on a station, or fit a contact model to them."""
+    from .calibrate.contact import collect, fit
+
+    if args.action == 'fit':
+        fixed = {name: float(value) for name, value in (item.split('=', 1) for item in args.fixed)}
+        fit(args.samples, args.out, urdf=args.urdf, joint_names=args.joints, fixed_joints=fixed,
+            margin=args.margin, floor_nm=args.floor)
+        return 0
+    if not args.yes:
+        print('collect moves the arm through free space: keep its workspace clear and pass --yes')
+        return 2
+    if args.url:
+        from .agent.remote import RemoteStation
+        station, sampler = RemoteStation(args.url), RemoteStation(args.url)
+        collect(station, args.out, read=sampler.read, rate_hz=args.rate, min_height=args.min_height)
+        return 0
+    from .agent.station import Station
+    station = Station.from_task(args.task).open(execute=True)
+    try:
+        collect(station, args.out, rate_hz=args.rate, min_height=args.min_height)
+    finally:
+        station.close()
+    return 0
+
+
 def cmd_calib_show(args) -> int:
     store = CalibrationStore(args.path)
     print(json.dumps(store.summary(), ensure_ascii=False, indent=2))
@@ -756,6 +784,31 @@ def build_parser() -> argparse.ArgumentParser:
     intrinsics.add_argument('--seed', type=int, default=7)
     intrinsics.add_argument('--out')
     intrinsics.set_defaults(func=cmd_calib_intrinsics)
+
+    contact = subparsers.add_parser(
+        'calib-contact', help='calibrate contact detection from joint torque (free motion, then fit)')
+    contact_actions = contact.add_subparsers(dest='action', required=True)
+    take = contact_actions.add_parser('collect', help='move through free poses and record joint torque')
+    where = take.add_mutually_exclusive_group(required=True)
+    where.add_argument('--url', help='a served station (python -m robot_toolkit.agent.remote serve ...)')
+    where.add_argument('--task', help='open this task config in-process instead (it owns the hardware)')
+    take.add_argument('--out', required=True, help='samples file (.npz)')
+    take.add_argument('--rate', type=float, default=50.0, help='sampling rate (Hz)')
+    take.add_argument('--min-height', type=float, default=0.2,
+                      help='skip poses whose control point would pass below this world z (m); '
+                           'objects on the table are not in the collision model')
+    take.add_argument('--yes', action='store_true', help='confirm the arm may move')
+    make = contact_actions.add_parser('fit', help='fit a contact model to recorded samples')
+    make.add_argument('samples')
+    make.add_argument('--out', required=True, help='calibration file (.json)')
+    make.add_argument('--urdf', help='robot URDF (default: the bundled Piper X)')
+    make.add_argument('--joints', nargs='+', help='URDF joint names of the sampled columns')
+    make.add_argument('--margin', type=float, default=1.5,
+                      help='threshold = margin x 99.9th percentile of contact-free changes')
+    make.add_argument('--floor', type=float, default=0.3, help='smallest threshold (N·m)')
+    make.add_argument('--fixed', nargs='*', default=[], metavar='JOINT=VALUE',
+                      help='positions of URDF joints outside the sample, e.g. gripper fingers')
+    contact.set_defaults(func=cmd_calib_contact)
 
     show = subparsers.add_parser('calib-show', help='summarize a calibration store')
     show.add_argument('path')
