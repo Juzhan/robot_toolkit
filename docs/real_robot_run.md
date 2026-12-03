@@ -23,10 +23,11 @@ python -m robot_toolkit.cli doctor
 | `pyrealsense2` | 相机打不开 | `pip install -r requirements/cameras.txt` |
 | `pyAgxArm` | Piper 连不上 CAN | `pip install -r requirements/piper.txt` |
 | `fastapi` / `uvicorn` | agent 服务起不来 | `pip install -r requirements/server.txt` |
-| `pydrake` | Piper 工作站启动时报缺 Drake（碰撞检查、IK、规划都用它） | `pip install -r requirements/collision.txt` |
+| `pydrake` | 配置选了 `drake` 碰撞/IK 后端的工作站启动时报缺 Drake | `pip install -r requirements/collision.txt` |
 
-Piper X agent 工作站一次装齐：`pip install -r requirements/piper_station.txt`
-（机械臂、RealSense、连续运动和 Drake）。SAM3 分割和双目深度是单独运行的服务，不在这份清单里。
+agent 工作站一次装齐：`pip install -r requirements/station.txt -r requirements/piper.txt`
+（通用部分：RealSense、连续运动、Drake；再加机械臂驱动，UR 换成 `ur5.txt`）。
+SAM3 分割和双目深度是单独运行的服务，不在这些清单里。
 
 ## 2. 只读检查（不动机器人）
 

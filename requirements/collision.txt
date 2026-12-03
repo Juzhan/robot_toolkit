@@ -1,5 +1,5 @@
-# Drake: mesh collision checking, IK and trajectory optimization (CPU only).
-# Used by robot.limits.obstacles.backend = "drake", ik_backend = "drake" and the station's
-# planner; the Piper station config (configs/tasks/piper_agent.json) needs it.
+# Drake: mesh collision checking, IK and trajectory optimization (CPU only), for any
+# robot with a URDF. Needed by task configs that select robot.limits.obstacles.backend
+# = "drake" or ik_backend = "drake" (configs/tasks/piper_agent.json does).
 -r base.txt
 drake>=1.58

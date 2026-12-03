@@ -252,7 +252,7 @@ RobotSpec.ur5e().state_names
 | 离线自检 / mock / 示教回放 / 无相机采集 | 无 | 仅 `numpy` |
 | 标定、ChArUco、图像质量评估、标定位姿规划 | `vision` | `opencv-python`、`scipy` |
 | 连续动作流（`auto` / `ruckig`） | `control` | `ruckig` |
-| 网格碰撞检查、IK、轨迹规划（Piper 工作站配置必需） | `collision` | `drake`（CPU，pip 直接安装） |
+| 网格碰撞检查、IK、轨迹规划（任意有 URDF 的机械臂；配置选 `drake` 后端时必需） | `collision` | `drake`（CPU，pip 直接安装） |
 | UR3 / UR5 / UR10 真机（CB3 与 e-Series） | `ur` | `ur_rtde` |
 | RealSense 彩色 + 对齐深度 | `cameras` | `pyrealsense2`、`opencv-python` |
 | USB 摄像头 | `vision` 或 `cameras` | `opencv-python` |
@@ -264,7 +264,7 @@ RobotSpec.ur5e().state_names
 | MuJoCo 仿真示例 | `sim` | `mujoco`、`Pillow`、`imageio` |
 | Joy-Con 遥操 | `joycon` | `hidapi`、`PyGLM`、`scipy`（库本体已内置） |
 | Windows 语音播报（`hand_demo` / 提示音） | `voice` | `comtypes`（仅 Windows，其余平台自动降级） |
-| GPU 宿主 IK（可选，Piper 默认用 Drake） | `ik` | `robokit` + `warp`，从 GitHub 安装 |
+| GPU 宿主 IK（可选；CPU 上可用 `collision` 里的 Drake IK） | `ik` | `robokit` + `warp`，从 GitHub 安装 |
 | 跑单元测试 | `dev` | `pytest` |
 
 ```powershell
@@ -272,8 +272,8 @@ RobotSpec.ur5e().state_names
 pip install -e .                                      # 只跑离线链路
 pip install -e ".[vision,control]"                    # 标定 + 连续动作流
 pip install -e ".[ur,cameras,server,dev]"             # UR 真机 + 相机 + agent 服务 + 测试
-pip install -e ".[piper]"                             # Piper / Piper X 单独控制
-pip install -e ".[piper,cameras,control,collision]"   # Piper X agent 工作站（等同 requirements/piper_station.txt）
+pip install -e ".[piper]"                             # Piper / Piper X
+pip install -e ".[cameras,control,collision,piper]"   # agent 工作站 = 通用部分 + 机械臂驱动（UR 把 piper 换成 ur）
 
 # 发布版等价写法
 pip install "robot-toolkit[ur,cameras,server]"
