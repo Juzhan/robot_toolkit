@@ -153,6 +153,9 @@ class AgxPiperRobot(RobotBackend):
         self._last_stamp = None
         self._last_servo_at = 0.0
         self._sdk_speed_percent = None
+        # 'planned': move_j, the firmware plans toward each target (smooth, ~0.4 s to settle).
+        # 'direct': move_js, the firmware follows at once; the host stream must be smooth.
+        self.servo_response = 'planned'
         self._last_gripper_width = 0.0
         self._last_gripper_force = 0.0
         self._leader_seen = {}
@@ -823,6 +826,12 @@ class AgxPiperRobot(RobotBackend):
             except Exception:
                 pass
 
+    def set_servo_response(self, response: str) -> None:
+        """Choose how ``servo_j`` targets are followed: ``planned`` or ``direct`` (see __init__)."""
+        if response not in ('planned', 'direct'):
+            raise ValueError("servo response must be 'planned' or 'direct'")
+        self.servo_response = response
+
     def servo_j(self, joints, dt: float) -> bool:
         if self.mock:
             return self._mock_robot.servo_j(joints, dt)
@@ -837,12 +846,13 @@ class AgxPiperRobot(RobotBackend):
         if self.config.command_hz > 0 and now - self._last_servo_at < 1.0 / self.config.command_hz:
             return True
         self._apply_speed_percent(self.config.servo_speed_percent)
-        self._ensure_motion_mode('j')
+        direct = self.servo_response == 'direct'
+        self._ensure_motion_mode('js' if direct else 'j')
         self._last_servo_at = now
         try:
-            self._robot.move_j([float(value) for value in target])
+            (self._robot.move_js if direct else self._robot.move_j)([float(value) for value in target])
         except Exception as exc:
-            raise RobotUnavailable(f'Piper move_j failed: {exc}') from exc
+            raise RobotUnavailable(f'Piper {"move_js" if direct else "move_j"} failed: {exc}') from exc
         return True
 
     def move_j(self, joints, speed=None, accel=None, wait=True, rate_hz=100.0,

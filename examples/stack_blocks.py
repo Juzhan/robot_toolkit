@@ -43,7 +43,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--task', default='piper_agent')
     parser.add_argument('--station-url', default='')
-    parser.add_argument('--camera', default='external_camera')
+    parser.add_argument('--camera', default='', help="scene camera (default: the station's)")
     parser.add_argument('--hover-m', type=float, default=0.10)
     parser.add_argument('--grasp-inset-m', type=float, default=0.015)
     parser.add_argument('--release-gap-m', type=float, default=0.002,

@@ -258,13 +258,14 @@ def _measure(station, task: dict, camera: str, segment) -> tuple[dict, float]:
     return scene['objects'], float(frame.t)
 
 
-def goal_verdict(station, task: dict, segment, *, camera: str = 'external_camera',
+def goal_verdict(station, task: dict, segment, *, camera: str | None = None,
                  anchors: dict | None = None) -> dict:
     """One-frame judgement of ``task``'s goal (no motion).
 
     ``anchors`` maps object names to their last confident estimates; an object hidden
     in this frame (a stacked block covers the one below) is measured from its anchor.
     """
+    camera = camera or station.camera_for('scene')
     estimates, frame_time = _measure(station, task, camera, segment)
     for name, anchor in (anchors or {}).items():
         if name in estimates and not estimates[name].get('ok') and isinstance(anchor, dict) and anchor.get('ok'):
@@ -274,12 +275,13 @@ def goal_verdict(station, task: dict, segment, *, camera: str = 'external_camera
     return {'verdict': verdict, 'objects': estimates}
 
 
-def locate(station, task: dict, segment, *, camera: str = 'external_camera') -> dict:
+def locate(station, task: dict, segment, *, camera: str | None = None) -> dict:
     """One-frame top-face centres and footprints of the task's objects in the world frame (no motion).
 
     ``footprint.yaw_rad`` is the direction of the object's shorter horizontal side from
     world +x, in [-pi/4, pi/4) (a square face is symmetric under quarter turns).
     """
+    camera = camera or station.camera_for('scene')
     estimates, frame_time = _measure(station, task, camera, segment)
     found = {}
     for name, estimate in estimates.items():
@@ -297,6 +299,6 @@ def locate(station, task: dict, segment, *, camera: str = 'external_camera') -> 
     return {'camera': camera, 'frame_time_s': frame_time, 'objects': found}
 
 
-def inventory(station, segment, objects: dict, *, camera: str = 'external_camera') -> dict:
-    """Which of ``objects`` (name -> {'query'}) one camera frame shows, and where (no motion)."""
+def inventory(station, segment, objects: dict, *, camera: str | None = None) -> dict:
+    """Which of ``objects`` (name -> {'query'}) one scene-camera frame shows, and where (no motion)."""
     return locate(station, {'objects': objects}, segment, camera=camera)

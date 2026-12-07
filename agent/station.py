@@ -89,6 +89,29 @@ def _depth_m(depth):
     return depth.astype(np.float32) * np.float32(0.001) if depth.dtype == np.uint16 else depth.astype(np.float32)
 
 
+CAMERA_ROLES = ('scene', 'wrist')
+
+
+def camera_for(role: str, cameras: list, explicit: dict) -> str:
+    """The camera name serving ``role`` among ``describe()['cameras']`` entries.
+
+    ``explicit`` is ``agent.camera_roles``; otherwise the one camera mounted for that role
+    (from its calibration). Raises ``Rejected`` when none or several cameras qualify.
+    """
+    if role not in CAMERA_ROLES:
+        raise ValueError(f'camera role must be one of {CAMERA_ROLES}, not {role!r}')
+    if explicit.get(role):
+        return str(explicit[role])
+    matches = [camera['name'] for camera in cameras
+               if camera['role'] == role and camera.get('has_calibration')]
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        raise Rejected(f'this station has no calibrated {role} camera; name one in agent.camera_roles.{role}'
+                       f' (cameras: {[camera["name"] for camera in cameras]})')
+    raise Rejected(f'several {role} cameras {matches}; name one in agent.camera_roles.{role}')
+
+
 def _resolve(path) -> str:
     """Relative config paths name files under the current or the workspace directory."""
     from pathlib import Path
@@ -117,35 +140,10 @@ class Station:
         self._prepared = False
         self._abort = threading.Event()
         self._servo = None
-        self.contact_model = None
-        if self.options.contact_calibration:
-            from ..control.contact import ContactModel
-            self.contact_model = ContactModel.load(_resolve(self.options.contact_calibration))
-            settings = dict(self.options.contact_options)
-            unknown = set(settings) - {'scale', 'min_threshold_nm', 'consecutive', 'rate_hz'}
-            if unknown:
-                raise ConfigurationError(f'agent.contact_options does not accept {sorted(unknown)}')
-            self.contact_model.thresholds = np.maximum(
-                float(settings.get('scale', 1.0)) * self.contact_model.thresholds,
-                np.asarray(settings.get('min_threshold_nm', 0.0), float))
-            self._contact_monitor = {'consecutive': int(settings.get('consecutive', 3)),
-                                     'rate_hz': float(settings.get('rate_hz', 100.0))}
-        # The one motion profile: every station move peaks at this joint speed and accel.
-        self.speed = float(self.options.move_options.get('speed', 0.5))
-        self.accel = float(self.options.move_options.get('accel', 1.0))
-        if self.speed <= 0 or self.accel <= 0:
-            raise ConfigurationError('agent.move_options speed and accel must be positive')
+        self.last_command_at = time.monotonic()   # motion, gripper or servo; see _settle_idle
+        self.task_source = None              # the task config file, when built by from_task
+        self._set_tunables(self._tunables(self.options))
         guard = getattr(self.robot, 'guard', None)
-        if guard is not None and self.speed > float(np.min(guard.limits.max_velocity)) + 1e-9:
-            raise ConfigurationError(
-                f'agent.move_options.speed {self.speed} rad/s exceeds the robot limit '
-                f'robot.limits.max_velocity {float(np.min(guard.limits.max_velocity))} rad/s')
-        margin = self.options.joint_margin_rad
-        if isinstance(margin, bool) or not isinstance(margin, (int, float)) or not 0 <= margin < 0.5:
-            raise ConfigurationError('agent.joint_margin_rad must be a number in [0, 0.5) rad')
-        tolerance = self.options.start_limit_tolerance_rad
-        if isinstance(tolerance, bool) or not isinstance(tolerance, (int, float)) or not 0 <= tolerance <= 0.1:
-            raise ConfigurationError('agent.start_limit_tolerance_rad must be a number in [0, 0.1] rad')
         home = np.asarray(self.options.home_joints_rad, dtype=float).ravel()
         if home.size and (home.size != self.robot.spec.dof or not np.all(np.isfinite(home))):
             raise ConfigurationError(
@@ -153,6 +151,12 @@ class Station:
         if home.size and guard is not None and guard.limits.violates(home):
             raise ConfigurationError('agent.home_joints_rad violates the robot joint limits')
         self.home_joints = home if home.size else None
+        names = set(self.cameras.names) if self.cameras is not None else set()
+        roles = self.options.camera_roles
+        if not isinstance(roles, dict) or set(roles) - set(CAMERA_ROLES) or any(
+                name not in names for name in roles.values()):
+            raise ConfigurationError(f'agent.camera_roles maps {list(CAMERA_ROLES)} to configured '
+                                     f'cameras {sorted(names)}, not {roles!r}')
         self.recorder = None
         if self.options.recording:
             from .recording import RecordingOptions
@@ -172,6 +176,7 @@ class Station:
         from ..calibrate.store import CalibrationStore
         from ..runtime.profiles import build_camera_hub, build_gripper, build_robot
         from ..task_runner import load_task_config
+        source = task if isinstance(task, str) else None
         task = load_task_config(task) if isinstance(task, str) else task
         options = options or task.agent
         robot = build_robot(task.robot, mock=mock)
@@ -195,8 +200,10 @@ class Station:
         calibrations = {}
         for path in options.calibration_paths:
             calibrations.update(CalibrationStore(_resolve(path)).cameras)
-        return cls(RobotPlatform(robot, gripper=gripper, cameras=cameras), options,
-                   calibrations=calibrations, physical=not mock)
+        station = cls(RobotPlatform(robot, gripper=gripper, cameras=cameras), options,
+                      calibrations=calibrations, physical=not mock)
+        station.task_source = source
+        return station
 
     def open(self, *, execute: bool = False) -> 'Station':
         """Connect devices; without ``execute`` the arm link is read-only and motion is refused."""
@@ -284,8 +291,7 @@ class Station:
         return ([float(value) for value in box.lower],
                 [float(value) for value in box.upper])
 
-    def describe(self) -> dict:
-        spec = self.robot.spec
+    def _camera_entries(self) -> list[dict]:
         cameras = []
         for name in (self.cameras.names if self.cameras is not None else []):
             calibration = self.calibrations.get(name)
@@ -295,6 +301,17 @@ class Station:
                             'has_depth': bool(getattr(camera, 'depth_enabled', False)),
                             'has_calibration': calibration is not None and (
                                 calibration.base_camera is not None or calibration.tcp_camera is not None)})
+        return cameras
+
+    def describe(self) -> dict:
+        spec = self.robot.spec
+        cameras = self._camera_entries()
+        roles = {}
+        for role in CAMERA_ROLES:
+            try:
+                roles[role] = camera_for(role, cameras, self.options.camera_roles)
+            except Rejected:
+                roles[role] = None
         return {
             'arm': self.options.arm_name, 'robot_id': self.options.robot_id or spec.name,
             'robot': spec.name, 'backend': type(self.robot).__name__, 'dof': spec.dof,
@@ -306,6 +323,7 @@ class Station:
                 'min_width_m': self.gripper.min_width, 'max_width_m': self.gripper.max_width},
             'stop_motion_kind': self.robot.capabilities.stop_motion_kind,
             'cameras': cameras,
+            'camera_roles': roles,
             'limits': {'workspace_m': self.workspace_bounds(),
                        'joint_speed_rad_s': self.speed, 'joint_accel_rad_s2': self.accel,
                        'position_tolerance_m': self.options.position_tolerance_m,
@@ -491,19 +509,35 @@ class Station:
                 time.sleep(0.004)
         return self.capture(names)
 
-    def stereo_pair(self, name: str = 'wrist_camera') -> dict:
-        """Latest left/right IR images and their calibration, for stereo depth."""
+    def camera_for(self, role: str) -> str:
+        """Name of the ``'scene'`` or ``'wrist'`` camera (see ``agent.camera_roles``)."""
+        return camera_for(role, self._camera_entries(), self.options.camera_roles)
+
+    def stereo_pair(self, name: str | None = None) -> dict:
+        """Latest left/right IR images, their calibration and frame timing (default: the wrist camera).
+
+        ``frame`` holds the left image's ``frame_number`` and ``age_s``: seconds from its
+        capture (device timestamp mapped to this host) to this reply, or ``None`` when the
+        camera clock has no host meaning. ``received_age_s`` is the age since the host
+        received the frameset, a lower bound on the capture age.
+        """
         if self.cameras is None:
             raise RobotUnavailable('this station has no cameras')
+        name = name or self.camera_for('wrist')
         reader = getattr(self.cameras[name], 'stereo_pair', None)
         if not callable(reader):
             raise Rejected(f'camera {name!r} does not publish an IR pair')
         value = reader()
         if value is None:
             raise RobotUnavailable(f'camera {name!r} has not published an IR pair yet')
-        left, right, calibration = value
+        left, right, calibration, meta = value
+        now = time.perf_counter()
+        capture_t = meta.get('capture_t')
         return {'left': np.asarray(left), 'right': np.asarray(right),
-                'calibration': dict(calibration)}
+                'calibration': dict(calibration),
+                'frame': {'frame_number': meta.get('frame_number'),
+                          'age_s': None if capture_t is None else now - capture_t,
+                          'received_age_s': now - meta['host_time']}}
 
     def stationary(self) -> bool | None:
         """True once fresh feedback shows the joints still within ``settle_timeout_s``.
@@ -631,6 +665,7 @@ class Station:
 
     def _run(self, waypoints, state: StationState, gripper, target_pose=None) -> Receipt:
         """The one motion path: plan/time with the station profile, check, stream."""
+        self.last_command_at = time.monotonic()
         waypoints = np.asarray(waypoints, float)
         if waypoints.size % state.q.size or not np.all(np.isfinite(waypoints)):
             raise Rejected(f'joint waypoints must be finite rows of {state.q.size} values')
@@ -718,6 +753,127 @@ class Station:
         offset = np.asarray(after.T_world_control, float)[:3, 3] - np.asarray(target_pose, float)[:3, 3]
         return {'position_error_m': dp, 'rotation_error_rad': angle,
                 'position_offset_m': [float(v) for v in offset]}
+
+    # Options a running station may take from its edited task config (reload_options); the
+    # rest describe devices, calibrations or threads built once and need a restart.
+    _HOT_OPTIONS = frozenset({
+        'position_tolerance_m', 'rotation_tolerance_rad', 'joint_tolerance_rad', 'joint_margin_rad',
+        'start_limit_tolerance_rad', 'move_timeout_s', 'move_options', 'gripper_timeout_s',
+        'gripper_deadband', 'stationary_window_s', 'stationary_joint_rad', 'settle_timeout_s',
+        'contact_calibration', 'contact_options', 'idle'})
+
+    def _tunables(self, options: AgentOptions) -> dict:
+        """Validated motion profile and contact settings of ``options``; changes nothing."""
+        tunables = {'contact_model': None, 'contact_monitor': {}}
+        if options.contact_calibration:
+            from ..control.contact import ContactModel
+            model = ContactModel.load(_resolve(options.contact_calibration))
+            settings = dict(options.contact_options)
+            unknown = set(settings) - {'scale', 'min_threshold_nm', 'consecutive', 'rate_hz'}
+            if unknown:
+                raise ConfigurationError(f'agent.contact_options does not accept {sorted(unknown)}')
+            model.thresholds = np.maximum(float(settings.get('scale', 1.0)) * model.thresholds,
+                                          np.asarray(settings.get('min_threshold_nm', 0.0), float))
+            tunables['contact_model'] = model
+            tunables['contact_monitor'] = {'consecutive': int(settings.get('consecutive', 3)),
+                                           'rate_hz': float(settings.get('rate_hz', 100.0))}
+        # The one motion profile: every station move peaks at this joint speed and accel.
+        speed = float(options.move_options.get('speed', 0.5))
+        accel = float(options.move_options.get('accel', 1.0))
+        if speed <= 0 or accel <= 0:
+            raise ConfigurationError('agent.move_options speed and accel must be positive')
+        guard = getattr(self.robot, 'guard', None)
+        if guard is not None and speed > float(np.min(guard.limits.max_velocity)) + 1e-9:
+            raise ConfigurationError(
+                f'agent.move_options.speed {speed} rad/s exceeds the robot limit '
+                f'robot.limits.max_velocity {float(np.min(guard.limits.max_velocity))} rad/s')
+        margin = options.joint_margin_rad
+        if isinstance(margin, bool) or not isinstance(margin, (int, float)) or not 0 <= margin < 0.5:
+            raise ConfigurationError('agent.joint_margin_rad must be a number in [0, 0.5) rad')
+        tolerance = options.start_limit_tolerance_rad
+        if isinstance(tolerance, bool) or not isinstance(tolerance, (int, float)) or not 0 <= tolerance <= 0.1:
+            raise ConfigurationError('agent.start_limit_tolerance_rad must be a number in [0, 0.1] rad')
+        idle = dict(options.idle)
+        unknown = set(idle) - {'after_s', 'relieve_contact', 'open_empty_gripper', 'empty_width_m'}
+        if unknown:
+            raise ConfigurationError(f'agent.idle does not accept {sorted(unknown)}')
+        if idle and not float(idle.get('after_s', 30.0)) > 0:
+            raise ConfigurationError('agent.idle.after_s must be positive')
+        tunables.update(speed=speed, accel=accel)
+        return tunables
+
+    def _set_tunables(self, tunables: dict) -> None:
+        self.contact_model = tunables['contact_model']
+        self._contact_monitor = tunables['contact_monitor']
+        self.speed, self.accel = tunables['speed'], tunables['accel']
+
+    def reload_options(self) -> dict:
+        """Re-read the task config and apply what can change while running.
+
+        Returns ``{'applied': [...], 'needs_restart': [...]}`` naming the changed
+        ``agent`` options. An invalid edit raises and leaves the station unchanged; so
+        does a call while a servo session streams.
+        """
+        from dataclasses import fields
+
+        from ..task_runner import load_task_config
+
+        if self.task_source is None:
+            raise Rejected('this station was not built from a task config file')
+        if self._servo is not None and self._servo.active:
+            raise Rejected('stop the servo session before reloading options')
+        options = load_task_config(self.task_source).agent
+        changed = [item.name for item in fields(AgentOptions)
+                   if getattr(options, item.name) != getattr(self.options, item.name)]
+        applied = [name for name in changed if name in self._HOT_OPTIONS]
+        tunables = self._tunables(options)
+        for name in applied:
+            setattr(self.options, name, getattr(options, name))
+        self._set_tunables(tunables)
+        _log.info('options reloaded: applied %s; needs restart %s', applied,
+                  [name for name in changed if name not in self._HOT_OPTIONS])
+        return {'applied': applied, 'needs_restart': [name for name in changed if name not in applied]}
+
+    def _settle_idle(self, now: float | None = None) -> list[dict]:
+        """Leave an unattended arm in a relaxed state once no client has commanded it.
+
+        With ``agent.idle`` set and ``after_s`` seconds since the last motion, gripper or
+        servo command, the arm backs 2 cm off a contact it was stopped on and a gripper
+        commanded closed but measured at or below ``empty_width_m`` (it closed on nothing)
+        opens. Nothing happens on a read-only, blocked or servoing station. Returns the
+        actions taken, each with its receipt or error; an empty list when there was none.
+        """
+        settings = self.options.idle
+        now = time.monotonic() if now is None else now
+        if (not settings or not self.execute or self.blocked is not None
+                or (self._servo is not None and self._servo.active)
+                or now - self.last_command_at < float(settings.get('after_s', 30.0))):
+            return []
+        actions = []
+
+        def act(name, run):
+            try:
+                receipt = run()
+                actions.append({'action': name, 'ok': receipt.accepted and receipt.outcome == 'completed',
+                                'outcome': receipt.outcome, 'reason': receipt.reason})
+            except Exception as error:
+                actions.append({'action': name, 'ok': False, 'error': f'{type(error).__name__}: {error}'})
+
+        block = getattr(self, '_contact_block', None)
+        if block is not None and settings.get('relieve_contact', True):
+            target = np.array(self.read().T_world_control, float)
+            target[:3, 3] -= 0.02 * np.asarray(block['direction'], float)
+            act('relieve_contact', lambda: self.move_pose(target))
+            if actions[-1]['ok']:
+                self._contact_block = None        # 2 cm back clears the 1 cm block anyway
+        if (self.gripper is not None and settings.get('open_empty_gripper', True)
+                and self.gripper_command is not None and self.gripper_command < 0.5
+                and float(self.gripper.state().width) <= float(settings.get('empty_width_m', 0.004))):
+            act('open_empty_gripper', lambda: self.hold(1.0))
+        self.last_command_at = time.monotonic()   # one attempt per idle period, not a retry loop
+        for action in actions:
+            _log.info('idle %s: %s', action['action'], 'ok' if action['ok'] else action.get('error') or action)
+        return actions
 
     def _check_contact_block(self, here, goal) -> None:
         """Refuse to push on along a direction a contact has just stopped.
@@ -926,34 +1082,53 @@ class Station:
 
     # ------------------------------------------------------------- servo
     def servo_start(self, rate_hz: float = 100.0, max_speed_rad_s: float | None = None,
-                    hold_timeout_s: float = 0.2) -> dict:
+                    hold_timeout_s: float = 0.2, response: str = 'planned',
+                    max_accel_rad_s2: float | None = None) -> dict:
         """Start streaming toward client targets (``servo_target``) at ``rate_hz``.
 
         Joint speed is capped at ``max_speed_rad_s`` (default: the station's motion profile
-        speed); targets older than ``hold_timeout_s`` make the stream hold still. Other motion
+        speed). A client may ask for more, up to the robot's own ``limits.max_velocity``:
+        the planned-move profile paces station motions, not a streaming client's control
+        loop. Targets older than ``hold_timeout_s`` make the stream hold still. Other motion
         commands are refused until ``servo_stop``.
+
+        ``response='direct'`` asks a backend that supports it (``set_servo_response``) to follow
+        each streamed command at once instead of planning toward it, for the session only; it
+        requires ``max_accel_rad_s2`` so the stream itself is smooth.
         """
         from .servo import ServoSession
 
+        if response not in ('planned', 'direct'):
+            raise Rejected("response must be 'planned' or 'direct'")
+        if response == 'direct' and not callable(getattr(self.robot, 'set_servo_response', None)):
+            raise Rejected('this robot has no direct servo response')
+        if response == 'direct' and max_accel_rad_s2 is None:
+            raise Rejected('a direct servo response needs max_accel_rad_s2')
         refusal = self._admit()
         if refusal is not None:
             raise Rejected(f'station blocked: {refusal.reason}')
         self._prepare()
         self._abort.clear()
         speed = self.speed if max_speed_rad_s is None else float(max_speed_rad_s)
-        session = ServoSession(self.robot, rate_hz=rate_hz, max_speed_rad_s=min(speed, self.speed),
+        guard = getattr(self.robot, 'guard', None)
+        ceiling = self.speed if guard is None else float(np.min(guard.limits.max_velocity))
+        session = ServoSession(self.robot, rate_hz=rate_hz, max_speed_rad_s=min(speed, ceiling),
                                hold_timeout_s=hold_timeout_s, abort=self._abort,
-                               stream_limits=getattr(self.robot, 'stream_limits', None))
+                               stream_limits=getattr(self.robot, 'stream_limits', None),
+                               response=response, max_accel_rad_s2=max_accel_rad_s2)
         session.start()
         self._servo = session
-        _log.info('servo: started at %.0f Hz, max %.2f rad/s', 1.0 / session.dt, session.max_step / session.dt)
+        _log.info('servo: started at %.0f Hz, max %.2f rad/s, %s response', 1.0 / session.dt,
+                  session.max_step / session.dt, response)
         return {'active': True, 'rate_hz': round(1.0 / session.dt, 3),
                 'max_speed_rad_s': round(session.max_step / session.dt, 4),
+                'max_accel_rad_s2': max_accel_rad_s2, 'response': response,
                 'hold_timeout_s': session.hold_timeout_s}
 
     def servo_target(self, joints=None, T_world_control=None, gripper: float | None = None) -> dict:
         """Set the newest target (joints, or a control pose solved from the current target) and
         return a compact state: joints, control position, gripper width, tracking and status."""
+        self.last_command_at = time.monotonic()
         session = self._servo
         if session is None or not session.active:
             reason = 'no servo session' if session is None else f'servo session ended: {session.reason}'
@@ -985,6 +1160,7 @@ class Station:
 
     def servo_stop(self) -> dict:
         """End the servo session; returns its report and the observed stillness."""
+        self.last_command_at = time.monotonic()
         session, self._servo = self._servo, None
         if session is None:
             return {'active': False, 'reason': 'no servo session'}

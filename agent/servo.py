@@ -23,16 +23,27 @@ from ..errors import RobotUnavailable, SafetyViolation
 
 class ServoSession:
     def __init__(self, robot, *, rate_hz: float, max_speed_rad_s: float, hold_timeout_s: float,
-                 abort: threading.Event, stream_limits=None):
+                 abort: threading.Event, stream_limits=None, response: str = 'planned',
+                 max_accel_rad_s2: float | None = None):
         if not 1.0 <= float(rate_hz) <= 500.0:
             raise ValueError('rate_hz must be in [1, 500]')
         if not 0.0 < float(max_speed_rad_s) <= 3.0:
             raise ValueError('max_speed_rad_s must be in (0, 3]')
         if not 0.02 <= float(hold_timeout_s) <= 5.0:
             raise ValueError('hold_timeout_s must be in [0.02, 5]')
+        if response not in ('planned', 'direct'):
+            raise ValueError("response must be 'planned' or 'direct'")
+        if max_accel_rad_s2 is not None and not 0.0 < float(max_accel_rad_s2) <= 200.0:
+            raise ValueError('max_accel_rad_s2 must be in (0, 200]')
+        if response == 'direct' and max_accel_rad_s2 is None:
+            raise ValueError('a direct response needs max_accel_rad_s2: nothing else smooths the stream')
         self.robot = robot
+        self.response = response
         self.dt = 1.0 / float(rate_hz)
         self.max_step = float(max_speed_rad_s) * self.dt
+        # Per-tick change of the per-tick step, and the commanded velocity (rad per tick).
+        self.max_step_change = None if max_accel_rad_s2 is None else float(max_accel_rad_s2) * self.dt ** 2
+        self.step = None
         self.hold_timeout_s = float(hold_timeout_s)
         self._abort = abort
         self._stop = threading.Event()
@@ -60,6 +71,9 @@ class ServoSession:
         q = np.asarray(state.q, float)
         self.commanded, self.target, self.target_at = q.copy(), q.copy(), time.monotonic()
         self.segment_start, self.reference = q.copy(), q.copy()
+        self.step = np.zeros_like(q)
+        if self.response != 'planned':
+            self.robot.set_servo_response(self.response)
         self._stream.start()
         self._thread = threading.Thread(target=self._loop, name='station-servo', daemon=True)
         self._thread.start()
@@ -99,7 +113,7 @@ class ServoSession:
                     # A stale client stops the arm where it is; the next target starts from there.
                     with self._lock:
                         self.reference = reference = self.commanded.copy()
-                step = np.clip(reference - self.commanded, -self.max_step, self.max_step)
+                step = self._next_step(reference - self.commanded)
                 command = self.commanded + step
                 stream.send(command)
                 self.commanded = command
@@ -113,16 +127,38 @@ class ServoSession:
             self.reason, self.error = 'error', f'{type(exc).__name__}: {exc}'
         finally:
             stream.finish()
+            if self.response != 'planned':
+                try:
+                    self.robot.set_servo_response('planned')
+                except Exception as exc:  # noqa: BLE001
+                    self.error = (self.error + f'; response restore failed: {exc}').strip('; ')
             if self.reason != 'stopped':
                 try:
                     self.robot.stop_motion()
                 except Exception as exc:  # noqa: BLE001
                     self.error = (self.error + f'; stop failed: {exc}').strip('; ')
 
+    def _next_step(self, error: np.ndarray) -> np.ndarray:
+        """This tick's joint step toward ``error`` under the speed and acceleration caps.
+
+        With an acceleration cap the step changes by at most ``c = a*dt^2`` per tick, and its size
+        ``s`` is held to what can still stop within the remaining error: the steps s, s-c, ... add
+        up to s*(s+c)/(2c) <= |error|. The stream then decelerates into a target, not past it.
+        """
+        if self.max_step_change is None:
+            self.step = np.clip(error, -self.max_step, self.max_step)
+            return self.step
+        change = self.max_step_change
+        stoppable = 0.5 * (np.sqrt(change * change + 8.0 * change * np.abs(error)) - change)
+        desired = np.sign(error) * np.minimum(np.minimum(self.max_step, stoppable), np.abs(error))
+        self.step = np.clip(desired, self.step - change, self.step + change)
+        return self.step
+
     def summary(self) -> dict:
         # The stream report reclaims garbage collection, so it is only taken once the stream ended.
         report = {} if self.active else self._stream.summary()
         return {'active': self.active, 'reason': self.reason, 'error': self.error, 'targets': self.targets,
+                'response': self.response,
                 'ticks': self._stream.ticks, 'rate_hz': round(1.0 / self.dt, 3),
                 'max_tracking_error_rad': round(float(self._stream.max_tracking_error), 5),
                 'stream': report}

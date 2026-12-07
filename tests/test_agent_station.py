@@ -307,6 +307,64 @@ def test_servo_follows_the_newest_target_at_a_capped_speed_and_holds_without_tar
     station.close()
 
 
+def test_servo_speed_may_exceed_the_move_profile_up_to_the_robot_limit():
+    from types import SimpleNamespace
+
+    station = _station()
+    station.robot.guard = SimpleNamespace(limits=SimpleNamespace(max_velocity=np.full(6, 2.5)))
+    assert station.speed < 2.0
+    assert station.servo_start(rate_hz=100.0, max_speed_rad_s=2.0)['max_speed_rad_s'] == pytest.approx(2.0)
+    station.servo_stop()
+    assert station.servo_start(rate_hz=100.0, max_speed_rad_s=2.9)['max_speed_rad_s'] == pytest.approx(2.5)
+    station.servo_stop()
+    assert station.servo_start(rate_hz=100.0)['max_speed_rad_s'] == pytest.approx(station.speed)
+    station.servo_stop()
+    station.close()
+
+
+def test_direct_servo_response_is_session_scoped_and_acceleration_limited():
+    station = _station()
+    sent, modes = [], []
+    servo_j = station.robot.servo_j
+    station.robot.servo_j = lambda q, dt: (sent.append(np.asarray(q, float).copy()), servo_j(q, dt))[1]
+    with pytest.raises(Rejected, match='no direct servo response'):
+        station.servo_start(rate_hz=100.0, response='direct', max_accel_rad_s2=10.0)
+    station.robot.set_servo_response = modes.append
+    with pytest.raises(Rejected, match='needs max_accel'):
+        station.servo_start(rate_hz=100.0, response='direct')
+    start = station.read().q.copy()
+    report = station.servo_start(rate_hz=100.0, max_speed_rad_s=0.5, response='direct', max_accel_rad_s2=5.0,
+                                 hold_timeout_s=2.0)
+    assert report['response'] == 'direct' and modes == ['direct']
+    target = start.copy()
+    target[0] += 0.1
+    station.servo_target(joints=target)
+    time.sleep(0.6)
+    result = station.servo_stop()
+    assert modes == ['direct', 'planned'] and result['reason'] == 'stopped'
+    path = np.array([q[0] for q in sent]) - start[0]
+    velocity = np.diff(path) / 0.01
+    assert np.max(np.abs(np.diff(velocity))) / 0.01 <= 5.0 * 1.05     # acceleration cap
+    assert np.max(np.abs(velocity)) <= 0.5 + 1e-9                    # speed cap
+    assert path.max() <= 0.1 + 1e-6 and path[-1] == pytest.approx(0.1, abs=2e-3)   # no overshoot
+    station.close()
+
+
+def test_stereo_pair_reports_the_left_frame_age():
+    station = _station()
+    now = time.perf_counter()
+    image = np.zeros((4, 4), np.uint8)
+    station.cameras['wrist'].stereo_pair = lambda: (
+        image, image, {'baseline_m': 0.05}, {'frame_number': 7, 'host_time': now - 0.01, 'capture_t': now - 0.04})
+    frame = station.stereo_pair('wrist')['frame']
+    assert frame['frame_number'] == 7
+    assert 0.04 <= frame['age_s'] < 1.0 and 0.01 <= frame['received_age_s'] < frame['age_s']
+    station.cameras['wrist'].stereo_pair = lambda: (
+        image, image, {'baseline_m': 0.05}, {'frame_number': 8, 'host_time': now, 'capture_t': None})
+    assert station.stereo_pair('wrist')['frame']['age_s'] is None
+    station.close()
+
+
 def test_sparse_servo_targets_are_interpolated_instead_of_dash_and_stop():
     station = _station()
     sent = []
@@ -340,3 +398,67 @@ def test_an_abandoned_servo_session_is_released_by_the_next_command():
     station.servo_stop()
     assert station.move_pose(_shifted(station.read().T_world_control, 0.01)).accepted
     station.close()
+
+
+def test_idle_settling_opens_an_empty_grip_and_backs_off_a_contact_once():
+    station = _station(idle={'after_s': 5.0})
+    here = station.read().T_world_control[:3, 3].copy()
+    assert station.move_pose(station.read().T_world_control, gripper=0.0).accepted   # closes on nothing
+    station._contact_block = {'direction': np.array([1.0, 0.0, 0.0]), 'at': here}
+    now = station.last_command_at
+    assert station._settle_idle(now + 1.0) == []                                       # not idle yet
+    actions = station._settle_idle(now + 6.0)
+    assert [(a['action'], a['ok']) for a in actions] == [('relieve_contact', True), ('open_empty_gripper', True)]
+    np.testing.assert_allclose(station.read().T_world_control[:3, 3], here - [0.02, 0, 0], atol=1e-3)
+    assert station.gripper_command == pytest.approx(1.0) and station._contact_block is None
+    assert station._settle_idle(station.last_command_at + 6.0) == []                   # settled: nothing to do
+    station.close()
+
+
+def test_idle_settling_leaves_a_held_object_and_read_only_or_blocked_stations_alone():
+    station = _station(idle={'after_s': 5.0})
+    station.move_pose(station.read().T_world_control, gripper=0.0)
+    station.gripper._width = station.gripper._target = 0.03                           # holding a block
+    assert station._settle_idle(station.last_command_at + 6.0) == []
+    station.gripper._width = station.gripper._target = 0.0
+    station.blocked = 'operator'
+    assert station._settle_idle(station.last_command_at + 6.0) == []
+    station.close()
+    with pytest.raises(ConfigurationError, match='agent.idle'):
+        _station(idle={'after': 5})
+
+
+def test_idle_keeper_yields_to_a_call_in_progress():
+    import threading
+
+    from robot_toolkit.agent.remote import IdleKeeper
+
+    station = _station(idle={'after_s': 0.01})
+    station.move_pose(station.read().T_world_control, gripper=0.0)
+    time.sleep(0.02)
+    lock = threading.RLock()
+    keeper = IdleKeeper(station, lock)
+    held = threading.Event()
+    release = threading.Event()
+    other = threading.Thread(target=lambda: (lock.acquire(), held.set(), release.wait(), lock.release()))
+    other.start()
+    held.wait()
+    assert keeper.tick() == []                     # a client call holds the station
+    release.set()
+    other.join()
+    assert [a['action'] for a in keeper.tick()] == ['open_empty_gripper']
+    station.close()
+
+
+def test_camera_roles_come_from_calibration_or_configuration():
+    station = _station()
+    assert station.camera_for('scene') == 'scene'                  # the only calibrated scene camera
+    with pytest.raises(Rejected, match='no calibrated wrist camera'):
+        station.camera_for('wrist')                                # 'wrist' has no hand-eye calibration
+    assert station.describe()['camera_roles'] == {'scene': 'scene', 'wrist': None}
+    station.close()
+    station = _station(camera_roles={'wrist': 'wrist'})
+    assert station.camera_for('wrist') == 'wrist'
+    station.close()
+    with pytest.raises(ConfigurationError, match='camera_roles'):
+        _station(camera_roles={'wrist': 'wrist_camera'})            # not a configured camera

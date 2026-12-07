@@ -73,6 +73,9 @@ class _Frame:
 
 
 class _Station:
+    def camera_for(self, role):
+        return f'{role}_camera'
+
     def capture_fresh(self, names):
         return {names[0]: _Frame()}
 

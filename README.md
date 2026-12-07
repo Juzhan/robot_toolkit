@@ -11,7 +11,8 @@
 > **安装什么、能干什么**：核心只需 NumPy；UR 真机、Piper、RealSense、连续动作流、
 > agent 服务、LeRobot 导出等按需选装，对照表见
 > [5.0 安装：先决定要驱动什么](#50-安装先决定要驱动什么)。
-> 装完用 `python -m robot_toolkit.cli doctor` 自查，缺什么会直接给出对应 extra。
+> 装完用 `python -m robot_toolkit.cli doctor` 自查，缺什么会直接给出对应 extra；工作站上线前用
+> `python -m robot_toolkit.cli station-check --task <任务> --url <工作站>` 只读检查配置、服务和设备。
 
 最直接的用法是**按任务配置文件启动**：
 
@@ -56,7 +57,7 @@ robot_toolkit/
 ├── __init__.py               # 公共导出 + 版本
 ├── __main__.py               # python -m robot_toolkit，与 run.py 等价
 ├── run.py                    # 唯一启动入口：选解释器 -> tasks（配置文件启动）
-├── cli.py                    # 统一命令行：selftest / demo / calib-* / piper-* / doctor
+├── cli.py                    # 统一命令行：selftest / demo / calib-* / piper-* / doctor / station-*
 ├── task_runner.py            # 兼容入口，实现在 tasks/
 ├── tasks/                    # 每个模式一个模块
 │   ├── config.py             # 任务 JSON 发现、加载、校验
@@ -149,6 +150,7 @@ robot_toolkit/
 │   ├── piper_collect.py      # Piper 主从示教被动采样 / 遥控 / 轨迹 -> 数据集
 │   └── joycon_teleop.py      # 同一 Joy-Con 栈驱动 UR5e / Piper X
 ├── assets/                   # 可打印的 ChArUco 标定板（PDF / PNG）
+├── deploy/                   # robot-station.service：工作站 systemd 用户服务模板
 ├── docs/                     # 手册：piper.md、teleop.md、real_robot_run.md、motion_speed.md 等
 ├── pyproject.toml            # 打包配置；可选依赖 extras 清单见 5.0 节
 ├── requirements/             # 按用途拆分的依赖清单（见 requirements/README.md）

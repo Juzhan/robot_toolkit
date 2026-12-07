@@ -83,7 +83,8 @@ class Settings:
     reset: bool = False
     yes: bool = True
     seed: int | None = None
-    camera: str = 'external_camera'
+    camera: str = ''          # scene camera; empty: the station's (agent.camera_roles)
+    wrist_camera: str = ''    # empty: the station's wrist camera
     hover_m: float = 0.10
     grasp_inset_m: float = 0.015
     release_gap_m: float = 0.002
@@ -239,14 +240,14 @@ def look_wrist(station, args, name, frames=3):
     """
     readings, partial = [], []
     for _ in range(frames):
-        frame = station.capture_fresh(['wrist_camera'], warmup=1)['wrist_camera']
+        frame = station.capture_fresh([args.wrist_camera], warmup=1)[args.wrist_camera]
         here = np.asarray(station.read().T_world_control, float)[:3, 3]
         roi = {'roi_lower_m': here - [0.10, 0.10, 0.20], 'roi_upper_m': here + [0.10, 0.10, 0.01]}
         # The top face is sliced along its own normal, so tilted blocks keep a whole face.
         estimate = localize_color_object(frame.rgb, frame.depth_m, frame.K, frame.T_world_optical,
                                          hsv_ranges=RED_HSV_RANGES, plane_filter=False,
                                          allow_ambiguous=True, allow_clipped=True,
-                                         object_mask=args.segment(frame, 'wrist_camera', (name,))[name],
+                                         object_mask=args.segment(frame, args.wrist_camera, (name,))[name],
                                          **roi)
         if not estimate.get('ok'):
             continue
@@ -343,6 +344,8 @@ def grasp_poses(station, face, args, neighbours=()):
 
 
 def run(station, args):
+    args.camera = args.camera or station.camera_for('scene')
+    args.wrist_camera = args.wrist_camera or station.camera_for('wrist')
     if args.yes:
         station.prepare()
     start = np.asarray(station.read().T_world_control, float)

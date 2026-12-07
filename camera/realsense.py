@@ -44,6 +44,22 @@ class RealSenseCamera(ThreadedCamera):
         self.depth_scale = 0.001
         self.distortion = np.zeros(5, dtype=float)
 
+    # A device released by a process that just exited stays busy for several seconds
+    # (EBUSY from VIDIOC_S_FMT); starting retries this long before giving up.
+    BUSY_RETRY_S = 45.0
+
+    def _start_pipeline(self, rs, config):
+        deadline = time.monotonic() + self.BUSY_RETRY_S
+        while True:
+            try:
+                return self._pipeline.start(config)
+            except RuntimeError as exc:
+                if 'busy' not in str(exc).lower() or time.monotonic() > deadline:
+                    raise
+                print(f'{self.name}: camera busy ({exc}); retrying', file=sys.stderr, flush=True)
+                time.sleep(3.0)
+                self._pipeline = rs.pipeline()
+
     def open(self):
         rs = _import_realsense()
         config = rs.config()
@@ -59,7 +75,7 @@ class RealSenseCamera(ThreadedCamera):
                 config.enable_stream(rs.stream.infrared, index, self.width, self.height,
                                      rs.format.y8, int(self.fps))
         self._pipeline = rs.pipeline()
-        profile = self._pipeline.start(config)
+        profile = self._start_pipeline(rs, config)
         self._apply_color_options(rs, profile.get_device().first_color_sensor())
         if self.depth_enabled:
             self._align = rs.align(rs.stream.color)
@@ -97,12 +113,16 @@ class RealSenseCamera(ThreadedCamera):
                 'T_color_left': transform(left.get_extrinsics_to(color))}
 
     def stereo_pair(self):
-        """Latest ``(left, right, ir_calibration)`` uint8 IR images, or ``None``."""
+        """Latest ``(left, right, ir_calibration, meta)`` uint8 IR images, or ``None``.
+
+        ``meta``: the left frame's ``frame_number``, ``host_time`` (``perf_counter`` at
+        receipt) and ``capture_t`` (capture on the ``perf_counter`` clock, or ``None``).
+        """
         with self._lock:
             pair = self._ir_pair
         if pair is None:
             return None
-        return pair[0].copy(), pair[1].copy(), dict(self.ir_calibration)
+        return pair[0].copy(), pair[1].copy(), dict(self.ir_calibration), dict(pair[2])
 
     def _apply_color_options(self, rs, sensor):
         if self.exposure_ms is not None:
@@ -123,8 +143,11 @@ class RealSenseCamera(ThreadedCamera):
             if self.infrared:
                 left, right = frames.get_infrared_frame(1), frames.get_infrared_frame(2)
                 if left and right:
+                    meta = {'frame_number': int(left.get_frame_number()), 'host_time': time.perf_counter(),
+                            'capture_t': capture_time(float(left.get_timestamp()),
+                                                      int(left.get_frame_timestamp_domain()))}
                     pair = (np.asanyarray(left.get_data()).copy(),
-                            np.asanyarray(right.get_data()).copy())
+                            np.asanyarray(right.get_data()).copy(), meta)
                     with self._lock:
                         self._ir_pair = pair
             if self._align is not None:

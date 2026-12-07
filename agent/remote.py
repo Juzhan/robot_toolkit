@@ -16,6 +16,7 @@ import os
 import secrets
 import signal
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -26,8 +27,9 @@ from ..agent_rpc.server import RpcServer
 from ..config import build_dataclass
 from ..errors import RobotUnavailable, SafetyViolation
 from .options import AgentOptions
-from .station import Receipt, Rejected, Station, StationFrame, StationState
+from .station import Receipt, Rejected, Station, StationFrame, StationState, camera_for
 
+_log = logging.getLogger(__name__)
 DEFAULT_PORT = 8770
 TOKEN_ENV = 'ROBOT_STATION_TOKEN'
 URL_ENV = 'ROBOT_STATION_URL'
@@ -64,7 +66,8 @@ def build_server(station: Station, token: str) -> RpcServer:
               'hold': station.hold, 'home': station.home, 'clear_block': station.clear_block,
               'preview_pose': station.preview_pose, 'prepare': station.prepare,
               'freedrive': station.freedrive, 'servo_start': station.servo_start,
-              'servo_target': station.servo_target, 'servo_stop': station.servo_stop}
+              'servo_target': station.servo_target, 'servo_stop': station.servo_stop,
+              'reload_options': station.reload_options}
     for name, handler in motion.items():
         server.register('station.' + name, handler)
     reads = {
@@ -117,18 +120,24 @@ def _register_block_task(server: RpcServer, station: Station) -> None:
         return blocks.Segmenter(blocks.Settings.sam3_url, {key: spec['query'] for key, spec in objects.items()})
 
     def scene_task(task) -> dict:
+        """The validated task, its identity and ``judged_by``: the sensor this station judges it
+        with by default (None when it has none, so judging and locating will be refused)."""
         identity, spec = scene_tasks.resolve_task(task)
-        return {**spec, 'identity': identity}
+        try:
+            judged_by = station.camera_for('scene')
+        except Rejected:
+            judged_by = None
+        return {**spec, 'identity': identity, 'judged_by': judged_by}
 
-    def goal_verdict(task, anchors: dict | None = None, *, camera: str = 'external_camera') -> dict:
+    def goal_verdict(task, anchors: dict | None = None, *, camera: str | None = None) -> dict:
         _, spec = scene_tasks.resolve_task(task)
         return scene_tasks.goal_verdict(station, spec, segmenter(spec['objects']), camera=camera, anchors=anchors)
 
-    def locate_objects(task, *, camera: str = 'external_camera') -> dict:
+    def locate_objects(task, *, camera: str | None = None) -> dict:
         _, spec = scene_tasks.resolve_task(task)
         return scene_tasks.locate(station, spec, segmenter(spec['objects']), camera=camera)
 
-    def inventory(objects: dict | None = None, *, camera: str = 'external_camera') -> dict:
+    def inventory(objects: dict | None = None, *, camera: str | None = None) -> dict:
         objects = scene_tasks.catalogue()['objects'] if objects is None else objects
         if not isinstance(objects, dict) or not objects or not all(
                 isinstance(spec, dict) and isinstance(spec.get('query'), str) and spec['query'].strip()
@@ -158,6 +167,43 @@ def _token(path: Path) -> str:
     return token
 
 
+class IdleKeeper:
+    """Background thread that runs ``Station._settle_idle`` while no RPC call holds the station.
+
+    It takes the server's call lock without waiting, so a client command always wins and
+    an idle action never interleaves with one. Disabled when ``agent.idle`` is empty.
+    """
+
+    def __init__(self, station: Station, lock, *, period_s: float = 1.0):
+        self.station, self.lock, self.period_s = station, lock, float(period_s)
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, name='station-idle', daemon=True)
+
+    def start(self) -> 'IdleKeeper':
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread.is_alive() and self._thread is not threading.current_thread():
+            self._thread.join(timeout=10.0)
+
+    def tick(self) -> list:
+        if not self.station.options.idle or not self.lock.acquire(blocking=False):
+            return []
+        try:
+            return self.station._settle_idle()
+        finally:
+            self.lock.release()
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self.period_s):
+            try:
+                self.tick()
+            except Exception:
+                _log.exception('idle settling failed')
+
+
 def serve(argv=None) -> int:
     parser = argparse.ArgumentParser(description='Serve one robot_toolkit station over HTTP')
     parser.add_argument('task', help='task config name or path, e.g. piper_agent')
@@ -173,8 +219,10 @@ def serve(argv=None) -> int:
     token = _token(args.token_file)
     station = Station.from_task(args.task, mock=args.mock).open(execute=args.execute)
     server = build_server(station, token)
+    keeper = IdleKeeper(station, server._lock).start()
 
     def interrupt(signum, frame):
+        keeper._stop.set()
         station.stop()
         server.stop()
 
@@ -186,6 +234,7 @@ def serve(argv=None) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        keeper.stop()
         try:
             station.stop()
         finally:
@@ -286,8 +335,11 @@ class RemoteStation:
     def capture(self, names=None) -> dict[str, StationFrame]:
         return self._frames(self._call('capture', names=None if names is None else list(names)))
 
-    def stereo_pair(self, name: str = 'wrist_camera') -> dict:
+    def stereo_pair(self, name: str | None = None) -> dict:
         return self._call('stereo_pair', name)
+
+    def camera_for(self, role: str) -> str:
+        return camera_for(role, self.info['cameras'], self.options.camera_roles)
 
     def freedrive(self, enabled: bool) -> dict:
         return self._call('freedrive', bool(enabled))
@@ -342,9 +394,10 @@ class RemoteStation:
         return self._receipt(self._call('move_pose', np.asarray(T_world_control, float), gripper=gripper))
 
     def servo_start(self, rate_hz: float = 100.0, max_speed_rad_s: float | None = None,
-                    hold_timeout_s: float = 0.2) -> dict:
+                    hold_timeout_s: float = 0.2, response: str = 'planned',
+                    max_accel_rad_s2: float | None = None) -> dict:
         return self._call('servo_start', rate_hz=rate_hz, max_speed_rad_s=max_speed_rad_s,
-                          hold_timeout_s=hold_timeout_s)
+                          hold_timeout_s=hold_timeout_s, response=response, max_accel_rad_s2=max_accel_rad_s2)
 
     def servo_target(self, joints=None, T_world_control=None, gripper: float | None = None) -> dict:
         return self._call('servo_target',
@@ -354,6 +407,10 @@ class RemoteStation:
 
     def servo_stop(self) -> dict:
         return self._call('servo_stop')
+
+    def reload_options(self) -> dict:
+        """Apply the edited task config's live-changeable ``agent`` options."""
+        return self._call('reload_options')
 
     def move_joints(self, joints, gripper: float | None = None) -> Receipt:
         return self._receipt(self._call('move_joints', np.asarray(joints, float), gripper=gripper))

@@ -20,6 +20,10 @@ class AgentOptions:
     calibration_paths: list = field(default_factory=list)
     # Camera name -> Fast-FoundationStereo URL; that camera's depth comes from its IR pair.
     stereo_depth: dict = field(default_factory=dict)
+    # Which camera serves a purpose: {'scene': name, 'wrist': name}. Unset purposes come
+    # from the calibrations (hand-eye to the TCP: wrist, otherwise scene) when that leaves
+    # exactly one camera; several candidates must be named here.
+    camera_roles: dict = field(default_factory=dict)
     position_tolerance_m: float = 0.01
     rotation_tolerance_rad: float = 0.05
     joint_tolerance_rad: float = 0.02
@@ -53,3 +57,8 @@ class AgentOptions:
     # (one value or one per joint), and a contact must last ``consecutive`` samples at
     # ``rate_hz``. Larger values tolerate more pushing before a motion stops.
     contact_options: dict = field(default_factory=dict)
+    # Settling while no client commands anything (agent/remote.py IdleKeeper): after
+    # ``after_s`` seconds idle, back the arm 2 cm off a contact it was stopped on
+    # (``relieve_contact``) and open a gripper commanded closed on nothing, measured at or
+    # below ``empty_width_m`` (``open_empty_gripper``). Empty disables it.
+    idle: dict = field(default_factory=dict)

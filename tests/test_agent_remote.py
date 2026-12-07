@@ -159,3 +159,26 @@ def test_tasks_are_named_or_inline_and_the_catalogue_is_served(served):
     with pytest.raises(RpcError, match='undeclared'):
         client.call('task.scene_task', args=({**inline, 'goal': {'on': ['red', 'green']}},))
     client.close()
+
+
+def test_station_check_reports_a_ready_station_and_a_blocked_one(served, monkeypatch, capsys):
+    from argparse import Namespace
+
+    from robot_toolkit.cli import cmd_station_check
+
+    station, _, url = served
+    monkeypatch.setenv('ROBOT_STATION_TOKEN', TOKEN)
+    before = station.read().q.copy()
+    assert cmd_station_check(Namespace(task=None, url=url)) == 0
+    assert '4/4 ready' in capsys.readouterr().out
+    station.blocked = 'operator'
+    assert cmd_station_check(Namespace(task=None, url=url)) == 1
+    assert 'blocked=operator' in capsys.readouterr().out
+    np.testing.assert_allclose(station.read().q, before)          # the check moved nothing
+
+
+def test_remote_station_resolves_camera_roles_like_the_local_one(served):
+    station, remote, _ = served
+    assert remote.camera_for('scene') == station.camera_for('scene') == 'scene'
+    with pytest.raises(Rejected):
+        remote.camera_for('wrist')

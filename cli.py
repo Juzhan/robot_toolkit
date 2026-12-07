@@ -468,6 +468,116 @@ def cmd_calib_intrinsics(args) -> int:
     return 0
 
 
+def _reachable(url: str, timeout: float = 3.0) -> tuple[bool, str]:
+    """Whether an HTTP service answers at ``url`` (any status code counts as up)."""
+    import urllib.error
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as response:
+            return True, f'HTTP {response.status}'
+    except urllib.error.HTTPError as error:
+        return True, f'HTTP {error.code}'
+    except Exception as error:          # refused, timeout, DNS: the service is not there
+        return False, f'{type(error).__name__}: {error}'
+
+
+def cmd_station_check(args) -> int:
+    """Read-only readiness check of a station: its config, its services and, live, its devices."""
+    results = []
+
+    def check(name, run):
+        try:
+            ok, detail = run()
+        except Exception as error:
+            ok, detail = False, f'{type(error).__name__}: {error}'
+        results.append((name, ok, detail))
+        return ok
+
+    def build():
+        from .agent.station import Station
+        station = Station.from_task(args.task, mock=True)
+        try:
+            collision = getattr(station.robot, 'collision', None)
+            ik = getattr(getattr(station.robot, 'inner', station.robot), '_ik_solver', None)
+            parts = [f'collision {type(collision).__name__ if collision else "none"}',
+                     f'IK {type(ik).__name__ if ik else "none"}',
+                     f'contact model {"loaded" if station.contact_model is not None else "off"}',
+                     f'home {"set" if station.home_joints is not None else "none"}']
+            return True, ', '.join(parts)
+        finally:
+            station.close()
+
+    if args.task:
+        from .agent import blocks
+        from .task_runner import load_task_config
+
+        check(f'task config {args.task} builds (mock devices)', build)
+        try:
+            options = load_task_config(args.task).agent
+        except Exception:
+            options = None
+        check(f'SAM3 segmentation {blocks.Settings.sam3_url}', lambda: _reachable(blocks.Settings.sam3_url))
+        for camera, url in sorted((options.stereo_depth if options else {}).items()):
+            check(f'stereo depth for {camera} {url}', lambda url=url: _reachable(url))
+    if args.url:
+        from .agent.remote import RemoteStation
+        holder = {}
+
+        def connect():
+            holder['station'] = RemoteStation(args.url, timeout_s=30.0)
+            return True, f'{args.url} answers with this token'
+
+        if check('station server and token', connect):
+            station = holder['station']
+
+            def status():
+                status = station._call('status')
+                ok = bool(status.get('execute')) and not status.get('blocked')
+                return ok, (f'execute={status.get("execute")} blocked={status.get("blocked")}'
+                            + ('' if ok else ' (blocked: inspect, then clear_block; read-only: --execute)'))
+
+            def arm():
+                state = station.read()
+                problems = [name for name, bad in (('protective stop', state.protective_stop),
+                                                   ('fault', state.fault)) if bad]
+                torque = 'joint torque reported' if state.effort is not None else 'no joint torque'
+                return not problems, ', '.join(problems) or f'{len(state.q)} joints, {torque}'
+
+            def cameras():
+                if not station.cameras.names:
+                    return True, 'none configured'
+                frames = station.capture()
+                empty = [name for name, frame in frames.items() if frame.rgb is None or not frame.rgb.size]
+                return not empty, (f'empty: {empty}' if empty else
+                                   ', '.join(f'{name} {frame.rgb.shape[1]}x{frame.rgb.shape[0]}'
+                                             for name, frame in frames.items()))
+
+            check('station accepts motion', status)
+            check('arm state', arm)
+            check('cameras deliver frames', cameras)
+    if not results:
+        print('give --task (config and services) and/or --url (a running station)')
+        return 2
+    width = max(len(name) for name, _, _ in results)
+    for name, ok, detail in results:
+        print(f'{"ok " if ok else "FAIL"} {name:<{width}}  {detail}')
+    failed = sum(not ok for _, ok, _ in results)
+    print(f'{len(results) - failed}/{len(results)} ready' + ('' if not failed else f'; {failed} to fix'))
+    return 0 if not failed else 1
+
+
+def cmd_station_reload(args) -> int:
+    """Apply a running station's edited task config where that needs no restart."""
+    from .agent.remote import RemoteStation
+
+    report = RemoteStation(args.url).reload_options()
+    print('applied:', ', '.join(report['applied']) or 'nothing changed')
+    if report['needs_restart']:
+        print('needs a restart:', ', '.join(report['needs_restart']))
+    return 0
+
+
 def cmd_calib_contact(args) -> int:
     """Collect free-motion torque samples on a station, or fit a contact model to them."""
     from .calibrate.contact import collect, fit
@@ -545,6 +655,7 @@ def cmd_red_cube(args) -> int:
         return 2
     station = _open_station(args, mock=False, execute=False)
     try:
+        args.camera = args.camera or station.camera_for('scene')
         last_t = None
         for _ in range(max(0, args.warmup)):
             last_t = _fresh_station_frame(station, args.camera, last_t, args.frame_timeout).t
@@ -785,6 +896,17 @@ def build_parser() -> argparse.ArgumentParser:
     intrinsics.add_argument('--out')
     intrinsics.set_defaults(func=cmd_calib_intrinsics)
 
+    station_check = subparsers.add_parser(
+        'station-check', help='read-only readiness check of a station: config, services, devices')
+    station_check.add_argument('--task', help='task config to build with mock devices, e.g. piper_agent')
+    station_check.add_argument('--url', help='a running station to query (reads only, moves nothing)')
+    station_check.set_defaults(func=cmd_station_check)
+
+    station_reload = subparsers.add_parser(
+        'station-reload', help='apply live-changeable options of an edited task config')
+    station_reload.add_argument('--url', required=True)
+    station_reload.set_defaults(func=cmd_station_reload)
+
     contact = subparsers.add_parser(
         'calib-contact', help='calibrate contact detection from joint torque (free motion, then fit)')
     contact_actions = contact.add_subparsers(dest='action', required=True)
@@ -829,7 +951,7 @@ def build_parser() -> argparse.ArgumentParser:
     red = subparsers.add_parser(
         'red-cube', help='localize a colour-identified object (read-only, no motion)')
     red.add_argument('task', help='task config name or path')
-    red.add_argument('--camera', default='external_camera', help='camera name from the task config')
+    red.add_argument('--camera', default='', help="camera name (default: the station's scene camera)")
     red.add_argument('--repeats', type=int, default=3, help='frames to sample back to back')
     red.add_argument('--warmup', type=int, default=5,
                      help='frames discarded after the stream opens so exposure settles')

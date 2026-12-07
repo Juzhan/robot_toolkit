@@ -25,7 +25,8 @@ lock, model snapshot revision and artifact checksums in the external runtime.
 `perception.StereoDepthClient` + `perception.register_depth`; the service script is
 `<root>/fast_foundationstereo/serve.py` (loopback, ONNX Runtime CUDA, refuses CPU
 fallback), using the official C-Fast-FoundationStereo ONNX and the D435 left/right
-IR pair (`RealSenseCamera(..., infrared=True).stereo_pair()`).
+IR pair (`RealSenseCamera(..., infrared=True).stereo_pair()`, which also returns the left
+frame's number and capture time).
 
 ```bash
 cd ~/.local/share/robot-toolkit-tools/fast_foundationstereo

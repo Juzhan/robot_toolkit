@@ -29,7 +29,7 @@ import threading
 import urllib.parse
 from pathlib import Path
 from typing import Any
-
+import time, math
 import numpy as np
 
 TOKEN_ENV = 'ROBOT_STATION_TOKEN'
@@ -207,10 +207,14 @@ class StationClient:
 
     # -------------------------------------------------------------------- servo
     def servo_start(self, rate_hz: float = 100.0, max_speed_rad_s: float | None = None,
-                    hold_timeout_s: float = 0.2) -> dict:
-        """Stream toward the newest ``servo_target``; holds still when targets stop coming."""
+                    hold_timeout_s: float = 0.2, response: str = 'planned',
+                    max_accel_rad_s2: float | None = None) -> dict:
+        """Stream toward the newest ``servo_target``; holds still when targets stop coming.
+
+        ``response='direct'`` (with ``max_accel_rad_s2``) has the arm follow the stream at once
+        instead of planning toward each command, where the robot supports it."""
         return self.call('station.servo_start', rate_hz=rate_hz, max_speed_rad_s=max_speed_rad_s,
-                         hold_timeout_s=hold_timeout_s)
+                         hold_timeout_s=hold_timeout_s, response=response, max_accel_rad_s2=max_accel_rad_s2)
 
     def servo_target(self, joints=None, T_world_control=None, gripper: float | None = None) -> dict:
         """New target (joints or a control pose); returns ``q``, ``position_m``, ``gripper_width_m``,
@@ -222,3 +226,36 @@ class StationClient:
 
     def servo_stop(self) -> dict:
         return self.call('station.servo_stop')
+
+
+
+def joint_sine(q0, seconds=4.0, rate=10.0, joint=0, amplitude=0.10, hz=0.25):
+    """关节目标：第 joint 个关节以起点为中心正弦摆动 ±amplitude rad，其余关节不动。"""
+    for i in range(int(seconds * rate)):
+        q = np.array(q0, float)
+        q[joint] += amplitude * math.sin(2 * math.pi * hz * i / rate)
+        yield q
+
+def lift_and_return(T0, seconds=5.0, rate=10.0, height=-0.10):
+    """位姿目标：控制点平滑抬高 height 米再回到原处，朝向不变。"""
+    for i in range(int(seconds * rate)):
+        T = np.array(T0, float)
+        T[2, 3] += height * 1.0 * (1 - math.cos(2 * math.pi * i / (seconds * rate)))
+        yield T
+
+if __name__ == '__main__':
+    # Runs only as `python station_client.py`; importing this module must never move a robot.
+    with StationClient('http://10.76.7.228:8770', token="hLyS7SZDPd-0EMzQ-J4Ub2VHYlv4ruUbQlsWu2bzA2I") as s:
+        st = s.read()
+        s.servo_start(rate_hz=100, max_speed_rad_s=0.5)
+        try:
+            for q in joint_sine(st['q']):                      # 关节目标
+                r = s.servo_target(joints=q)
+                time.sleep(0.10)                               # 大约按 10 Hz 发目标
+            for T in lift_and_return(s.read()['T_world_control']):   # 位姿目标（站点每次做一次 IK）
+                r = s.servo_target(T_world_control=T)
+                time.sleep(0.10)
+        finally:
+            s.servo_stop()                                     # 出错也一定停止伺服
+
+        # s.video(10, 'external_camera', 'last10s.mp4')   # 导出最近 10 秒录像

@@ -228,3 +228,38 @@ def test_repeated_motions_cannot_push_harder_after_a_contact_stop(monkeypatch):
     back, _ = move(0.0)                               # backing off the wall is allowed
     assert back.reason != 'contact_detected'
     station.close()
+
+
+def test_reload_applies_live_options_and_rejects_a_bad_edit(tmp_path):
+    import json
+    from robot_toolkit.agent.station import Station
+    from robot_toolkit.errors import ConfigurationError
+
+    root = Path(__file__).resolve().parents[1] / 'configs' / 'tasks' / 'piper_agent.json'
+    config = json.loads(root.read_text())
+    calibration = Path(__file__).resolve().parents[1] / 'configs' / 'calibration'
+    config['agent']['contact_calibration'] = str(calibration / 'piper_x_contact.json')
+    config['agent']['calibration_paths'] = [str(calibration / 'piper_x_wrist_d435.json')]
+    camera = config['robot']['limits']['obstacles']['attached'][0]
+    camera['camera_calibration'] = str(calibration / 'piper_x_wrist_d435.json')
+    path = tmp_path / 'task.json'
+    path.write_text(json.dumps(config))
+    station = Station.from_task(str(path), mock=True)
+    before = station.contact_model.thresholds.copy()
+
+    config['agent']['contact_options']['scale'] = 2.0
+    config['agent']['position_tolerance_m'] = 0.008
+    config['agent']['recording'] = {}                  # recorder threads: restart only
+    path.write_text(json.dumps(config))
+    report = station.reload_options()
+    assert set(report['applied']) == {'contact_options', 'position_tolerance_m'}
+    assert report['needs_restart'] == ['recording']
+    assert station.options.position_tolerance_m == 0.008
+    assert np.all(station.contact_model.thresholds >= before)
+
+    config['agent']['move_options'] = {'speed': -1.0}
+    path.write_text(json.dumps(config))
+    with pytest.raises(ConfigurationError):
+        station.reload_options()
+    assert station.speed > 0 and station.options.move_options != {'speed': -1.0}
+    station.close()

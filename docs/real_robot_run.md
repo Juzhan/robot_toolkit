@@ -276,9 +276,35 @@ python -m robot_toolkit.examples.stack_blocks --yes --station-url http://127.0.0
 python robot_toolkit/examples/stack_blocks.py --yes --station-url http://127.0.0.1:8770
 ```
 
+相机数量和名字都按任务配置走。需要特定用途的地方（场景判定/物体定位/复位用场景相机，复位看方块顶面和
+`stereo_pair` 默认用腕部相机）通过 `station.camera_for('scene'|'wrist')` 取：先看 `agent.camera_roles`
+（如 `{"scene": "external_camera", "wrist": "wrist_camera"}`），未指定时按标定推断——有到 TCP 的手眼标定的是腕部相机，
+有到基座标定的是场景相机，未标定的相机不参与；没有或有多个候选时明确报错，要求在 `camera_roles` 里指定。
+`describe()['camera_roles']` 给出解析结果，StrangeLoop 真机后端的 `goal_camera` 留空时就跟随它。
+
 速度只在任务配置一处设置：`agent.move_options` 的 `speed`（rad/s，关节峰值速度）和
 `accel`（rad/s²），station 的所有运动都用它；`robot.limits.max_velocity` 是机器人上限，
 `speed` 超过它时 station 启动即报错。
+
+### 上线检查、热重载、开机自启、空闲收尾
+
+```bash
+# 只读，不动机器人：--task 用模拟设备构建配置（Drake 碰撞/IK、标定、接触模型）并探测 SAM3 与双目深度服务；
+# --url 检查运行中的工作站：令牌、能否运动/是否被 block、机械臂状态与力矩、每个相机出图。全部通过退出码为 0
+python -m robot_toolkit.cli station-check --task piper_agent --url http://127.0.0.1:8770
+# 改了任务配置后免重启生效（servo 进行中会拒绝；改错了直接报错，原配置不变）
+python -m robot_toolkit.cli station-reload --url http://127.0.0.1:8770
+```
+
+- 热重载生效的 `agent` 字段：容差、`joint_margin_rad`、`move_options`（速度/加速度）、超时、夹爪死区、
+  静止判定、`contact_calibration`/`contact_options`、`idle`；其余（设备、相机、标定、录像、`T_world_base` 等）
+  会列在 `needs_restart` 里，需要重启服务。
+- 开机自启/崩溃自动重启：`deploy/robot-station.service`（systemd 用户服务，文件头有安装命令，改其中三处路径/任务名）。
+  重启时 RealSense 可能还被上一个进程占着，相机启动会在 45 s 内自动重试，不用手动等。
+- 空闲收尾 `agent.idle`（`piper_agent` 默认 `{"after_s": 30}`）：30 s 没有任何运动/夹爪/伺服指令后，
+  若上次运动因接触被停下，沿原方向退回 2 cm；若夹爪被命令闭合却几乎闭死（≤ `empty_width_m`，默认 4 mm，
+  说明没夹住东西），张开夹爪。夹着物体、只读、被 block、伺服中都不动；每个空闲期只做一次，
+  有客户端调用在执行时让路。`relieve_contact` / `open_empty_gripper` 设为 false 可单独关闭，`{}` 整体关闭。
 
 ### 独立客户端、伺服与录像导出
 
@@ -295,6 +321,12 @@ python robot_toolkit/examples/stack_blocks.py --yes --station-url http://127.0.0
   超过“目标间隔 + `hold_timeout_s`”没有新目标就原地保持，客户端断开也不会继续动。伺服期间其他运动命令会被拒绝。
   `servo_target` 只返回关节、控制点位置、夹爪宽度、跟踪误差和状态。真机实测（关节 1 做 ±0.08 rad 正弦）：
   流 100 Hz（发送间隔 p99 10.5 ms），`servo_target` 中位 1.2 ms，关节跟踪误差 ≤ 7.4 mrad；位姿目标每次多一次 IK（中位 1.2 ms）。
+  `max_speed_rad_s` 不受规划运动的 `move_options.speed` 限制，上限是 `robot.limits.max_velocity`（piper_agent 为 3 rad/s），
+  客户端的控制环可以用到机器人允许的速度。`response='direct'`（须同时给 `max_accel_rad_s2`）让支持的机器人
+  （Piper：`move_js`）对每个命令立即跟随，只在本次会话有效，结束后恢复 `planned`。Piper X 0.05 rad 阶跃实测：
+  `planned` 为纯延迟 48–70 ms + 一阶时间常数 117–186 ms；`direct` 起动并不更快，且留下 17–38 mrad 稳态误差，默认仍用 `planned`。
+- `stereo_pair(camera)` 另返回 `frame`：左图的 `frame_number`、`age_s`（拍摄到回复的秒数，相机时钟无法换算到主机时为 None）
+  和 `received_age_s`（主机收到帧到回复）。用它把图像和拍摄时刻的关节状态配对；外部相机实测图像 50–65 ms 旧。
 - `video(seconds, camera, path)`：从持续录像导出最近一段为 MP4（每帧标注是几秒前），用于回看运动过程。
 
 ### Agent 技能：`skills/robot-station`
