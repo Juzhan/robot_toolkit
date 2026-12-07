@@ -394,3 +394,23 @@ Source evidence:
 Offline verification: `python -m pytest tests/test_external_tools.py -q` from the
 toolkit repository. Tests use synthetic arrays and a temporary loopback HTTP
 server, not a GPU model, external provider, camera or robot.
+## Sharing the services on the LAN (token-checked gateway)
+
+SAM3 (6767) and the stereo depth service (6790) listen on 127.0.0.1 only and have no
+authentication. Other robot hosts reach them through `agent/service_gateway.py`, which
+listens on the network, forwards a request only when it carries the station token
+(`Authorization: Bearer <token>`, the same token as the station) and only to the fixed
+loopback upstream of that port:
+
+```bash
+python -m robot_toolkit.agent.service_gateway --host 0.0.0.0 \
+    --route 16767=http://127.0.0.1:6767 --route 16790=http://127.0.0.1:6790
+```
+
+On another host, point the endpoints at the gateway (for example a task config's
+`agent.stereo_depth: {"wrist_camera": "http://<gpu host>:16790"}` or `Settings.sam3_url`)
+and make the station token available (`ROBOT_STATION_TOKEN` or
+`~/.config/robot_toolkit/station.token`): the tool client sends it to any non-loopback
+endpoint and never to a loopback one. Measured from this host through its LAN address:
+a 640x480 stereo pair in 0.18 s. Requests without the token get 401 and never reach the
+service. The gateway does not encrypt traffic; use it on a trusted network.

@@ -212,6 +212,29 @@ class SegmentationResult:
     provider: str = 'enpire_sam3_http'
 
 
+def _service_headers(endpoint: str) -> dict:
+    """Request headers for ``endpoint``. A service reached over the network goes through the
+    token-checked gateway (``agent/service_gateway.py``) and carries the station token
+    (``ROBOT_STATION_TOKEN`` or ``~/.config/robot_toolkit/station.token``); loopback ones do not."""
+    import ipaddress
+
+    headers = {'Content-Type': 'application/json'}
+    host = urlsplit(endpoint).hostname or ''
+    try:
+        loopback = host == 'localhost' or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        loopback = False
+    if not loopback:
+        token = os.environ.get('ROBOT_STATION_TOKEN', '').strip()
+        path = Path.home() / '.config' / 'robot_toolkit' / 'station.token'
+        if not token and path.is_file():
+            token = path.read_text().strip()
+        if not token:
+            raise ExternalToolError(f'{endpoint} is remote: set ROBOT_STATION_TOKEN or {path}')
+        headers['Authorization'] = f'Bearer {token}'
+    return headers
+
+
 class _HttpToolClient:
     """Shared explicit HTTP transport, without process or device ownership."""
 
@@ -223,7 +246,7 @@ class _HttpToolClient:
             raise ExternalToolError('tool is disabled or has no endpoint; configure it explicitly')
         body = None if payload is None else json.dumps(payload, allow_nan=False).encode('utf-8')
         request = Request(self.runtime.endpoint.rstrip('/') + path, data=body,
-                          headers={'Content-Type': 'application/json'},
+                          headers=_service_headers(self.runtime.endpoint),
                           method='GET' if payload is None else 'POST')
         opener = build_opener(ProxyHandler({}), _NoRedirect())
         try:
