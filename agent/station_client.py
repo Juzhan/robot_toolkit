@@ -199,15 +199,62 @@ class StationClient:
         """Planned move of the control point; receipt ``outcome``: completed/none/partial/unknown."""
         return self.call('station.move_pose', np.asarray(T_world_control, float), gripper=gripper)
 
-    def move_joints(self, joints, gripper: float | None = None) -> dict:
-        return self.call('station.move_joints', np.asarray(joints, float), gripper=gripper)
+    def move_joints(self, joints, gripper: float | None = None, *, speed=None, accel=None) -> dict:
+        """Joint target(s); ``speed``/``accel`` override the station profile for this move (a fast
+        move), up to the robot's limits."""
+        return self.call('station.move_joints', np.asarray(joints, float), gripper=gripper, speed=speed,
+                         accel=accel)
 
-    def gripper(self, opening: float) -> dict:
-        """Open (1.0) or close (0.0) in place; afterwards ``read()['gripper_width']`` is what it holds."""
-        return self.call('station.hold', gripper=float(opening))
+    def move_line(self, T_world_control, gripper: float | None = None, *, speed=None, accel=None) -> dict:
+        """Straight-line move of the control point (for the last centimetres in or out)."""
+        return self.call('station.move_line', np.asarray(T_world_control, float), gripper=gripper,
+                         speed=speed, accel=accel)
 
-    def home(self) -> dict:
-        return self.call('station.home', gripper=1.0)
+    def move_path(self, poses, gripper: float | None = None, *, speed=None, accel=None) -> dict:
+        """Straight segments through control poses, in one motion."""
+        return self.call('station.move_path', [np.asarray(pose, float) for pose in poses], gripper=gripper,
+                         speed=speed, accel=accel)
+
+    def nudge(self, delta_m=(0.0, 0.0, 0.0), rotate_rad=(0.0, 0.0, 0.0), *, frame: str = 'world',
+              gripper=None, speed=None, accel=None) -> dict:
+        """Shift the control point from where it is, in a straight line (``frame``: world or tool)."""
+        return self.call('station.nudge', np.asarray(delta_m, float), np.asarray(rotate_rad, float), frame=frame,
+                         gripper=gripper, speed=speed, accel=accel)
+
+    def gripper(self, opening: float, *, wait: bool = True) -> dict:
+        """Open (1.0) or close (0.0) in place; afterwards ``read()['gripper_width']`` is what it holds.
+        ``wait=False`` sends it and returns at once (a fast gripper command)."""
+        return self.call('station.hold', gripper=float(opening), wait=wait)
+
+    def home(self, *, speed=None, accel=None) -> dict:
+        return self.call('station.home', gripper=1.0, speed=speed, accel=accel)
+
+    def reachable(self, targets, *, line: bool = False, start=None) -> list[dict]:
+        """Check several control poses at once (nothing moves): ``ok``, ``why``, ``joints``,
+        ``limit_margin_rad``. ``start``: joints, ``'queue'`` (where queued actions end) or now."""
+        start = start if start is None or isinstance(start, str) else np.asarray(start, float)
+        return self.call('station.reachable', [np.asarray(target, float) for target in targets], line=line,
+                         start=start)
+
+    # ----------------------------------------------------------------- pipeline
+    def queue(self, actions, *, replace_from: int | None = None) -> dict:
+        """Queue one action ``{"name", "steps": [...]}`` or a list; returns at once with their ids.
+
+        Steps: ``move_pose``/``move_line`` (``pose``), ``move_path`` (``poses``), ``move_joints``
+        (``joints``), ``nudge`` (``delta_m``, ``rotate_rad``, ``frame``), ``gripper`` (``opening``,
+        ``wait``), ``home``, ``wait`` (``seconds``); moves take ``gripper``, ``speed``, ``accel``."""
+        return self.call('station.actions_queue', actions, replace_from=replace_from)
+
+    def events(self, since: int = 0, timeout: float = 0.0) -> dict:
+        """Action reports after event ``since``; waits up to ``timeout`` s for the next one."""
+        return self.call('station.actions_events', since=since, timeout=timeout)
+
+    def queue_status(self) -> dict:
+        return self.call('station.actions_status')
+
+    def flush(self) -> dict:
+        """Drop the waiting actions; the running one finishes."""
+        return self.call('station.actions_flush')
 
     def stop(self) -> dict:
         return self.call('station.stop')
