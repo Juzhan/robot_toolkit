@@ -211,6 +211,11 @@ class Station:
             self.robot.connect()
             if self.gripper is not None:
                 self.gripper.connect()
+                # Robotiq only refreshes its measured width inside move()/wait(); a strict
+                # read between commands needs the background poll to stay fresh.
+                starter = getattr(self.gripper, 'start_polling', None)
+                if callable(starter):
+                    starter()
         else:
             try:
                 self.robot.connect_read_only()
@@ -1136,6 +1141,11 @@ class Station:
         if (joints is None) == (T_world_control is None):
             raise Rejected('give joints or T_world_control')
         if joints is None:
+            inner = getattr(self.robot, 'inner', self.robot)
+            if not getattr(inner, 'ik_while_streaming', True):
+                raise Rejected(
+                    'this backend cannot solve IK while servo is streaming: the controller '
+                    'call blocks for minutes. Solve the pose first (station.solve) and send joints')
             joints = self.solve(_matrix(T_world_control, 'target'), seed=session.target)
         joints = np.asarray(joints, float).ravel()
         try:

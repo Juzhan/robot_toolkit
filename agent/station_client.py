@@ -180,6 +180,13 @@ class StationClient:
         return {**clip, 'mp4': data}
 
     def solve(self, T_world_control, seed=None) -> np.ndarray:
+        """Controller IK for a control pose (read-only, no motion).
+
+        Solve pose targets *before* ``servo_start``: a UR controller cannot run its IK
+        script while the servo stream is active and blocks for minutes instead, so
+        ``servo_target(T_world_control=...)`` is refused there.  Feed the result back as
+        ``servo_target(joints=...)``.
+        """
         return np.asarray(self.call('station.solve', np.asarray(T_world_control, float),
                                     seed=None if seed is None else np.asarray(seed, float)), float)
 

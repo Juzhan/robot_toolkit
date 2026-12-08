@@ -125,8 +125,14 @@ def build_gripper(kind: str = 'mock', spec: GripperSpec | None = None,
     if kind in ('robotiq', 'robotiq_2f85'):
         if 'max_width_m' not in options:
             options['max_width_m'] = spec.max_width
+        robot = options.pop('robot', None)
         config = RobotiqConfig(**{key: value for key, value in options.items()
                                   if key in RobotiqConfig.__dataclass_fields__})
+        if not config.ip:
+            # URCap / URScript / tool_modbus all open a TCP socket on the controller,
+            # so reuse the arm address instead of making every task config repeat it.
+            inner = getattr(robot, 'inner', robot)
+            config.ip = str(getattr(getattr(inner, 'config', None), 'ip', '') or '')
         return RobotiqGripper(config)
     if kind in ('agx', 'agx_gripper', 'piper', 'piper_gripper'):
         robot = options.pop('robot', None)

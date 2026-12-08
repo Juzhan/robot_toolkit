@@ -29,7 +29,7 @@ def client():
 
 
 def test_the_file_needs_no_robot_toolkit_import():
-    text = SOURCE.read_text()
+    text = SOURCE.read_text(encoding='utf-8')
     assert not [line for line in text.splitlines()
                 if line.startswith(('import ', 'from ')) and 'robot_toolkit' in line]
 

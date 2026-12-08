@@ -373,6 +373,48 @@ Find-NetRoute -RemoteIPAddress 192.168.1.50   # InterfaceAlias 必须是物理�
 ping 192.168.1.50
 ```
 
+### 启动 station 服务
+
+机械臂、夹爪 URCap 和相机都就绪后，把工作站暴露成 HTTP 服务：
+
+```powershell
+cd D:\ws\robot          # 仓库的父目录
+
+# 只读：能读状态、拍照，运动请求一律拒绝
+python -m robot_toolkit.agent.remote serve ur5e_agent
+
+# 允许运动；--host 0.0.0.0 才接受其他机器的连接
+python -m robot_toolkit.agent.remote serve ur5e_agent --execute --host 0.0.0.0 --port 8770
+
+# 不接硬件，先验证配置、令牌和端口
+python -m robot_toolkit.agent.remote serve ur5e_agent --mock --execute
+```
+
+- 默认只监听 `127.0.0.1:8770`。
+- 令牌首次启动生成到 `%USERPROFILE%\.config\robot_toolkit\station.token`，
+  或用环境变量 `ROBOT_STATION_TOKEN` 指定。
+- `Station.open()` 会连接机械臂（`--execute` 时加载 RTDE control 脚本）、Robotiq
+  夹爪（63352）并打开全部相机；相机没插会等 8 秒后报
+  `cameras did not deliver frames`。
+- 运动要求示教器速度标度大于 0，否则适配器直接拒绝。
+
+另开一个终端检查（只读，不动机器人）：
+
+```powershell
+python -m robot_toolkit.cli station-check --url http://127.0.0.1:8770
+```
+
+客户端用法不变：
+
+```python
+from robot_toolkit.agent import RemoteStation
+station = RemoteStation('http://192.168.1.100:8770').open(execute=True)
+print(station.read().q)
+```
+
+`station.home()` 使用任务配置的 `agent.home_joints_rad`；`ur5e_agent.json` 已填成与
+`robot.options.home_joints` 相同的关节角。
+
 ### 踩过的坑
 
 - **`speed_scaling = 0`**：示教器速度滑块在 0% 时控制器照样接受 `moveJ`/`servoJ`，
@@ -380,3 +422,21 @@ ping 192.168.1.50
   速度标度，为 0 时抛 `RobotUnavailable`；读不到不影响发送。
 - **相机没插**：`Station.open()` 会等满 8 秒后抛 `cameras did not deliver frames`，
   只验证机械臂时不要走 agent 服务。
+- **`station.solve` 对所有位姿都报无解**：控制器 IK 连"当前位姿本身"都返回空，通常是
+  RTDE control 连接上的 TCP 偏移被重置了（机器人重启、示教器切换程序，或别的客户端
+  调过 `setTcp`）。重启 station 服务即可恢复——启动时会重新下发
+  `robot.options.tcp_offset`。`UrRtdeRobot.inverse_kinematics` 会把控制器异常吞成空列表，
+  所以现场只看到"无解"。
+- **机械臂一动不动、脚本却正常结束**：先查 RTDE 状态位和速度标度——
+
+  ```python
+  from rtde_receive import RTDEReceiveInterface
+  r = RTDEReceiveInterface("192.168.1.50", 125.0)
+  bits = r.getRobotStatus()
+  print("program_running:", bool(bits & 0b10), " speed_scaling:", r.getSpeedScaling())
+  ```
+
+  `program_running=False` 说明 RTDE 控制脚本已经停了（示教器按了停止、切到示教/拖动
+  模式，或示教器断开），此时 `servoJ`/`moveJ` 被接受但机器人不动，`getInverseKinematics`
+  也全返回空。重启 station 服务会重新上传脚本；`speed_scaling=0` 时把示教器速度滑块
+  拉起来。

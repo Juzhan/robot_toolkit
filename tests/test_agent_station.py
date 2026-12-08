@@ -307,6 +307,20 @@ def test_servo_follows_the_newest_target_at_a_capped_speed_and_holds_without_tar
     station.close()
 
 
+def test_servo_refuses_pose_targets_when_the_backend_cannot_solve_mid_stream():
+    """UR CB3 blocks a getInverseKinematics issued mid-stream for ~300 s; refuse instead."""
+    station = _station()
+    inner = getattr(station.robot, 'inner', station.robot)
+    inner.ik_while_streaming = False
+    station.servo_start(rate_hz=50.0, max_speed_rad_s=0.5)
+    try:
+        with pytest.raises(Rejected, match='cannot solve IK while servo is streaming'):
+            station.servo_target(T_world_control=station.read().T_world_control)
+    finally:
+        station.servo_stop()
+    station.close()
+
+
 def test_servo_speed_may_exceed_the_move_profile_up_to_the_robot_limit():
     from types import SimpleNamespace
 

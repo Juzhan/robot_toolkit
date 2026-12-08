@@ -399,7 +399,14 @@ class CollisionGuard(JointPathGuard):
 
         def resolve(value, default):
             value = Path(value) if value else package / default
-            return value if value.is_absolute() or value.exists() else base / value
+            if value.is_absolute():
+                return value
+            # The same config is loaded from the workspace root (served station) and from
+            # the package directory (tests), so try both before giving up.
+            for candidate in (value, base / value, package.parent / value, package / value):
+                if candidate.exists():
+                    return candidate
+            return base / value
 
         attached = {link: list(items) for link, items in (attached or {}).items()}
         for box in config.get('attached', []):   # e.g. a tool or bracket, in the link frame

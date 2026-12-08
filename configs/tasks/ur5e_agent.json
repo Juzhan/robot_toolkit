@@ -22,7 +22,20 @@
     },
     "limits": {
       "max_velocity": 0.5,
-      "max_step_rad": 0.2
+      "max_step_rad": 0.2,
+      "obstacles": {
+        "note": "Spheres fitted from the UR5 collision meshes (assets/ur5_assets, rooted at base_link_inertia so RTDE joints line up); the table is the base plane at z=0. base/shoulder/upper_arm are excluded from the table check: the shoulder is fixed at 0.089 m and the upper arm swings around it, so neither can reach the desk (their sphere hull is conservative). Self-collision is off: classifying 800+ sphere pairs over 2000 poses costs minutes at startup.",
+        "backend": "spheres",
+        "urdf": "robot_toolkit/assets/ur5_assets/generated/ur5.urdf",
+        "spheres": "robot_toolkit/assets/ur5_assets/ur5_spheres.json",
+        "padding_m": 0.01,
+        "margin_m": 0.02,
+        "ignore_links": ["base_link", "base_link_inertia", "base", "shoulder_link", "upper_arm_link"],
+        "obstacles": [
+          {"type": "plane", "name": "table", "point": [0, 0, 0.0], "normal": [0, 0, 1],
+           "ignore_links": ["base_link", "base_link_inertia", "base"]}
+        ]
+      }
     },
     "safety": true
   },
@@ -60,6 +73,8 @@
     "move_timeout_s": 20.0,
     "move_options": {"speed": 0.4, "accel": 0.8},
     "control_frequency_hz": 1.0,
-    "max_episode_steps": 200
+    "max_episode_steps": 200,
+    "home_joints_rad": [ 0.62265092, -2.11785824,  1.67512894, -1.36295063, -1.5860594 ,
+       -0.17799789]
   }
 }

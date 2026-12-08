@@ -42,6 +42,11 @@ class UrRtdeConfig:
 
 
 class UrRtdeRobot(RobotBackend):
+    # The controller serialises RTDE script calls behind ``servoJ``: on CB3 a
+    # getInverseKinematics issued mid-stream blocked for the 300 s script timeout
+    # and returned nothing (measured 301 s).  Solve poses before starting the stream.
+    ik_while_streaming = False
+
     def __init__(self, config: UrRtdeConfig | None = None, spec: RobotSpec | None = None,
                  mock: bool | None = None):
         spec = spec or RobotSpec.ur5e()
@@ -183,6 +188,19 @@ class UrRtdeRobot(RobotBackend):
             raise RobotUnavailable(
                 f'示教器速度标度为 0（speed_scaling={scaling:g}）：控制器会接受指令但机器人不动，'
                 '请把示教器速度滑块调高后再发送运动指令')
+
+    @property
+    def stream_limits(self):
+        """Windows timer granularity trips the default 40 ms send gap on its own.
+
+        A 100 Hz stream from CPython on Windows is scheduled in ~15.6 ms slices, and an
+        IK solve or garbage-collection pause on the serving process adds to it, so the
+        gap between servoJ commands occasionally exceeds the generic limit.
+        """
+        from ..control.stream import StreamLimits
+        if platform.system() == 'Windows':
+            return StreamLimits(max_servo_gap_s=0.12, stale_state_s=0.2)
+        return StreamLimits()
 
     # ------------------------------------------------------ realtime period
     def init_period(self):
