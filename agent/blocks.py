@@ -17,6 +17,7 @@ The command line is ``examples/stack_blocks.py``.
 from __future__ import annotations
 
 import logging
+import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -90,7 +91,8 @@ class Settings:
     release_gap_m: float = 0.002
     max_xy_m: float = 0.03
     gap_range_m: tuple = (-0.01, 0.03)
-    sam3_url: str = 'http://127.0.0.1:6767'
+    # Module-level default so ``Settings.sam3_url`` stays readable as a class attribute.
+    sam3_url: str = os.environ.get('ROBOT_SAM3_URL', 'http://127.0.0.1:6767')
     floor_z: float = TABLE_Z_M + 0.005
     motion_s: float = 0.0
     segment: Segmenter | None = field(default=None, repr=False)

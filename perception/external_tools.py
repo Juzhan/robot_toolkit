@@ -225,12 +225,14 @@ def _service_headers(endpoint: str) -> dict:
     except ValueError:
         loopback = False
     if not loopback:
-        token = os.environ.get('ROBOT_STATION_TOKEN', '').strip()
+        token = (os.environ.get('ROBOT_TOOL_TOKEN', '').strip()
+                 or os.environ.get('ROBOT_STATION_TOKEN', '').strip())
         path = Path.home() / '.config' / 'robot_toolkit' / 'station.token'
         if not token and path.is_file():
             token = path.read_text().strip()
         if not token:
-            raise ExternalToolError(f'{endpoint} is remote: set ROBOT_STATION_TOKEN or {path}')
+            raise ExternalToolError(
+                f'{endpoint} is remote: set ROBOT_TOOL_TOKEN / ROBOT_STATION_TOKEN or {path}')
         headers['Authorization'] = f'Bearer {token}'
     return headers
 

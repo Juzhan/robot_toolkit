@@ -56,9 +56,9 @@
   "collect": {
     "cameras": [
       {"kind": "realsense", "name": "wrist_camera", "width": 640, "height": 480,
-       "fps": 30, "depth": true, "serial": "846112070112"},
+       "fps": 30, "depth": false, "infrared": true, "serial": "846112070112"},
       {"kind": "realsense", "name": "external_camera", "width": 640, "height": 480,
-       "fps": 30, "depth": true, "serial": "342522071753"}
+       "fps": 30, "depth": false, "infrared": true, "serial": "342522071753"}
     ]
   },
   "agent": {
@@ -68,6 +68,10 @@
     "T_tcp_control": [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]],
     "rotation_radius_m": 0.15,
     "calibration_paths": ["robot_toolkit/configs/calibration/ur5e_collect_cameras.json"],
+    "stereo_depth": {
+      "wrist_camera": "http://10.76.7.228:16790",
+      "external_camera": "http://10.76.7.228:16790"
+    },
     "position_tolerance_m": 0.01,
     "rotation_tolerance_rad": 0.05,
     "move_timeout_s": 20.0,
