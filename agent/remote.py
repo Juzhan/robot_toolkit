@@ -63,6 +63,7 @@ def build_server(station: Station, token: str) -> RpcServer:
         raise ValueError('a station server needs a token')
     server = RpcServer(token=token)
     motion = {'move_pose': station.move_pose, 'move_joints': station.move_joints,
+              'move_line': station.move_line, 'move_path': station.move_path, 'nudge': station.nudge,
               'hold': station.hold, 'home': station.home, 'clear_block': station.clear_block,
               'preview_pose': station.preview_pose, 'prepare': station.prepare,
               'freedrive': station.freedrive, 'servo_start': station.servo_start,
@@ -90,10 +91,28 @@ def build_server(station: Station, token: str) -> RpcServer:
             **(clip := station.look_back_video(seconds, camera)),
             'mp4': np.frombuffer(clip['mp4'], np.uint8)},
     }
+    reads['reachable'] = station.reachable
     for name, handler in reads.items():
         server.register('station.' + name, handler, readonly=name != 'stop', unlocked=True)
+    _register_actions(server, station)
     _register_block_task(server, station)
     return server
+
+
+def _register_actions(server: RpcServer, station: Station) -> None:
+    """``station.actions_*``: the pipelined action queue (agent/actions.py), when executing.
+
+    They run beside a call in progress (unlocked): queueing never waits for a motion, and the
+    queue's worker takes the server lock for each step, so it is serialized with direct calls."""
+    if station.actions is None:
+        return
+    station.actions.lock = server._lock
+    calls = {'queue': station.actions.queue, 'status': station.actions.status,
+             'events': station.actions.events, 'flush': station.actions.flush,
+             'stop': station.actions.stop, 'planned_end': station.actions.planned_end}
+    for name, handler in calls.items():
+        server.register('station.actions_' + name, handler, readonly=name in ('status', 'events', 'planned_end'),
+                        unlocked=True)
 
 
 def _register_block_task(server: RpcServer, station: Station) -> None:
@@ -390,8 +409,41 @@ class RemoteStation:
     def check_joint_path(self, path) -> dict:
         return self._call('check_joint_path', [np.asarray(joints, float) for joints in path])
 
-    def move_pose(self, T_world_control, gripper: float | None = None) -> Receipt:
-        return self._receipt(self._call('move_pose', np.asarray(T_world_control, float), gripper=gripper))
+    def move_pose(self, T_world_control, gripper: float | None = None, *, speed=None, accel=None) -> Receipt:
+        return self._receipt(self._call('move_pose', np.asarray(T_world_control, float), gripper=gripper,
+                                        speed=speed, accel=accel))
+
+    def move_line(self, T_world_control, gripper: float | None = None, *, speed=None, accel=None) -> Receipt:
+        return self._receipt(self._call('move_line', np.asarray(T_world_control, float), gripper=gripper,
+                                        speed=speed, accel=accel))
+
+    def move_path(self, poses, gripper: float | None = None, *, speed=None, accel=None) -> Receipt:
+        return self._receipt(self._call('move_path', [np.asarray(pose, float) for pose in poses],
+                                        gripper=gripper, speed=speed, accel=accel))
+
+    def nudge(self, delta_m=(0.0, 0.0, 0.0), rotate_rad=(0.0, 0.0, 0.0), *, frame='world', gripper=None,
+              speed=None, accel=None) -> Receipt:
+        return self._receipt(self._call('nudge', np.asarray(delta_m, float), np.asarray(rotate_rad, float),
+                                        frame=frame, gripper=gripper, speed=speed, accel=accel))
+
+    def reachable(self, targets, *, line: bool = False, start=None) -> list[dict]:
+        start = start if start is None or isinstance(start, str) else np.asarray(start, float)
+        return self._call('reachable', [np.asarray(target, float) for target in targets], line=line, start=start)
+
+    def actions_queue(self, actions, *, replace_from: int | None = None) -> dict:
+        return self._call('actions_queue', actions, replace_from=replace_from)
+
+    def actions_events(self, since: int = 0, timeout: float = 0.0) -> dict:
+        return self._call('actions_events', since=since, timeout=timeout)
+
+    def actions_status(self) -> dict:
+        return self._call('actions_status')
+
+    def actions_flush(self) -> dict:
+        return self._call('actions_flush')
+
+    def actions_stop(self) -> dict:
+        return self._call('actions_stop')
 
     def servo_start(self, rate_hz: float = 100.0, max_speed_rad_s: float | None = None,
                     hold_timeout_s: float = 0.2, response: str = 'planned',
@@ -412,11 +464,12 @@ class RemoteStation:
         """Apply the edited task config's live-changeable ``agent`` options."""
         return self._call('reload_options')
 
-    def move_joints(self, joints, gripper: float | None = None) -> Receipt:
-        return self._receipt(self._call('move_joints', np.asarray(joints, float), gripper=gripper))
+    def move_joints(self, joints, gripper: float | None = None, *, speed=None, accel=None) -> Receipt:
+        return self._receipt(self._call('move_joints', np.asarray(joints, float), gripper=gripper,
+                                        speed=speed, accel=accel))
 
-    def hold(self, gripper: float | None = None) -> Receipt:
-        return self._receipt(self._call('hold', gripper=gripper))
+    def hold(self, gripper: float | None = None, *, wait: bool = True) -> Receipt:
+        return self._receipt(self._call('hold', gripper=gripper, wait=wait))
 
     def home(self, gripper: float | None = None) -> Receipt:
         return self._receipt(self._call('home', gripper=gripper))

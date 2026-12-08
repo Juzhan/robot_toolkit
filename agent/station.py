@@ -139,7 +139,9 @@ class Station:
         self.last_stillness = None
         self._prepared = False
         self._abort = threading.Event()
+        self._streaming = False
         self._servo = None
+        self.actions = None                  # ActionQueue on an executing station (open)
         self.last_command_at = time.monotonic()   # motion, gripper or servo; see _settle_idle
         self.task_source = None              # the task config file, when built by from_task
         self._set_tunables(self._tunables(self.options))
@@ -231,6 +233,10 @@ class Station:
                 self.recorder = Recorder(self._recording_sample, self._recording_options)
                 self.recorder.start()
         self.execute = bool(execute)
+        if self.execute:
+            from .actions import ActionQueue
+
+            self.actions = ActionQueue(self)
         return self
 
     def _recording_sample(self):
@@ -266,6 +272,9 @@ class Station:
 
     def close(self) -> None:
         errors = []
+        if self.actions is not None:
+            self.actions.close()
+            self.actions = None
         if self.recorder is not None:
             self.recorder.stop()
             self.recorder = None
@@ -592,6 +601,9 @@ class Station:
             self.servo_stop()
         if self._servo is not None and self._servo.active:
             raise Rejected('a servo session is streaming targets; call servo_stop first')
+        if (self.actions is not None and self.actions.busy
+                and threading.current_thread() is not self.actions.worker):
+            raise Rejected('queued actions are running; wait for their reports, actions_flush or stop first')
         if self.blocked is not None:
             return self._receipt(False, 'none', 'operator_recovery_required', stop=self.stationary(),
                                  operator=True, blocked_reason=self.blocked)
@@ -621,14 +633,18 @@ class Station:
             diagnostics['stillness'] = self.last_stillness
         return Receipt(accepted, outcome, stop, operator, reason, state, diagnostics)
 
-    def _line(self, T_world_control, state: StationState) -> np.ndarray:
-        """IK samples along the straight line, so the goal stays on the current IK branch."""
+    def _line(self, T_world_control, state: StationState, start=None, seed=None) -> np.ndarray:
+        """IK samples along the straight line, so the goal stays on the current IK branch.
+
+        The line starts at ``start``/``seed`` (a control pose and its joints) when given, else at
+        ``state``: a Cartesian path chains its segments this way."""
+        self._check_ik_available()
         T = _matrix(T_world_control, 'target')
-        start = state.T_world_control
+        start = state.T_world_control if start is None else _matrix(start, 'start')
         dp, angle = pose_error(matrix_to_pose(start), matrix_to_pose(T))
         samples = max(1, int(np.ceil(max(dp / _LINE_SAMPLE_M, angle / _LINE_SAMPLE_RAD))))
         turn = matrix_to_rotvec(T[:3, :3] @ start[:3, :3].T)
-        joints = np.asarray(state.q, float)
+        joints = np.asarray(state.q if seed is None else seed, float)
         waypoints = []
         for index in range(1, samples + 1):
             s = index / samples
@@ -645,20 +661,42 @@ class Station:
             waypoints.append(solved)
         return np.stack(waypoints)
 
-    def _plan(self, q, waypoints) -> np.ndarray:
-        """Samples every ``_DT`` from ``q`` through ``waypoints`` at the station profile.
+    def _profile(self, speed=None, accel=None) -> tuple[float, float]:
+        """The joint speed and acceleration of one command: the station profile unless given.
+
+        A command may ask for more than the profile (a fast move), up to the robot's
+        ``limits.max_velocity`` and the profile's acceleration scaled by the same ratio."""
+        guard = getattr(self.robot, 'guard', None)
+        top = self.speed if guard is None else float(np.min(guard.limits.max_velocity))
+        values = []
+        for name, value, default, ceiling in (('speed', speed, self.speed, top),
+                                              ('accel', accel, self.accel, self.accel * top / self.speed)):
+            if value is None:
+                values.append(default)
+                continue
+            value = float(value)
+            if not np.isfinite(value) or value <= 0:
+                raise Rejected(f'{name} must be positive')
+            if value > ceiling + 1e-9:
+                raise Rejected(f'{name} {value:g} exceeds this robot\'s limit {ceiling:g}')
+            values.append(value)
+        return values[0], values[1]
+
+    def _plan(self, q, waypoints, profile=None, straight=False) -> np.ndarray:
+        """Samples every ``_DT`` from ``q`` through ``waypoints`` at ``profile`` (speed, accel).
 
         One target with obstacles configured is planned around them (Drake trajectory
-        optimization for a Drake collision guard, else RRT-Connect); a given path is
-        followed as is (a spline through it) and only checked.
+        optimization for a Drake collision guard, else RRT-Connect); a given path, or a
+        ``straight`` one, is followed as is (a spline through it) and only checked.
         """
         from ..control.drake_planner import make_joint_planner
         from ..control.joint_planner import PlanningFailed
         from ..control.trajectory import TrajectoryLimits, retime
 
-        limits = TrajectoryLimits(velocity=self.speed, acceleration=self.accel)
+        speed, accel = profile or (self.speed, self.accel)
+        limits = TrajectoryLimits(velocity=speed, acceleration=accel)
         collision = getattr(self.robot, 'collision', None)
-        if collision is not None and len(waypoints) == 1:
+        if collision is not None and len(waypoints) == 1 and not straight:
             bounds = self.joint_limits()
             planner = make_joint_planner(collision, bounds['lower'], bounds['upper'],
                                          limits=limits, dt=_DT)
@@ -668,8 +706,9 @@ class Station:
                 raise Rejected(f'no collision-free path: {exc}') from exc
         return retime(np.vstack([q, waypoints]), _DT, limits)
 
-    def _run(self, waypoints, state: StationState, gripper, target_pose=None) -> Receipt:
-        """The one motion path: plan/time with the station profile, check, stream."""
+    def _run(self, waypoints, state: StationState, gripper, target_pose=None, *, speed=None, accel=None,
+             straight=False, gripper_wait=True) -> Receipt:
+        """The one motion path: plan/time with the station profile (or the command's), check, stream."""
         self.last_command_at = time.monotonic()
         waypoints = np.asarray(waypoints, float)
         if waypoints.size % state.q.size or not np.all(np.isfinite(waypoints)):
@@ -691,8 +730,9 @@ class Station:
             goal = goal_position()
             if goal is not None:
                 self._check_contact_block(here, goal)
+        profile = self._profile(speed, accel)
         start = self._limited_start(state.q)
-        path = self._plan(start, waypoints) if len(waypoints) else start[None]
+        path = self._plan(start, waypoints, profile, straight) if len(waypoints) else start[None]
         if len(path) > 1:
             self.check_joint_path(path)
         self._prepare()
@@ -735,7 +775,7 @@ class Station:
                                      stop=stop, **diagnostics)
         if gripper is not None:
             try:
-                diagnostics['gripper'] = self._command_gripper(float(gripper))
+                diagnostics['gripper'] = self._command_gripper(float(gripper), wait=gripper_wait)
             except Exception as exc:
                 return self._receipt(False, 'unknown', 'gripper_failed', stop=self.stationary(),
                                      gripper_error=f'{type(exc).__name__}: {exc}', **diagnostics)
@@ -852,6 +892,7 @@ class Station:
         now = time.monotonic() if now is None else now
         if (not settings or not self.execute or self.blocked is not None
                 or (self._servo is not None and self._servo.active)
+                or (self.actions is not None and self.actions.busy)
                 or now - self.last_command_at < float(settings.get('after_s', 30.0))):
             return []
         actions = []
@@ -922,13 +963,17 @@ class Station:
         from ..control.trajectory import run_trajectory
 
         self._abort.clear()
-        return run_trajectory(self.robot, path, _DT, wait=True, abort_event=self._abort,
-                              start_tolerance=0.02 + start_offset,
-                              tolerance=self.options.joint_tolerance_rad,
-                              timeout=len(path) * _DT + self.options.move_timeout_s,
-                              stream_limits=getattr(self.robot, 'stream_limits', None)).as_dict()
+        self._streaming = True
+        try:
+            return run_trajectory(self.robot, path, _DT, wait=True, abort_event=self._abort,
+                                  start_tolerance=0.02 + start_offset,
+                                  tolerance=self.options.joint_tolerance_rad,
+                                  timeout=len(path) * _DT + self.options.move_timeout_s,
+                                  stream_limits=getattr(self.robot, 'stream_limits', None)).as_dict()
+        finally:
+            self._streaming = False
 
-    def _command_gripper(self, opening) -> dict:
+    def _command_gripper(self, opening, wait: bool = True) -> dict:
         if self.gripper is None:
             return {'status': 'no_gripper'}
         previous = self.gripper_command
@@ -937,6 +982,10 @@ class Station:
             return {'status': 'unchanged', 'opening': opening}
         width = self._width(opening)
         # Closing on an object stops short of the target; the reading reports what happened.
+        if not wait:
+            # A fast command: sent, not waited for; the next reading shows where it got to.
+            self.gripper.move(width, wait=False)
+            return {'status': 'sent', 'opening': opening, 'target_width_m': width}
         reached = self.gripper.move(width, wait=True, timeout=self.options.gripper_timeout_s)
         return {'status': 'commanded', 'opening': opening, 'target_width_m': width,
                 'target_reached': bool(reached), 'width_m': float(self.gripper.state().width)}
@@ -991,7 +1040,20 @@ class Station:
         tcp = pose_to_matrix(np.asarray(self.robot.forward_kinematics(joints), float))
         return self.T_world_base @ tcp @ self.T_tcp_control
 
+    def _check_ik_available(self) -> None:
+        """Refuse controller IK while a stream runs on a backend that cannot serve both.
+
+        Unlocked reads (``solve``, ``reachable``) run beside a motion or the action queue; on a
+        UR CB3 their IK call would block for the ~300 s script timeout instead of answering."""
+        inner = getattr(self.robot, 'inner', self.robot)
+        if getattr(inner, 'ik_while_streaming', True):
+            return
+        if self._streaming or (self._servo is not None and self._servo.active):
+            raise Rejected('this backend cannot solve IK while the arm is streaming a motion: '
+                           'retry after the motion (or queued action) ends')
+
     def solve(self, T_world_control, seed=None) -> np.ndarray:
+        self._check_ik_available()
         joints = self.robot.inverse_kinematics(self._tcp_from_control(_matrix(T_world_control, 'target')),
                                               seed=seed)
         if joints is None or len(joints) != self.robot.spec.dof:
@@ -1047,29 +1109,121 @@ class Station:
                         raise Rejected(str(exc)) from exc
         return {'samples': len(path)}
 
-    def move_joints(self, joints, gripper: float | None = None) -> Receipt:
+    def move_joints(self, joints, gripper: float | None = None, *, speed: float | None = None,
+                    accel: float | None = None) -> Receipt:
         """Move through one joint target or a sequence of them, timed by the station profile.
 
         A planned path (any constraints, e.g. a straight tool line) arrives here as joints.
+        ``speed``/``accel`` (rad/s, rad/s^2) time this command instead of the profile (see
+        ``_profile``); every other check is the same.
         """
         refusal = self._admit()
         if refusal is not None:
             return refusal
-        return self._run(joints, self.read(), gripper)
+        return self._run(joints, self.read(), gripper, speed=speed, accel=accel)
 
-    def move_pose(self, T_world_control, gripper: float | None = None) -> Receipt:
+    def move_pose(self, T_world_control, gripper: float | None = None, *, speed: float | None = None,
+                  accel: float | None = None) -> Receipt:
         """Joint move to the IK goal; path shape (lines, constraints) belongs to the planner."""
         refusal = self._admit()
         if refusal is not None:
             return refusal
         state = self.read()
         target = _matrix(T_world_control, 'target')
-        return self._run(self._line(target, state)[-1:], state, gripper, target_pose=target)
+        return self._run(self._line(target, state)[-1:], state, gripper, target_pose=target,
+                         speed=speed, accel=accel)
 
-    def hold(self, gripper: float | None = None) -> Receipt:
-        return self.move_joints([], gripper)
+    def move_line(self, T_world_control, gripper: float | None = None, *, speed: float | None = None,
+                  accel: float | None = None) -> Receipt:
+        """The control point moves along the straight line to the target (orientation slerped).
 
-    def home(self, gripper: float | None = None) -> Receipt:
+        For the last centimetres in and out of a grasp or an insertion, where a joint-space
+        move would sweep sideways. The joints follow IK samples every 1 cm / 0.05 rad on one
+        branch; the path is checked, not planned around obstacles."""
+        return self.move_path([T_world_control], gripper, speed=speed, accel=accel)
+
+    def move_path(self, poses, gripper: float | None = None, *, speed: float | None = None,
+                  accel: float | None = None) -> Receipt:
+        """Straight segments through control poses in order (``move_line`` chained), one motion."""
+        refusal = self._admit()
+        if refusal is not None:
+            return refusal
+        poses = [_matrix(pose, 'path pose') for pose in poses]
+        if not poses:
+            raise Rejected('a path needs at least one pose')
+        state = self.read()
+        waypoints, start, seed = [], state.T_world_control, state.q
+        for pose in poses:
+            segment = self._line(pose, state, start=start, seed=seed)
+            waypoints.extend(segment)
+            start, seed = pose, segment[-1]
+        return self._run(np.stack(waypoints), state, gripper, target_pose=poses[-1], speed=speed,
+                         accel=accel, straight=True)
+
+    def nudge(self, delta_m=(0.0, 0.0, 0.0), rotate_rad=(0.0, 0.0, 0.0), *, frame: str = 'world',
+              gripper: float | None = None, speed: float | None = None, accel: float | None = None) -> Receipt:
+        """Shift the control point from where it is now, in a straight line.
+
+        ``delta_m`` is a translation and ``rotate_rad`` an axis-angle rotation about the control
+        point, both in ``frame``: ``world`` or ``tool`` (the control frame's own axes)."""
+        delta = np.asarray(delta_m, float).ravel()
+        rotate = np.asarray(rotate_rad, float).ravel()
+        if delta.shape != (3,) or rotate.shape != (3,) or not np.all(np.isfinite(np.r_[delta, rotate])):
+            raise Rejected('nudge needs three finite translation and three rotation values')
+        if frame not in ('world', 'tool'):
+            raise Rejected("nudge frame must be 'world' or 'tool'")
+        current = np.asarray(self.read().T_world_control, float)
+        target = current.copy()
+        axes = current[:3, :3] if frame == 'tool' else np.eye(3)
+        target[:3, 3] = current[:3, 3] + axes @ delta
+        target[:3, :3] = rotvec_to_matrix(axes @ rotate) @ current[:3, :3]
+        return self.move_line(target, gripper, speed=speed, accel=accel)
+
+    def hold(self, gripper: float | None = None, *, wait: bool = True) -> Receipt:
+        """Gripper in place; ``wait=False`` sends the command and returns without waiting for it."""
+        refusal = self._admit()
+        if refusal is not None:
+            return refusal
+        return self._run([], self.read(), gripper, gripper_wait=wait)
+
+    def reachable(self, targets, *, line: bool = False, start=None) -> list[dict]:
+        """Check several control-pose targets at once; nothing moves.
+
+        Each entry is what ``move_pose`` (or ``move_line`` with ``line``) would decide from
+        ``start`` (joints; ``'queue'``: where the queued actions leave the arm; default: the arm
+        now): ``ok``, ``why`` (the refusal when not),
+        ``joints``, ``joint_jump_rad`` and ``limit_margin_rad`` (distance from the nearest joint
+        limit at the goal, larger is safer). Works on a read-only station."""
+        state = self.read()
+        if isinstance(start, str):
+            if start != 'queue':
+                raise Rejected("start is joints, None (now) or 'queue' (where queued actions end)")
+            start = None if self.actions is None else self.actions.planned_end()
+        seed = np.asarray(state.q if start is None else start, float).ravel()
+        if seed.shape != state.q.shape or not np.all(np.isfinite(seed)):
+            raise Rejected(f'start must be {state.q.size} finite joints')
+        start_pose = np.asarray(self.control_pose(seed), float) if start is not None else state.T_world_control
+        bounds = self.joint_limits()
+        lower, upper = np.asarray(bounds['lower'], float), np.asarray(bounds['upper'], float)
+        results = []
+        for target in targets:
+            entry = {'ok': False, 'why': None, 'joints': None, 'joint_jump_rad': None, 'limit_margin_rad': None}
+            try:
+                target = _matrix(target, 'target')
+                samples = self._line(target, state, start=start_pose, seed=seed)
+                goal = samples[-1]
+                entry['joints'] = goal.tolist()
+                entry['joint_jump_rad'] = float(np.max(np.abs(goal - seed)))
+                entry['limit_margin_rad'] = float(np.min(np.minimum(goal - lower, upper - goal)))
+                self.check_joint_path([seed, *samples] if line else [seed, goal])
+                entry['ok'] = True
+            except (Rejected, SafetyViolation, ValueError) as exc:
+                entry['why'] = str(exc)
+            results.append(entry)
+        return results
+
+    def home(self, gripper: float | None = None, *, speed: float | None = None,
+             accel: float | None = None) -> Receipt:
         """Return to ``agent.home_joints_rad`` along a planned collision-free path.
 
         Homing starts from wherever the last task left the arm, so it never falls back to an
@@ -1083,7 +1237,7 @@ class Station:
         # Homing follows manual handling (a drag drops the arm out of commanded mode), so
         # control is re-asserted first, as prepare() does.
         self._prepared = False
-        return self.move_joints(self.home_joints, gripper)
+        return self.move_joints(self.home_joints, gripper, speed=speed, accel=accel)
 
     # ------------------------------------------------------------- servo
     def servo_start(self, rate_hz: float = 100.0, max_speed_rad_s: float | None = None,
@@ -1183,7 +1337,11 @@ class Station:
         return {**session.summary(), 'stop_confirmed': still, 'blocked': self.blocked}
 
     def stop(self) -> dict:
-        """Best-effort software stop plus observed stillness; never a certified E-stop."""
+        """Best-effort software stop plus observed stillness; never a certified E-stop.
+
+        Queued actions are dropped and the running one interrupted."""
+        if self.actions is not None:
+            self.actions.stop()
         self._abort.set()
         command_ok, error = None, None
         if self.execute:

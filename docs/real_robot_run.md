@@ -328,6 +328,16 @@ python -m robot_toolkit.cli station-reload --url http://127.0.0.1:8770
 - `stereo_pair(camera)` 另返回 `frame`：左图的 `frame_number`、`age_s`（拍摄到回复的秒数，相机时钟无法换算到主机时为 None）
   和 `received_age_s`（主机收到帧到回复）。用它把图像和拍摄时刻的关节状态配对；外部相机实测图像 50–65 ms 旧。
 - `video(seconds, camera, path)`：从持续录像导出最近一段为 MP4（每帧标注是几秒前），用于回看运动过程。
+- 运动补充（参照 ENPIRE 的 YAM 工具面）：`move_line`（控制点走直线，用于抓取、插入的最后几厘米）、`move_path`（多段直线一次执行）、
+  `nudge(delta_m, rotate_rad, frame='world'|'tool')`（相对当前位姿直线微调）；`move_pose`/`move_joints`/`move_line`/`home` 可带
+  `speed`/`accel` 只作用于本次运动（快动作，上限为 `robot.limits.max_velocity` 及按同比例放大的加速度）；`gripper(opening, wait=False)` 发出即返回。
+- `reachable(targets, line=False, start=None|'queue'|joints)`：一次检查多个目标（不动），逐个返回 `ok`、`why`（与真正下发时相同的拒绝原因）、
+  `joints`、`joint_jump_rad`、`limit_margin_rad`。计算上就是逐个求 IK 和检查；价值在于 Agent 一次调用、一次模型往返看完全部候选，
+  `start='queue'` 从排队动作结束的位置检查下一个动作。
+- 流水线（`agent/actions.py`，参照 FastRUA）：`queue(actions)` 立即返回，工作站后台按顺序执行动作（每个动作是 `move_*`/`nudge`/`gripper`/`home`/`wait`
+  步骤组成的数据），每步仍走同一套规划、检查、接触停止和回执；动作结束产生报告事件，`events(since, timeout)` 长轮询取回。
+  某步被拒绝或失败时该动作记为 `error` 并丢弃后面排队的动作，机械臂停在原处；排队期间直接运动命令被拒绝，`stop` 中断并清空。
+  最多 3 个动作等待。技能 CLI 每次调用都附带上次以来的报告，使报告自然出现在 Agent 的下一轮里。
 
 ### Agent 技能：`skills/robot-station`
 

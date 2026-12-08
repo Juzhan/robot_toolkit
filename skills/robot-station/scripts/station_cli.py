@@ -11,12 +11,19 @@ checks and executes them and returns a receipt. Images and arrays are written un
     python station_cli.py move --delta 0 0 -0.03 --yes
     python station_cli.py move --to 0.30 0.05 0.12 --gripper open --yes
     python station_cli.py look-back --sheet 10 --out shots
+    python station_cli.py queue '{"name": "lift", "steps": [{"op": "move_line", "to": [0.3, 0.0, 0.15]}]}' --yes
+    python station_cli.py reachable --to 0.3 0 0.1 --to 0.32 0 0.1 --line --start queue
+
+Pipelining: ``queue`` returns at once and the arm runs the action while you plan the next. Every
+command (not only ``events``) prints ``reports``: the actions that ended since your previous call,
+with each step's outcome and where the arm and gripper ended. ``events --wait S`` waits for one.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -84,6 +91,55 @@ def _task(value: str):
     return value
 
 
+def _cursor_file(url: str) -> Path:
+    """Where this client remembers the last action report it printed, per station."""
+    directory = Path(os.environ.get('STATION_CLI_STATE') or Path.home() / '.cache' / 'robot_toolkit')
+    return directory / ('station_cli_cursor_' + ''.join(c if c.isalnum() else '_' for c in url))
+
+
+def _reports(station, url: str, wait: float = 0.0) -> dict | None:
+    """New action reports since the previous call, and the queue; None when the station has no queue."""
+    path = _cursor_file(url)
+    try:
+        since = int(path.read_text()) if path.is_file() else 0
+    except ValueError:
+        since = 0
+    try:
+        result = station.actions_events(since, timeout=wait)
+    except Exception:            # a read-only station serves no queue
+        return None
+    if result['last_event'] < since:   # the station restarted: its events start again at 1
+        since, result = 0, station.actions_events(0, timeout=wait)
+    events = result['events']
+    if events:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(str(events[-1]['seq']))
+    return {'reports': events, 'queue': {'running': result['running'], 'waiting': result['waiting']}}
+
+
+def _target(spec: dict, current) -> np.ndarray:
+    """A pose step field: ``pose`` (4x4), or ``to`` [x, y, z] keeping the current orientation."""
+    if 'pose' in spec:
+        return np.asarray(spec['pose'], float)
+    target = np.array(current, float)
+    target[:3, 3] = np.asarray(spec['to'], float)
+    return target
+
+
+def _steps(action: dict, current) -> dict:
+    """CLI conveniences (``to``) turned into station steps."""
+    steps = []
+    for step in action.get('steps', []):
+        step = dict(step)
+        if step.get('op') in ('move_pose', 'move_line') and 'to' in step:
+            step['pose'] = _target(step, current)
+            del step['to']
+        if step.get('op') == 'move_path' and 'to' in step:
+            step['poses'] = [_target({'to': point}, current) for point in step.pop('to')]
+        steps.append(step)
+    return {**action, 'steps': steps}
+
+
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     root.add_argument('--url', default='', help='station URL (default ROBOT_STATION_URL)')
@@ -104,6 +160,8 @@ def parser() -> argparse.ArgumentParser:
     move.add_argument('--rotate', nargs=3, type=float, default=[0, 0, 0], metavar=('RX', 'RY', 'RZ'),
                       help='world axis-angle rad applied to the current orientation')
     move.add_argument('--gripper', choices=('open', 'close'))
+    move.add_argument('--line', action='store_true', help='straight line (for the last centimetres)')
+    move.add_argument('--speed', type=float, help='peak joint speed rad/s for this move (up to the robot limit)')
     move.add_argument('--yes', action='store_true')
     joints = commands.add_parser('joints', help='move to absolute joint targets (rad)')
     joints.add_argument('q', nargs='+', type=float)
@@ -111,7 +169,19 @@ def parser() -> argparse.ArgumentParser:
     joints.add_argument('--yes', action='store_true')
     grip = commands.add_parser('gripper', help='open or close in place')
     grip.add_argument('action', choices=('open', 'close'))
+    grip.add_argument('--no-wait', action='store_true', help='send and return at once')
     grip.add_argument('--yes', action='store_true')
+    queue = commands.add_parser('queue', help='queue actions; returns at once (see "reports" on every call)')
+    queue.add_argument('actions', help='JSON: an action {"name", "steps": [...]} or a list, or a .json file')
+    queue.add_argument('--replace-from', type=int, help='first drop the waiting action with this id and later ones')
+    queue.add_argument('--yes', action='store_true')
+    events = commands.add_parser('events', help='action reports since the previous call')
+    events.add_argument('--wait', type=float, default=0.0, help='wait up to S seconds for the next report')
+    commands.add_parser('flush', help='drop waiting actions; the running one finishes')
+    reach = commands.add_parser('reachable', help='check several targets at once; nothing moves')
+    reach.add_argument('--to', nargs=3, type=float, action='append', required=True, metavar=('X', 'Y', 'Z'))
+    reach.add_argument('--line', action='store_true', help='check the straight line too')
+    reach.add_argument('--start', choices=('now', 'queue'), default='now')
     home = commands.add_parser('home', help='planned return to the configured home pose, gripper open')
     home.add_argument('--yes', action='store_true')
     commands.add_parser('stop', help='interrupt the motion in progress')
@@ -137,12 +207,15 @@ def main(argv=None) -> int:
     url = remote_url(options.url)
     if url is None:
         raise SystemExit('set ROBOT_STATION_URL or pass --url')
-    moving = options.command in ('move', 'joints', 'gripper', 'home')
+    moving = options.command in ('move', 'joints', 'gripper', 'home', 'queue')
     if moving and not options.yes:
         raise SystemExit(f'{options.command} moves the robot; add --yes')
     station = RemoteStation(url).open(execute=moving)
     try:
         result = run(station, options)
+        reports = _reports(station, url, options.wait if options.command == 'events' else 0.0)
+        if reports is not None:
+            result = {**result, **reports} if isinstance(result, dict) else {'result': result, **reports}
     finally:
         station.close()
     print(json.dumps(_jsonable(result), indent=1))
@@ -194,11 +267,27 @@ def run(station, args) -> dict:
         target[:3, 3] = (current[:3, 3] + np.asarray(args.delta) if args.delta is not None
                          else np.asarray(args.to, float))
         target[:3, :3] = rotvec_to_matrix(np.asarray(args.rotate, float)) @ current[:3, :3]
-        return _receipt(station.move_pose(target, gripper=_opening(args.gripper)))
+        move = station.move_line if args.line else station.move_pose
+        return _receipt(move(target, gripper=_opening(args.gripper), speed=args.speed))
     if command == 'joints':
         return _receipt(station.move_joints(np.asarray(args.q, float), gripper=_opening(args.gripper)))
     if command == 'gripper':
-        return _receipt(station.hold(gripper=_opening(args.action)))
+        return _receipt(station.hold(gripper=_opening(args.action), wait=not args.no_wait))
+    if command == 'queue':
+        actions = _task(args.actions)
+        current = station.read().T_world_control
+        actions = [_steps(a, current) for a in actions] if isinstance(actions, list) else _steps(actions, current)
+        return station.actions_queue(actions, replace_from=args.replace_from)
+    if command == 'events':
+        return {}
+    if command == 'flush':
+        return station.actions_flush()
+    if command == 'reachable':
+        current = station.read().T_world_control
+        targets = [_target({'to': point}, current) for point in args.to]
+        start = 'queue' if args.start == 'queue' else None
+        return {'targets': [{'to': point, **entry} for point, entry in
+                            zip(args.to, station.reachable(targets, line=args.line, start=start))]}
     if command == 'home':
         return _receipt(station.home(gripper=1.0))
     if command == 'stop':
