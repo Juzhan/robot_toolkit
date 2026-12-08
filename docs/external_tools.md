@@ -408,9 +408,11 @@ python -m robot_toolkit.agent.service_gateway --host 0.0.0.0 \
 ```
 
 On another host, point the endpoints at the gateway (for example a task config's
-`agent.stereo_depth: {"wrist_camera": "http://<gpu host>:16790"}` or `Settings.sam3_url`)
-and make the station token available (`ROBOT_STATION_TOKEN` or
-`~/.config/robot_toolkit/station.token`): the tool client sends it to any non-loopback
-endpoint and never to a loopback one. Measured from this host through its LAN address:
+`agent.stereo_depth: {"wrist_camera": "http://<gpu host>:16790"}`, or `ROBOT_SAM3_URL` for
+the served station's block and scene-task segmentation) and make the gateway's token available
+(`ROBOT_TOOL_TOKEN`, else `ROBOT_STATION_TOKEN` or `~/.config/robot_toolkit/station.token`):
+the tool client sends it to any non-loopback endpoint and never to a loopback one.
+`ROBOT_TOOL_TOKEN` lets a host whose own station has a different token use the GPU host's
+gateway. Measured from this host through its LAN address:
 a 640x480 stereo pair in 0.18 s. Requests without the token get 401 and never reach the
 service. The gateway does not encrypt traffic; use it on a trusted network.
