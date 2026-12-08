@@ -9,10 +9,12 @@ from __future__ import annotations
 import platform
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import numpy as np
 
 from ..core.conventions import RobotSpec
+from ..core.mathutils import matrix_to_rotvec, rotvec_to_matrix
 from ..errors import ConnectionFailed, NotSupported, RobotUnavailable
 from .base import Capabilities, RobotBackend, RobotState
 from .mock import MockRobot
@@ -27,6 +29,10 @@ class UrRtdeConfig:
     payload_kg: float = 0.0
     payload_cog: list = field(default_factory=lambda: [0.0, 0.0, 0.06])
     tcp_offset: list = field(default_factory=lambda: [0.0] * 6)
+    # Forward kinematics runs on the URDF chain because the controller exposes no host-side
+    # FK; leave it empty and ``forward_kinematics`` keeps raising ``NotSupported``.
+    urdf_path: str = ''
+    fk_base_link: str = 'base_link_inertia'
     servo_lookahead: float = 0.1
     servo_gain: int = 300
     # Use RTDEControlInterface.initPeriod()/waitPeriod() for a stable 125 Hz
@@ -125,6 +131,48 @@ class UrRtdeRobot(RobotBackend):
         self.control = None
         self.receive = None
         self._connected = False
+
+    # ------------------------------------------------------------ kinematics
+    def _fk_chain(self):
+        """Cached URDF chain rooted at ``fk_base_link`` (the controller's base frame)."""
+        chain = self.__dict__.get('_fk_chain_cache')
+        if chain is not None:
+            return chain
+        configured = str(self.config.urdf_path or '').strip()
+        if not configured:
+            raise NotSupported(
+                'UR forward kinematics needs robot.options.urdf_path '
+                '(e.g. robot_toolkit/assets/ur5_assets/generated/ur5.urdf)')
+        from ..core.collision import UrdfChain
+        candidate = Path(configured)
+        if not candidate.is_absolute():
+            package = Path(__file__).resolve().parents[1]
+            for option in (candidate, package.parent / candidate, package / candidate):
+                if option.is_file():
+                    candidate = option
+                    break
+        chain = UrdfChain(candidate, base_link=self.config.fk_base_link)
+        self._fk_chain_cache = chain
+        return chain
+
+    def forward_kinematics(self, joints):
+        """Base-to-TCP ``[metres, rotation vector]`` from the URDF chain.
+
+        ``tool0`` is the URDF frame sitting on the tool flange; the configured
+        ``tcp_offset`` is applied on top of it exactly as the controller does.
+        """
+        if self.mock:
+            return self._mock_robot.forward_kinematics(joints)
+        q = np.asarray(joints, float)
+        if q.shape != (self.dof,) or not np.isfinite(q).all():
+            raise ValueError('invalid joint vector for FK')
+        T = np.asarray(self._fk_chain().link_poses(q)['tool0'], float).copy()
+        offset = np.asarray(self.config.tcp_offset, float)
+        if np.any(np.abs(offset[:3]) > 1e-9):
+            T[:3, 3] += T[:3, :3] @ offset[:3]
+        if np.any(np.abs(offset[3:]) > 1e-9):
+            T[:3, :3] = T[:3, :3] @ rotvec_to_matrix(offset[3:])
+        return np.r_[T[:3, 3], matrix_to_rotvec(T[:3, :3])]
 
     # ----------------------------------------------------------------- state
     def state(self) -> RobotState:

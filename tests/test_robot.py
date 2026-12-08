@@ -11,7 +11,7 @@ import pytest
 from robot_toolkit import RobotPlatform, with_reports
 from robot_toolkit.core.conventions import RobotSpec
 from robot_toolkit.safety.limits import JointLimits, SafetyGuard
-from robot_toolkit.errors import SafetyViolation
+from robot_toolkit.errors import NotSupported, SafetyViolation
 from robot_toolkit.runtime.profiles import build_robot
 from robot_toolkit.robot import MockRobot, SafeRobot, UrRtdeConfig, UrRtdeRobot
 from robot_toolkit.robot.base import Capabilities, RobotState
@@ -489,5 +489,59 @@ def test_ur_rtde_reports_missing_sdk_gracefully():
     with pytest.raises(Exception):
         robot.connect()
     assert not robot.connected
+
+
+# ------------------------------------------------------------ UR kinematics
+UR5_URDF = 'robot_toolkit/assets/ur5_assets/generated/ur5.urdf'
+
+
+def _ur_fk_robot(tcp_offset=(0.0,) * 6):
+    return UrRtdeRobot(UrRtdeConfig(urdf_path=UR5_URDF, tcp_offset=list(tcp_offset)),
+                       mock=False)
+
+
+def test_ur_forward_kinematics_reads_the_urdf_chain():
+    pose = np.asarray(_ur_fk_robot().forward_kinematics(np.zeros(6)), float)
+    assert pose.shape == (6,)
+    # q = 0 lays the arm out level, so the flange sits near the base plane, far out in -x
+    assert pose[0] == pytest.approx(-0.8173, abs=1e-3)
+    assert pose[2] == pytest.approx(-0.0055, abs=1e-3)
+
+
+def test_ur_forward_kinematics_applies_the_tcp_offset_along_the_tool_axis():
+    zero = np.zeros(6)
+    plain = np.asarray(_ur_fk_robot().forward_kinematics(zero), float)
+    offset = np.asarray(_ur_fk_robot((0.0, 0.0, 0.1488, 0.0, 0.0, 0.0)).forward_kinematics(zero),
+                        float)
+    # at q = 0 the tool axis points along -y, so the offset shifts the TCP in y
+    assert np.allclose(offset[:3] - plain[:3], [0.0, -0.1488, 0.0], atol=1e-9)
+    assert np.allclose(offset[3:], plain[3:], atol=1e-9)
+
+
+def test_ur_forward_kinematics_needs_a_urdf():
+    robot = UrRtdeRobot(UrRtdeConfig(urdf_path=''), mock=False)
+    with pytest.raises(NotSupported):
+        robot.forward_kinematics(np.zeros(6))
+
+
+def test_ur_mock_forward_kinematics_delegates():
+    robot = UrRtdeRobot(UrRtdeConfig(), mock=True)
+    assert np.allclose(robot.forward_kinematics(np.zeros(6)), np.zeros(6))
+
+
+def test_ur_fk_drives_the_tool_point_floor():
+    from robot_toolkit.core.workspace_guard import WorkspaceGuard
+
+    robot = _ur_fk_robot()
+    guard = WorkspaceGuard([-2, -2, -1], [2, 2, 2], robot.forward_kinematics,
+                           lower_enabled=[False] * 3, upper_enabled=[False] * 3,
+                           floor_z_m=0.0,
+                           floor_points_tool_m=[[0.0, 0.0, 0.0158], [0.04, 0.0, 0.0158]])
+    guard.check_position([0.0, 0.0, 0.30, 0.0, np.pi, 0.0])       # tips at 0.284 m
+    with pytest.raises(SafetyViolation):
+        guard.check_position([0.0, 0.0, 0.005, 0.0, np.pi, 0.0])  # tips below the table
+    home = np.array([0.0, -1.5708, 1.5708, -1.5708, -1.5708, 0.0])
+    # the joint-path sweep samples FK, so this only works once the backend has one
+    guard.check_path(home, home + 0.05)
 
 
