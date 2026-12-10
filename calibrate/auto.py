@@ -18,7 +18,7 @@ from ..core.mathutils import matrix_to_pose, pose_to_matrix
 from ..core.workspace_guard import held_object_slack
 from ..errors import CalibrationError
 from .identity import calibration_identity
-from .protocol import capture_station, finish
+from .protocol import capture_station, finish, verify_indices
 from .quality import write_json
 from .view_plan import load_plan
 
@@ -191,6 +191,24 @@ def _count(reasons):
     return counts
 
 
+def board_centre_xy(detector):
+    """Centre of the printed pattern in board coordinates, for aiming.
+
+    Uses the full layout rather than whichever corners one frame detected, so a
+    partly visible sheet does not drag the aim point.
+    """
+    points = np.asarray(detector.object_grid(), float)[:, :2]
+    layout = getattr(detector, 'layout', None)
+    if callable(layout):
+        spec = layout()
+        columns, rows = spec['grid']
+        size, gap = spec['tag_size'], spec['tag_gap']
+        ox, oy = spec['offset']
+        far = (ox + columns * size + (columns - 1) * gap, oy + rows * size + (rows - 1) * gap)
+        points = np.vstack([points, [[ox, oy], far]])
+    return (points.min(axis=0) + points.max(axis=0)) / 2.0
+
+
 def board_in_base(robot, camera, detector, tcp_to_cam):
     """Board pose in the robot base from one view plus the extrinsic hint."""
     board = _fresh_board(camera, detector, np.asarray(camera.intrinsics, float))
@@ -200,7 +218,8 @@ def board_in_base(robot, camera, detector, tcp_to_cam):
             @ np.asarray(tcp_to_cam, float) @ np.asarray(board.T_cam_board, float))
 
 
-def sweep_stations(robot, cfg, state, need, envelope=None, board=None, hint=None):
+def sweep_stations(robot, cfg, state, need, envelope=None, board=None, hint=None,
+                   centre_xy=None):
     """Adaptive sweep: one station at a time, anchored on the last good capture.
 
     A blind uniform sweep spends most of its stations with the board outside the
@@ -210,7 +229,7 @@ def sweep_stations(robot, cfg, state, need, envelope=None, board=None, hint=None
     """
     bounds = joint_bounds(robot)
     if board is not None and hint is not None and cfg.aim_grid:
-        stations = look_at_poses(robot, cfg, board, hint)
+        stations = look_at_poses(robot, cfg, board, hint, centre_xy=centre_xy)
         print(f'对准网格：{len(stations)} 个位姿（始终看着板心，靠相机平移形成激励）', flush=True)
         if len(stations) >= need:
             return dict(source='grid', stations=stations, start_q=None, abort_on_miss=False,
@@ -250,12 +269,30 @@ def plan_stations(robot, camera, cfg, state):
                 abort_on_miss=True, max_joint_error_rad=.02)
 
 
+def _resolve_config_path(path):
+    """Resolve a config-relative path against the CWD, the package and its parent.
+
+    Task configs name files like ``robot_toolkit/configs/calibration/...`` but
+    ``run.py`` chdirs into the package directory, so a plain relative open looks
+    one level too deep and silently fails.
+    """
+    candidate = Path(path).expanduser()
+    if candidate.is_absolute() or candidate.is_file():
+        return candidate
+    package = Path(__file__).resolve().parents[1]
+    for base in (Path.cwd(), package, package.parent):
+        for option in (base / candidate, base / 'robot_toolkit' / candidate):
+            if option.is_file():
+                return option
+    return candidate
+
+
 def _extrinsic_hint(cfg, camera):
     """Rough TCP->camera transform from the store; aiming and gridding only need ~1 cm."""
     if not cfg.aim_hint_path:
         return None
     from .store import CalibrationStore
-    record = CalibrationStore(cfg.aim_hint_path).load().get(camera.name)
+    record = CalibrationStore(_resolve_config_path(cfg.aim_hint_path)).load().get(camera.name)
     return None if record is None or record.tcp_camera is None else np.asarray(record.tcp_camera, float)
 
 
@@ -274,31 +311,47 @@ def _fresh_board(camera, detector, intrinsics):
     return None
 
 
-def look_at_poses(robot, cfg, board, tcp_to_cam):
+def look_at_poses(robot, cfg, board, tcp_to_cam, heights=None, offsets=None, centre_xy=None):
     """Stations that translate the camera around the board while still looking at it.
 
     Rotating joints at random swings the viewing angle and pushes the board to the image
     edge; a zero-distortion model then biases the hand-eye range by about a centimetre.
     Here every station keeps the board centred, so the spread comes from real camera
     translation - exactly what the solve is short of.
+
+    ``heights``/``offsets`` override the aim-grid defaults; the intrinsics sweep passes
+    wider offsets so the board reaches the image corners.
     """
     n_up = np.asarray(board[:3, 2], float)
     if n_up[2] < 0:
         n_up = -n_up
     n_up /= np.linalg.norm(n_up)
-    centre = np.asarray(board, float) @ np.array([0.078, 0.117, 0.0, 1.0])
+    # The legacy default is the 7x10 / 26 mm sheet; callers pass the real layout.
+    cx, cy = (0.078, 0.117) if centre_xy is None else (float(centre_xy[0]), float(centre_xy[1]))
+    centre = np.asarray(board, float) @ np.array([cx, cy, 0.0, 1.0])
     centre = centre[:3]
     x_hint = np.asarray(board[:3, 0], float)
     y_hint = np.asarray(board[:3, 1], float)
     joints_now = np.asarray(robot.state().q, float)
     bounds = joint_bounds(robot)
     margin = max(0.0, float(getattr(cfg, 'sweep_joint_margin_rad', 0.05)))
-    home = np.asarray(getattr(robot.config, 'home_joints', [0, 1.1, -1.1, 0, .7, 0]), dtype=float)
+    home = np.asarray(getattr(getattr(robot, 'config', None), 'home_joints',
+                              [0, 1.1, -1.1, 0, .7, 0]), dtype=float)
     rolls = (0.0, 30.0, -30.0, 60.0, -60.0, 90.0, -90.0, 120.0, -120.0, 150.0, -150.0, 180.0)
+    # Cycling the camera roll about its optical axis gives the solve rotation about
+    # that axis too; a look-at grid otherwise only pans and tilts, and two such runs
+    # agreed with each other while both sat about 1 deg off.
+    preferred = [float(value) for value in (getattr(cfg, 'aim_grid_rolls_deg', None) or [0.0])]
     stations, seen, seed = [], set(), joints_now
-    for height in [float(value) for value in cfg.aim_grid_heights]:
-        for dx in [float(value) for value in cfg.aim_grid_offsets]:
-            for dy in [float(value) for value in cfg.aim_grid_offsets]:
+    grid_index = -1
+    for height in [float(value) for value in
+                   (cfg.aim_grid_heights if heights is None else heights)]:
+        for dx in [float(value) for value in
+                   (cfg.aim_grid_offsets if offsets is None else offsets)]:
+            for dy in [float(value) for value in
+                       (cfg.aim_grid_offsets if offsets is None else offsets)]:
+                grid_index += 1
+                start = preferred[grid_index % len(preferred)]
                 eye = centre + n_up * height + x_hint * dx + y_hint * dy
                 z_axis = centre - eye
                 z_axis /= np.linalg.norm(z_axis)
@@ -311,7 +364,7 @@ def look_at_poses(robot, cfg, board, tcp_to_cam):
                 # The wrist cannot twist arbitrarily: a straight look-at is often
                 # unreachable while the same point rolled 30 deg is fine.
                 for roll in rolls:
-                    angle = np.radians(roll)
+                    angle = np.radians(start + roll)
                     x_axis = np.cos(angle) * x_base + np.sin(angle) * y_base
                     T_cam = np.eye(4)
                     T_cam[:3, :3] = np.stack([x_axis, np.cross(z_axis, x_axis), z_axis], axis=1)
@@ -598,7 +651,8 @@ def run_stations(robot, camera, session, cfg, run, need):
                             view_id=station['id'], target_q_rad=station['q_rad'],
                             max_joint_error_rad=error)
                 if 'role' not in station:
-                    view['role'] = 'train' if len(views) < cfg.min_samples else 'verify'
+                    held = verify_indices(need, need - cfg.min_samples) if cfg.verify_after else set()
+                    view['role'] = 'verify' if len(views) in held else 'train'
                 print(f'{tag} 有效 {len(views) + 1}/{need}，'
                       f'板抖动 {view["board_jitter_px"]:.2f} px', flush=True)
             else:
@@ -655,7 +709,8 @@ def run_auto(robot, camera, session, cfg, path, need, envelope=None):
                 print(f'板位姿获取失败，改用游走：{type(exc).__name__}: {exc}', flush=True)
         run = (plan_stations(robot, camera, cfg, state) if cfg.pose_plan_path
                else sweep_stations(robot, cfg, state, need, envelope,
-                                   board=board, hint=_extrinsic_hint(cfg, camera)))
+                                   board=board, hint=_extrinsic_hint(cfg, camera),
+                                   centre_xy=board_centre_xy(session.detector)))
     except Exception as exc:
         print(f'自动标定预检失败，未运动：{exc}')
         try:

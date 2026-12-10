@@ -119,11 +119,14 @@ def load_task_config(name_or_path: str) -> TaskConfig:
         raise ValueError(f'{path}: calibrate.kind 只能是 handeye / intrinsics / both')
     if str(task.calibrate.eye).lower() not in ('eye_in_hand', 'eye_to_hand'):
         raise ValueError(f'{path}: calibrate.eye 只能是 eye_in_hand 或 eye_to_hand')
-    if str(task.calibrate.board).lower() not in ('chessboard', 'charuco'):
-        raise ValueError(f'{path}: calibrate.board 只能是 chessboard 或 charuco')
+    if str(task.calibrate.board).lower() not in ('chessboard', 'charuco', 'hybrid'):
+        raise ValueError(f'{path}: calibrate.board 只能是 chessboard / charuco / hybrid')
+    if str(task.calibrate.shape).lower() not in ('none', 'quadratic', 'fold'):
+        raise ValueError(f'{path}: calibrate.shape 只能是 none / quadratic / fold')
     task.calibrate.kind = str(task.calibrate.kind).strip().lower()
     task.calibrate.eye = str(task.calibrate.eye).strip().lower()
     task.calibrate.board = str(task.calibrate.board).strip().lower()
+    task.calibrate.shape = str(task.calibrate.shape).strip().lower()
     if len(task.calibrate.pattern) != 2 or float(task.calibrate.square_size) <= 0:
         raise ValueError(f'{path}: calibrate.pattern 需要 [cols, rows]，square_size > 0')
     if not isinstance(task.collect.cameras, list):

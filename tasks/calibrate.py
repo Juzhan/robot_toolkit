@@ -48,6 +48,8 @@ def run_calibrate(task: TaskConfig, mock: bool = False,
             raise ValueError('verify requires quality_protocol and an existing solution_path')
     if cfg.quality_protocol and cfg.apply:
         raise ValueError('review independent verification before applying calibration')
+    if cfg.kind == 'intrinsics' and cfg.auto and not cfg.aim_hint_path:
+        raise ValueError('自动内参扫描需要 calibrate.aim_hint_path 指向已有的手眼标定文件')
     robot, _gripper, cameras = _build_runtime(task, mock, with_cameras=True)
     if not cameras:
         print('calibrate 需要至少一个相机：请在 collect.cameras 里配置')
@@ -75,6 +77,11 @@ def run_calibrate(task: TaskConfig, mock: bool = False,
             aruco_dict=str(cfg.aruco_dict),
             min_corners=int(cfg.min_corners),
         )
+    elif cfg.board == 'hybrid':
+        from ..calibrate import HybridDetector, preset_for_squares
+        preset = cfg.board_preset or preset_for_squares(cfg.squares)
+        detector = HybridDetector(preset=preset, square_size=float(cfg.square_size),
+                                  min_corners=int(cfg.min_corners))
     else:
         from ..calibrate import ChessboardDetector
         pattern = tuple(int(value) for value in cfg.pattern)
@@ -94,10 +101,20 @@ def run_calibrate(task: TaskConfig, mock: bool = False,
         path = path.parent / datetime.now().strftime('%Y%m%d_%H%M%S_%f') / path.name
 
     if cfg.auto:
+        if cfg.kind == 'intrinsics':
+            if not yes:
+                print('自动标定会移动机械臂：确认工作区无人、急停在手后加 --yes')
+                return 2
+            from ..calibrate.intrinsics_auto import run_intrinsics_auto
+            return run_intrinsics_auto(robot, camera, session, cfg, path, need)
         return _run_calibrate_auto(robot, camera, session, cfg, path, need, yes)
 
     print(f'标定：camera={camera.name}  kind={cfg.kind}  eye={cfg.eye}  board={cfg.board}')
-    if cfg.board == 'charuco':
+    if cfg.board == 'hybrid':
+        print(f'双图案板 {detector.preset}：ChArUco {detector.squares[0]}x{detector.squares[1]} + '
+              f'AprilGrid {detector.grid[0]}x{detector.grid[1]}，方格 '
+              f'{detector.square_size * 1000:.1f} mm，目标 ≥{need} 组')
+    elif cfg.board == 'charuco':
         print(f'ChArUco {cfg.squares[0]}x{cfg.squares[1]}，方格 {cfg.square_size * 1000:.1f} mm，'
               f'字典 {cfg.aruco_dict}，目标 ≥{need} 组')
     else:

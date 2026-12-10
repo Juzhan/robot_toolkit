@@ -1,0 +1,86 @@
+{
+  "slug": "ur5e_calibrate_hybrid",
+  "task": "UR5 wrist camera hand-eye calibration (auto sweep, ChArUco + AprilGrid hybrid sheet)",
+  "mode": "calibrate",
+  "root": "outputs/robot_tasks",
+  "robot": {
+    "kind": "ur_rtde",
+    "name": "ur5",
+    "options": {
+      "ip": "192.168.1.50",
+      "frequency": 125.0,
+      "payload_kg": 1.1,
+      "payload_cog": [0.0, 0.0, 0.06],
+      "tcp_offset": [0.0, 0.0, 0.1488, 0.0, 0.0, 0.0],
+      "urdf_path": "robot_toolkit/assets/ur5_assets/generated/ur5.urdf",
+      "home_joints": [0.0, -1.5708, 1.5708, -1.5708, -1.5708, 0.0],
+      "max_joint_speed": 2.0,
+      "servo_lookahead": 0.03,
+      "servo_gain": 500,
+      "approach_speed": 0.2,
+      "approach_accel": 0.4
+    },
+    "limits": {
+      "max_velocity": 0.5,
+      "max_step_rad": 0.2,
+      "obstacles": {
+        "note": "Same sphere model as ur5e_agent: URDF rooted at base_link_inertia, table at z=0, base/shoulder/upper_arm ignored for the table.",
+        "backend": "spheres",
+        "urdf": "robot_toolkit/assets/ur5_assets/generated/ur5.urdf",
+        "spheres": "robot_toolkit/assets/ur5_assets/ur5_spheres.json",
+        "padding_m": 0.01,
+        "margin_m": 0.02,
+        "ignore_links": ["base_link", "base_link_inertia", "base", "shoulder_link", "upper_arm_link"],
+        "obstacles": [
+          {"type": "plane", "name": "table", "point": [0, 0, 0.0], "normal": [0, 0, 1],
+           "ignore_links": ["base_link", "base_link_inertia", "base"]}
+        ]
+      }
+    },
+    "safety": true
+  },
+  "gripper": {
+    "kind": "none"
+  },
+  "collect": {
+    "cameras": [
+      {"kind": "realsense", "name": "wrist_camera", "width": 640, "height": 480,
+       "fps": 30, "depth": false, "serial": "846112070112"}
+    ]
+  },
+  "calibrate": {
+    "kind": "handeye",
+    "eye": "eye_in_hand",
+    "camera": "wrist_camera",
+    "board": "hybrid",
+    "board_preset": "hybrid_v3",
+    "shape": "none",
+    "squares": [5, 6],
+    "square_size": 0.024,
+    "marker_size": 0.018,
+    "aruco_dict": "DICT_5X5_100",
+    "min_corners": 6,
+    "min_samples": 27,
+    "quality_protocol": true,
+    "frames_per_pose": 6,
+    "verify_samples": 8,
+    "verify_after": true,
+    "intrinsics_mode": "auto",
+    "auto": true,
+    "poses": [],
+    "pose_count": 64,
+    "pose_delta_rad": 0.2,
+    "pose_seed": 0,
+    "settle_s": 1.0,
+    "speed_scale": 0.25,
+    "require_safety_envelope": false,
+    "require_initial_board": true,
+    "aim_at_board": true,
+    "aim_hint_path": "robot_toolkit/configs/calibration/ur5e_collect_cameras.json",
+    "intrinsics_path": "robot_toolkit/configs/calibration/ur5e_collect_cameras.json",
+    "aim_distance_m": 0.40,
+    "aim_grid": false,
+    "path": "",
+    "apply": false
+  }
+}

@@ -169,3 +169,57 @@ def test_walker_steps_from_the_last_good_pose_and_stays_in_limits():
     assert np.all(arr >= bounds[0] + cfg.sweep_joint_margin_rad - 1e-9)
     assert np.all(arr <= bounds[1] - cfg.sweep_joint_margin_rad + 1e-9)
     assert np.all(np.abs(arr[:, 1:3] - np.asarray(start)[1:3]) <= .1 + 1e-9)
+
+
+def test_held_out_views_are_spread_over_the_run():
+    from robot_toolkit.calibrate.protocol import split_roles, verify_indices
+    held = sorted(verify_indices(35, 8))
+    assert len(held) == 8
+    # A nearest-neighbour sweep ends in one corner of pose space; verifying on the
+    # tail measured extrapolation. Every quarter of the run must contribute.
+    assert all(any(q * 35 / 4 <= i < (q + 1) * 35 / 4 for i in held) for q in range(4))
+    cfg = SimpleNamespace(verify_after=True, min_samples=27)
+    views = [dict(index=i, role='verify' if i in held else 'train') for i in range(35)]
+    train, heldout = split_roles(views, cfg)
+    assert [v['index'] for v in heldout] == held and len(train) == 27
+    # A run cut short cannot honour the roles; keep the old train-first split.
+    train, heldout = split_roles(views[:30], cfg)
+    assert len(train) == 27 and [v['index'] for v in heldout] == [27, 28, 29]
+
+
+class _LookAtRobot:
+    """IK is the identity on 6-vector poses, so stations carry the camera pose."""
+
+    def __init__(self):
+        self.q = np.zeros(6)
+
+    def state(self):
+        return SimpleNamespace(q=self.q.copy(), tcp=self.q.copy())
+
+    def forward_kinematics(self, joints):
+        return np.asarray(joints, float)
+
+    def inverse_kinematics(self, pose, seed=None):
+        return np.asarray(pose, float)[:6].copy()
+
+
+def _camera_rolls(cfg):
+    from robot_toolkit.core.mathutils import pose_to_matrix
+    board = pose_to_matrix([0.30, 0.0, 0.05, np.pi, 0.0, 0.0])
+    tcp_cam = pose_to_matrix([0.0, 0.0, 0.14, 0.0, 0.0, 0.0])
+    rolls = []
+    for station in auto.look_at_poses(_LookAtRobot(), cfg, board, tcp_cam):
+        rotation = (pose_to_matrix(station['q_rad']) @ tcp_cam)[:3, :3]
+        z_axis = rotation[:, 2]
+        reference = board[:3, 0] - z_axis * (board[:3, 0] @ z_axis)
+        reference /= np.linalg.norm(reference)
+        rolls.append(np.degrees(np.arctan2(np.cross(reference, rotation[:, 0]) @ z_axis,
+                                           reference @ rotation[:, 0])))
+    return np.asarray(rolls)
+
+
+def test_aim_grid_cycles_the_camera_roll():
+    plain = _camera_rolls(CalibrateOptions())
+    assert np.ptp(plain) < 1e-6                          # default: unchanged look-at grid
+    rolled = _camera_rolls(CalibrateOptions(aim_grid_rolls_deg=[0, 30, -30]))
+    assert set(np.round(rolled).astype(int)) == {0, 30, -30}

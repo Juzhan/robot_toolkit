@@ -88,7 +88,12 @@ def print_plan(task: TaskConfig, mode: str, name: str | None,
         cfg = task.calibrate
         target = Path(cfg.path) if cfg.path else task_dir(task) / 'calibration.json'
         print(f'标定：kind={cfg.kind} eye={cfg.eye} camera={cfg.camera or "(第一个)"}')
-        if cfg.board == 'charuco':
+        if cfg.board == 'hybrid':
+            from ..calibrate import preset_for_squares
+            preset = cfg.board_preset or preset_for_squares(cfg.squares)
+            print(f'双图案板 {preset}：ChArUco + AprilGrid，方格 '
+                  f'{cfg.square_size * 1000:.1f} mm，目标 ≥{max(3, cfg.min_samples)} 组')
+        elif cfg.board == 'charuco':
             print(f'ChArUco {cfg.squares[0]}x{cfg.squares[1]}，方格 '
                   f'{cfg.square_size * 1000:.1f} mm，字典 {cfg.aruco_dict}，'
                   f'目标 ≥{max(3, cfg.min_samples)} 组')
@@ -101,9 +106,14 @@ def print_plan(task: TaskConfig, mode: str, name: str | None,
             print(f'固定视角清单：{cfg.pose_plan_path}')
             print(f'每个位姿等待 {cfg.settle_s:g}s；采集失败时停止，禁止替换样本角色。')
         elif cfg.auto:
-            poses = len(cfg.poses) if cfg.poses else max(3, int(cfg.pose_count))
-            print(f'自动扫描：{poses} 个位姿，速度 {cfg.speed_scale:g}，'
-                  f'停止 {cfg.settle_s:g}s（需要 --yes）')
+            if cfg.kind == 'intrinsics':
+                print(f'自动内参扫描：横向偏心 {cfg.intrinsics_offsets}，'
+                      f'距离 {cfg.intrinsics_distances}，目标 ≥{max(3, cfg.min_samples)} 组'
+                      f'（需要 --yes）')
+            else:
+                poses = len(cfg.poses) if cfg.poses else max(3, int(cfg.pose_count))
+                print(f'自动扫描：{poses} 个位姿，速度 {cfg.speed_scale:g}，'
+                      f'停止 {cfg.settle_s:g}s（需要 --yes）')
     if mode == 'safety':
         cfg = task.safety
         target = Path(cfg.path) if cfg.path else task_dir(task) / 'safety_envelope.json'

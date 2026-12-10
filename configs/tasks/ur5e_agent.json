@@ -31,9 +31,9 @@
         "lower_enabled": [false, false, false],
         "upper_enabled": [false, false, false],
         "floor": {
-          "note": "Robotiq 2F-85 finger tips sit 0.0158 m beyond the pinch centre along tool +z (the probe_low_point constant); keep every such point at or above the table at z=0 whatever the tool tilt, so a downward command cannot drive the gripper into the desk.",
+          "note": "Robotiq 2F-85 finger tips sit 0.0158 m beyond the pinch centre along tool +z with the fingers open (the probe_low_point constant) and about 0.028 m when fully closed (touch test 2026-12-10: TCP reported z 0.0283 m with closed tips on the table); the four-bar fingers travel along an arc. Keep every such point at or above the table at z=0 whatever the tool tilt, so a downward command cannot drive the gripper into the desk.",
           "z_m": 0.0,
-          "points_tool_m": [[0.0, 0.0, 0.0158], [0.04, 0.0, 0.0158], [-0.04, 0.0, 0.0158]]
+          "points_tool_m": [[0.0, 0.0, 0.0158], [0.04, 0.0, 0.0158], [-0.04, 0.0, 0.0158], [0.0, 0.0, 0.030]]
         }
       },
       "obstacles": {

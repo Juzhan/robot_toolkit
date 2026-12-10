@@ -35,6 +35,74 @@
   `"square_size"` 同样按实测填写。棋盘格要求整板可见，容错比 ChArUco 差。
 - 板要平整、不反光；eye-in-hand 时把板固定在桌面上，标定过程中不能移动。
 
+### 双图案板（ChArUco + AprilGrid）
+
+`assets/Hybrid_Calibration_A4_v2.pdf`、`assets/Hybrid_Calibration_A4_v3_large.pdf`
+是左右并排的两块图案：左边 ChArUco，右边 AprilGrid（tag36h11），两者在同一张纸上
+有固定的相对位置。`HybridDetector` 把两边都检出，并把 AprilGrid 的点换算到
+ChArUco 板坐标系，一幅图从 42 个角点变成 186 个（v2），PnP 位姿更稳，板和相机
+倾斜、有遮挡时也更不容易整帧作废。
+
+| preset | ChArUco | 方格 | AprilGrid | 角点数 | 实测偏移 |
+|---|---|---|---|---|---|
+| `hybrid_v2` | 7×8 | 18 mm | 6×6 | 42 + 144 | (138.0, 5.0) mm |
+| `hybrid_v3` | 5×6 | 24 mm | 4×4 | 20 + 64 | (144.0, 5.0) mm |
+
+```json
+"board": "hybrid",
+"board_preset": "hybrid_v2",
+"square_size": 0.018
+```
+
+`square_size` 填实测的 ChArUco 方格边长；标记边长、tag 尺寸、tag 间距和两图之间
+的偏移都按 `square_size / 名义方格` 同比例缩放，所以只需要量一个尺寸。
+`board_preset` 留空时按 `squares` 自动匹配。两种板都在 PDF 上印了 100 mm 校验尺，
+打印后先量校验尺。
+
+## 板面形变（可选）
+
+纸贴在木板上一定不平，长边或短边起拱会让重投影残差里出现一个随板坐标平滑变化的
+分量。这个形变在每一帧都相同，所以它是**标定板的属性**，可以作为共享的优化变量和
+手眼变换一起解：`calibrate.shape`。
+
+| `shape` | 模型 | 适用 |
+|---|---|---|
+| `none`（默认） | 刚性平面板 | 现状，行为不变 |
+| `quadratic` | 整板一张二次曲面，3 个参数 | 单块 ChArUco / 棋盘格 |
+| `fold` | 两块图案各自刚性的相对位姿，6 个参数 | 双图案板 |
+
+关键点是**规范固定**：板的旋转能吸收 `z += a·y`、`z += b·x`，平移能吸收 `z += c`，
+所以只参数化 `{1, x, y}` 的正交补（在观测到的板点集上投影掉）。不这样做，形变会
+和板位姿抢同一份残差，解不唯一。`fold` 同理：整体刚体运动归板位姿，只有两块图案
+之间的相对倾斜无法被吸收。
+
+使用方式：
+
+```json
+"shape": "quadratic"        // 或 "fold"（需要 board=hybrid）
+```
+
+注意事项：
+
+- 形变参数是**全场共享**的，所以独立验证位姿可以直接受用它，不需要重新拟合。
+- 训练残差一定会因为多了几个自由度而下降，**不能用训练残差判断有没有帮助**。
+  比较方式：同一批数据分别以 `shape=none` 和 `shape=quadratic` 跑
+  `quality_protocol`，看 `verify.json` 的 held-out `mean_rms_px` 和外参漂移。
+  报告里的 `shape_comparison` 会同时给出两种模型的训练残差作参考。
+- 建议固定内参估形变：板的弯曲和焦距在单目里高度耦合（弯曲看起来像另一个焦距）。
+  把 `intrinsics_mode` 显式设为 `factory` 或先单独标好内参，不要同时放开 `K` 和形变。
+- 若 `board_shape.sag_mm` 只有零点几毫米，而 held-out 残差没有改善，说明形变低于
+  噪声水平，保持 `none` 更省事。
+
+**实测（UR5，A4 双图案板 v3 贴在弯木板上）**：二次曲面解出拱起 1.74 mm，折叠模型解出
+1.39°；残差只从 0.806 降到 0.800 / 0.792 px，三种模型的外参彼此差 0.1 mm / 0.01° 以内，
+和平纸上两次游走的结果只差 0.3–0.5 mm / 0.05°，与平纸自身的重复性（0.22 mm / 0.05°）
+同量级。也就是说，这个量级的弯曲**不会把手眼外参带偏**，刚性模型就够用。
+
+弯曲真正会出问题的是**同时重新拟合内参**：弯曲和畸变互相冒充，那次运行里重拟合内参的
+交叉验证误差（1.27 px）反而比零畸变还差。所以弯板上要冻结内参——配置
+`intrinsics_path` 指向已验证的标定文件，再设 `intrinsics_mode: "factory"`。
+
 ## 任务配置
 
 在 `configs/tasks/<name>.json` 里写 `mode: "calibrate"` 和 `calibrate` 段，
@@ -70,6 +138,9 @@
 | 字段 | 说明 |
 |---|---|
 | `camera` | 参与标定的相机名；必须在 `collect.cameras` 里 |
+| `board` | `charuco` / `chessboard` / `hybrid`（双图案板） |
+| `board_preset` | `hybrid` 用的板型：`hybrid_v2` / `hybrid_v3`；留空按 `squares` 匹配 |
+| `shape` | 板面形变优化变量：`none` / `quadratic` / `fold`，见上文 |
 | `min_samples` | 训练位姿下限；`quality_protocol` 时实际需求是 `min_samples + verify_samples` |
 | `frames_per_pose` | 每个位姿采几帧（≥3），取最新且板停稳的帧 |
 | `quality_protocol` | 保留图像/观测/报告，训练与独立验证分离，不自动应用新外参 |
@@ -80,7 +151,10 @@
 | `speed_scale` | 自动扫描的速度倍率 |
 | `require_initial_board` | 起始位姿必须能看到板，否则直接失败 |
 | `aim_at_board` / `aim_hint_path` | 用已有外参当粗略提示，视觉伺服把相机对准板中心再扫描 |
+| `aim_grid` | `true` = 对准网格（只平移、始终瞄板心）；`false` = 对准后做自适应随机游走。UR5 用 `false`，见"可重复性" |
 | `require_safety_envelope` / `safety_path` | 只用采样 TCP 范围约束运动；没有包络时置 false，靠任务的碰撞/工作空间检查 |
+| `intrinsics_mode` | `auto`（三种内参模型按交叉验证选）/ `factory` / `calibrated` / `calibrated_k2`，见"内参模型怎么选" |
+| `intrinsics_path` | 已验证的标定文件；其中的内参作为 `factory` 候选和求解起点。留空则用相机驱动给的值（RealSense 报零畸变） |
 | `apply` | 求解后是否直接写回 `calibration_paths` 指向的标定文件；`quality_protocol` 下必须人工确认后再 apply |
 
 ## 运行
@@ -90,6 +164,15 @@
 ```powershell
 # 自动扫描标定（会动机械臂；确认工作区无人、急停在手）
 python run.py ur5e_calibrate calibrate --yes
+
+# 单独标内参：自动把板扫到画面四边（需要已有的手眼外参当运动提示）
+python run.py ur5e_intrinsics calibrate --yes
+
+# 同一台设备、双图案板 + 面板形变（推荐先拿它和上一份结果对比）
+python run.py ur5e_calibrate_hybrid calibrate --yes
+
+# 现有 ChArUco 板，只把板面弯曲当优化变量
+python run.py ur5e_calibrate_shape calibrate --yes
 
 # 不接硬件，先看配置解析出的计划
 python run.py ur5e_calibrate calibrate --dry-run
@@ -111,11 +194,99 @@ python run.py ur5e_calibrate calibrate --mock
 - 训练重投影 RMS：eye-in-hand 优 < 1.0 px、可接受 < 2.0 px；
   eye-to-hand 优 < 1.5 px、可接受 < 3.0 px
 - 独立验证（held-out）同样达标才算通过；训练残差不能替代验证
+- 独立验证视角在整个扫描过程中均匀穿插选取（`verify_indices`），不取最后 N 张：
+  扫描按最近邻顺序走，末尾那批位姿集中在位姿空间的一角，拿它验证测到的是外推误差
+  （同一台设备三次运行曾因此得到 0.77 / 0.84 / 1.24 px）。固定清单仍按清单里的角色划分
 - 深度检查与像素检查分开报告
 - 位姿覆盖：既有平移也有旋转激励；板总在同一角度会让某个自由度解不出来
+- 开了 `shape` 时，以 held-out 残差是否改善决定要不要保留（见"板面形变"）；
+  报告里的 `board_shape.sag_mm` / `angle_deg` 是解出来的物理量，可用来判断量级是否合理
+- 像素残差只说明一致性，不是绝对定位精度；绝对精度用下面的触碰测试确认
 
 确认后把 `<时间戳>/calibration.json` 中的外参合并进任务配置 `agent.calibration_paths`
 指向的文件（`apply: true` 或手动），再重启 station 生效。
+
+### 可重复性（UR5 实测，2026-12-10）
+
+同一块板、同一台相机，冻结内参，比较单次标定解出的外参：
+
+| 扫描方式 | 一次运行的两半数据之差 | 两次独立运行之差 |
+|---|---|---|
+| 对准 + 随机游走（`aim_grid: false`） | 0.35 mm / 0.09° | **0.22 mm / 0.05°**（三次之间 ≤1 mm / 0.17°） |
+| 对准网格（`aim_grid: true`） | 1.5 mm / 0.47° | 1.8 mm / 0.50°，且两次一致地偏约 1° |
+| 网格 + 光轴轮转 `[0, 30, -30]` | 0.6–0.9 mm / 0.3–0.5° | 0.8 mm / 0.46° |
+
+网格只平移和俯仰相机，外参旋转约束弱，**两次网格结果彼此一致但会一起偏**，
+单看重复性会误以为可靠。判断外参是否可信，要用不同扫描方式的数据交叉预测，
+或者做触碰测试，不能只看同一种扫描的重复次数。弯木板（拱起约 1.7 mm）上用游走
+标定两次，彼此差 0.08 mm / 0.05°，与平纸结果差 0.2–0.4 mm / 0.04°，见"板面形变"。
+
+### 触碰测试（绝对精度）
+
+让 TCP 去指相机检测到的点，用尺子量偏差，这是唯一不依赖标定自身的检验：
+
+1. 相机在板上方约 0.4 m 检测标定板，用新标定把若干已知角点（板心附近和四角）
+   换算到基座系；从几个不同视角各算一次，各视角预测的差应在 1 mm 左右。
+2. TCP 竖直朝下，分段（高位 → 接近 → 悬停）移到每个点正上方，指尖离纸面留
+   10–15 mm，不接触。每段从机械臂当前实际关节角求 IK，交给保护层复核路径。
+3. 从正上方量指尖中心相对角点的水平偏差，再量指尖到纸面的高度。
+
+UR5 + 2F-85 实测（新标定，相机距板约 0.44 m）：水平 ≤2 mm（各点方向一致，无旋转
+型偏差），垂直方向相机把纸面看高约 3 mm（±1 mm）——这是图像数据确定不了焦距造成的
+深度偏差，需要外部真值才能消除。同一批图像推算，12-08 的旧标定（零畸变）水平相当、
+垂直偏高约 6 mm，重投影 1.14–1.31 px（新标定 0.74–0.83 px）。
+
+注意 2F-85 的指尖随开合沿圆弧移动：张开时在 TCP 外 15.8 mm，闭合时约 28 mm。
+读高度前先确认手指状态；`ur5e_agent.json` 的地面保护已同时包含两种状态的指尖点。
+
+### 内参模型怎么选
+
+`solve()` 会同时尝试三种内参，用交叉验证残差（`candidates.*.cv_rms_px`）挑最小的：
+
+| `chosen_source` | 含义 |
+|---|---|
+| `factory` | 沿用基线内参（`intrinsics_path` 指向的已验证标定，未配置时为相机驱动值），不再优化 |
+| `calibrated` | 重新优化 `fx,fy,cx,cy,k1,k2,p1,p2,k3` |
+| `calibrated_k2` | 重新优化 `fx,fy,cx,cy,k1,k2`（`p1=p2=k3=0`） |
+
+五参数模型要求角点覆盖到画面四边。腕部相机扫一块小板的位姿大多集中在画面中间，
+这时 `k3` 会和焦距互相补偿：实测在该数据上 `fx` 偏了 2%、`k3` 解成 -1.05，手眼平移
+被拽走 8 mm，而 held-out 反而更差。`calibrated_k2` 是这种情况下交叉验证胜出的模型。
+所以看到 `chosen_source=calibrated` 且 `|k3|` 明显偏大时，应当把它当作内参覆盖不足的
+信号，去补一轮覆盖整幅画面的内参标定，而不是直接采用。
+
+`intrinsics_mode` 也可以显式指定 `factory` / `calibrated` / `calibrated_k2` 绕过自动选择。
+弯板上应固定为 `factory`：弯曲和畸变会互相冒充，重拟合内参反而更差。
+
+焦距本身靠图像数据定不准：UR5 上把 8 次运行约 270 张图合起来，fx 在 600–611 之间
+预测误差完全一样（留一次运行交叉验证差 < 0.005 px）。它表现为约 3 mm 的深度偏差，
+只能用外部真值（已知高度、实测距离）约束。
+
+### 自动内参扫描（`kind: "intrinsics"` + `auto: true`）
+
+手眼采集刻意把板保持在画面中间，而畸变只在角点到达画面边缘时才可观测。自动内参扫描
+因此采用相反的走法：相机停在板心正上方，镜头**瞄向板心旁边的点**，让板滑向画面四边，
+同时手臂只转腕不动肩，姿态始终可达。
+
+```powershell
+python run.py ur5e_intrinsics calibrate --yes
+```
+
+| 字段 | 说明 |
+|---|---|
+| `intrinsics_offsets` | 瞄准点相对板心的偏移。给标量列表则展开成方阵，给 `[dx, dy]` 对则逐项使用（画面 4:3，y 方向要更小，否则板会整块出画） |
+| `intrinsics_distances` | 相机到板面的距离（m），多个距离有助于约束焦距 |
+| `intrinsics_tilt_rad` | 每个站位的固定倾角，默认 0（正视采样对畸变最干净） |
+
+需要一个已有的手眼外参（`aim_hint_path`）把板位换算到基座系，否则无法规划运动；
+目前只支持眼在手上。拟合时同时尝试五参数与 `k1,k2` 两种畸变模型，由交叉验证选择；
+每次运行写入 `<输出目录>/<时间戳>/`，包含 `intrinsics_views.json`（原始观测）与
+`intrinsics.json`：`K`、`dist`、`cv_rms_px`、`corner_bbox`（角点实际覆盖范围）和
+`fx_half_spread_pct`（两半数据各自解出的 fx 相对差）。
+
+**看 `corner_bbox` 判断结果能不能用**：只有角点真正覆盖到画面四边，畸变才解得稳；
+若 `fx_half_spread_pct` 超过 1–2%，说明覆盖仍然不足，应当加大偏移/距离再跑，不要把
+这份内参写进生产标定。
 
 ## 常见问题
 
@@ -130,14 +301,24 @@ python run.py ur5e_calibrate calibrate --mock
   速度标度，参考 `docs/real_robot_run.md`。
 - **`require_safety_envelope` 报缺 safety_path**：UR 任务可置 `false`，改由
   `robot.limits.obstacles`/`workspace` 与关节限位保护；Piper 任务通常保留包络。
+- **双图案板的 ChArUco 半边一个角点都检不出**：画面里同时有另一张同字典的板
+  （v2 和 v3 都用 `DICT_5X5_100` + `tag36h11`，ID 都从 0 起）。重复 ID 会让 ChArUco
+  插值整块放弃，不报错，只是点数变少。标定区只放一张板，看报告时核对 `groups` 两组的点数。
+- **在线报告残差偏高、`chosen_source` 是 `factory`**：检查 `intrinsics_path`。未配置时
+  基线是相机驱动的内参，RealSense 报零畸变，这时残差会高 0.2–0.3 px。
+- **标定前后板子被碰动**：联合多次运行时每次运行给板单独一个位姿即可；但单次运行
+  中途板动了无法补救。弯木板放在桌上会跷，先用胶带或重物压稳。
 
 ## 目录
 
 | 文件 | 职责 |
 |---|---|
 | `capture.py` | ChArUco/棋盘格检测、`CalibrationSession` 采集成对观测 |
+| `hybrid.py` | 双图案板（ChArUco + AprilGrid）检测与合并 |
+| `board_shape.py` | 板面形变模型（`quadratic` / `fold`）与规范固定 |
 | `protocol.py` | 新帧聚合、机械臂与板双重停稳、报告保存 |
 | `auto.py` | 自动扫描：位姿来源 → 安全筛选 → 运动 → 采集 |
+| `intrinsics_auto.py` | 自动内参扫描：瞄向板旁，让板走到画面四边，再交叉验证选畸变模型 |
 | `view_plan.py` | 固定 train/verify 位姿清单（FK + 工作空间约束） |
 | `handeye.py` | Park-Martin AX=XB 求解 |
 | `intrinsics.py` | Zhang 标定（可选 OpenCV 精修） |

@@ -6,6 +6,8 @@ from .intrinsics import (IntrinsicsResult, calibrate_checkerboard, estimate_intr
                          planar_homography, project_points, undistort_points)
 from .capture import (BoardObservation, CalibrationSession, CharucoDetector,
                       ChessboardDetector)
+from .hybrid import HybridDetector, preset_for_squares
+from .board_shape import apply_shape, build_shape, describe_shape, shape_size
 from .store import CalibrationStore, CameraCalibration
 from .options import CalibrateOptions
 from .auto import run_auto, run_stations, screen, sweep_poses
@@ -31,5 +33,11 @@ __all__ = [
     'CalibrationSession',
     'ChessboardDetector',
     'CharucoDetector',
+    'HybridDetector',
+    'preset_for_squares',
+    'apply_shape',
+    'build_shape',
+    'describe_shape',
+    'shape_size',
     'BoardObservation',
 ]

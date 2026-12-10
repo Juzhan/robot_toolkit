@@ -75,8 +75,9 @@
     "require_initial_board": true,
     "aim_at_board": true,
     "aim_hint_path": "robot_toolkit/configs/calibration/ur5e_collect_cameras.json",
+    "intrinsics_path": "robot_toolkit/configs/calibration/ur5e_collect_cameras.json",
     "aim_distance_m": 0.40,
-    "aim_grid": true,
+    "aim_grid": false,
     "path": "",
     "apply": false
   }

@@ -5,7 +5,8 @@ import argparse
 import json
 from pathlib import Path
 
-from .quality import normalize, solve, verify, write_json, save_overlays
+from .quality import (INTRINSICS_SOURCES, normalize, solve, verify, write_json,
+                      save_overlays)
 
 
 def main(argv=None):
@@ -14,13 +15,17 @@ def main(argv=None):
     parser.add_argument('views', help='native or legacy UR5 views.json')
     parser.add_argument('--solution', help='solution.json (required for verify)')
     parser.add_argument('--out', required=True, help='new output directory')
-    parser.add_argument('--intrinsics', choices=['auto', 'factory', 'calibrated'], default='auto')
+    parser.add_argument('--intrinsics', choices=['auto'] + list(INTRINSICS_SOURCES), default='auto')
+    parser.add_argument('--shape', choices=['doc', 'none', 'quadratic', 'fold'], default='doc',
+                        help="board deformation model; 'doc' keeps the one in views.json")
     parser.add_argument('--min-views', type=int, default=None)
     args = parser.parse_args(argv)
     out = Path(args.out)
     if out.exists():
         parser.error('output directory already exists; use a new directory')
     doc = normalize(json.loads(Path(args.views).read_text()))
+    if args.shape != 'doc' and args.action == 'solve':
+        doc['shape'] = dict(kind=args.shape)
     if args.action == 'solve':
         state, report = solve(doc, args.intrinsics, args.min_views or 27)
     else:

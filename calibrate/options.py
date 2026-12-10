@@ -18,7 +18,14 @@ class CalibrateOptions:
     camera: str = ''
     # ``chessboard``: ``pattern`` = inner corners.  ``charuco``: ``squares`` =
     # squares per side of the board in assets/board_charuco_300dpi.pdf.
+    # ``hybrid``: ChArUco + AprilGrid on one sheet (assets/Hybrid_Calibration_A4_*),
+    # with ``board_preset`` naming the sheet; ``squares`` still selects it.
     board: str = 'chessboard'
+    board_preset: str = ''
+    # Board deformation solved jointly with the hand-eye transform, so one bent
+    # sheet cannot bias the extrinsic: 'none', 'quadratic' (one smooth surface)
+    # or 'fold' (rigid tilt between the two patches of a hybrid sheet).
+    shape: str = 'none'
     pattern: list = field(default_factory=lambda: [9, 6])
     squares: list = field(default_factory=lambda: [7, 10])
     aruco_dict: str = 'DICT_5X5_100'
@@ -51,11 +58,26 @@ class CalibrateOptions:
     aim_iterations: int = 3
     aim_hint_path: str = ''
     # Aimed grid: camera offsets around the board centre, each still looking at it.
-    # Translation gives the hand-eye solve its excitation; keeping the board centred
-    # avoids the peripheral-corner bias of a zero-distortion model.
+    # It keeps the board centred, but it only pans and tilts the camera, so the
+    # extrinsic orientation is weakly determined: on the UR5 two grid runs agreed
+    # with each other yet sat ~1 deg off, and split halves of one run differed by
+    # ~0.5 deg. The adaptive walk (aim_grid false) repeated to 0.05 deg there.
     aim_grid: bool = True
     aim_grid_heights: list = field(default_factory=lambda: [0.32, 0.40, 0.48])
     aim_grid_offsets: list = field(default_factory=lambda: [0.0, 0.05, -0.05, 0.10, -0.10])
+    # Camera roll about the optical axis, cycled over the grid stations (deg). [0]
+    # keeps the plain look-at grid. [0, 30, -30] halved the run-to-run translation
+    # spread on the UR5 but did not fix the orientation spread.
+    aim_grid_rolls_deg: list = field(default_factory=lambda: [0.0])
+    # Intrinsics-only sweep (kind=intrinsics with auto): the same look-at walk, but
+    # the offsets reach far enough to push the board into the image corners, which
+    # is where distortion is observable. Heights act as camera distances.
+    intrinsics_offsets: list = field(
+        default_factory=lambda: [0.0, 0.07, -0.07, 0.14, -0.14])
+    intrinsics_distances: list = field(default_factory=lambda: [0.36, 0.46])
+    # Fixed tilt added to every intrinsics station; 0 keeps the views frontal,
+    # which is where the distortion sampling is cleanest.
+    intrinsics_tilt_rad: float = 0.0
     speed_scale: float = 0.3
     # False: host servo stream (proven on this CAN link); True: controller move_j.
     use_native: bool = True
@@ -91,3 +113,6 @@ class CalibrateOptions:
     verify_after: bool = False
     solution_path: str = ''
     intrinsics_mode: str = 'auto'
+    # Verified calibration store whose intrinsics are the solve's baseline (the
+    # ``factory`` candidate). Empty falls back to the camera driver's values.
+    intrinsics_path: str = ''

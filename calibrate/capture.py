@@ -33,11 +33,17 @@ class BoardObservation:
     image_points: np.ndarray
     T_cam_board: np.ndarray | None = None
     image_size: tuple[int, int] = (0, 0)
+    # Sub-board id per point: 0 for the primary board, 1 for the second patch of a
+    # hybrid sheet. None for single-target boards.
+    groups: np.ndarray | None = None
 
     @property
     def view(self) -> dict:
-        return {'object_points': self.object_points.copy(),
+        view = {'object_points': self.object_points.copy(),
                 'image_points': self.image_points.copy()}
+        if self.groups is not None:
+            view['groups'] = np.asarray(self.groups).reshape(-1).astype(int).tolist()
+        return view
 
 
 class ChessboardDetector:

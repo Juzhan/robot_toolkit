@@ -5,14 +5,14 @@
       "name": "wrist_camera",
       "intrinsics": [
         [
-          611.03369140625,
+          611.1520582961051,
           0.0,
-          317.38519287109375
+          317.5785704741107
         ],
         [
           0.0,
-          611.0062255859375,
-          247.19778442382812
+          606.9794180910806,
+          248.43271478848726
         ],
         [
           0.0,
@@ -21,30 +21,30 @@
         ]
       ],
       "distortion": [
-        0.0,
-        0.0,
+        0.16352098231913775,
+        -0.3607787595729383,
         0.0,
         0.0,
         0.0
       ],
       "tcp_camera": [
         [
-          0.9998850661737316,
-          0.013548217252449505,
-          0.006804428854250943,
-          -0.030858785380531762
+          0.9997229683921407,
+          0.019678227268768545,
+          0.012913320284323243,
+          -0.03415046474363004
         ],
         [
-          -0.013545113346211548,
-          0.9999081347111433,
-          -0.0005020387638483687,
-          -0.05693504617383405
+          -0.01975434207672896,
+          0.9997880785906025,
+          0.005793433975363109,
+          -0.05892112916284611
         ],
         [
-          -0.006810605493670514,
-          0.0004098143025251987,
-          0.9999767235816277,
-          -0.13835214521462266
+          -0.012796579164854797,
+          -0.006046923157276753,
+          0.9998998361246029,
+          -0.13914294132198302
         ],
         [
           0.0,
@@ -56,22 +56,35 @@
       "base_camera": null,
       "width": 640,
       "height": 480,
-      "updated": "2026-12-08T11:39:08",
+      "updated": "2026-12-10T21:43:12",
       "meta": {
         "hand_eye_mode": "eye_in_hand",
-        "quality_report": "report.json",
+        "quality_report": "d:\\ws\\robot\\outputs\\robot_tasks\\ur5e_calibrate_hybrid\\20261210_204621_144846\\report.json",
         "independent_verified": true,
         "serial": "846112070112",
         "board": {
-          "pattern": "charuco",
+          "pattern": "hybrid",
+          "preset": "hybrid_v3",
           "squares": [
-            7,
-            10
+            5,
+            6
           ],
-          "square_size": 0.026,
-          "marker_size": 0.0195,
+          "square_size": 0.024,
+          "marker_size": 0.018,
           "aruco_dict": "DICT_5X5_100"
-        }
+        },
+        "distortion_model": "k1,k2",
+        "intrinsics_source": "calibrated_k2",
+        "intrinsics_cv_rms_px": 0.7448131348271333,
+        "verify_mean_rms_px": 0.828,
+        "verify_worst_rms_px": 0.8305,
+        "hand_eye_method": "joint fit over two runs, shared extrinsic, board pose per run",
+        "hand_eye_runs": [
+          "outputs/robot_tasks/ur5e_calibrate_hybrid/20261210_204621_144846",
+          "outputs/robot_tasks/ur5e_calibrate_hybrid/20261210_213918_177773"
+        ],
+        "verify_note": "16 held-out views (8 per run), extrinsic fitted on 54 training views",
+        "board_moved_between_runs_deg": 0.88
       }
     },
     "external_camera": {

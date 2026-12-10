@@ -53,6 +53,28 @@ class QualityTests(unittest.TestCase):
         camera.snapshot = lambda: stale
         self.assertIsNone(capture_station(session, frames=6, timeout=.05))
 
+    def test_baseline_intrinsics_come_from_the_verified_store(self):
+        from robot_toolkit.calibrate.protocol import baseline_intrinsics
+        from robot_toolkit.calibrate.store import CalibrationStore
+        camera = SimpleNamespace(name='test', intrinsics=np.diag([611., 611., 1.]),
+                                 distortion=np.zeros(5))
+        K = np.array([[606., 0, 318], [0, 602., 244], [0, 0, 1]])
+        dist = np.array([.16, -.36, 0, 0, 0])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'store.json'
+            store = CalibrationStore(path)
+            store.set_intrinsics('test', K, dist, (640, 480))
+            store.save()
+            got_K, got_dist = baseline_intrinsics(camera, SimpleNamespace(intrinsics_path=str(path)))
+            np.testing.assert_allclose(got_K, K)
+            np.testing.assert_allclose(got_dist, dist)
+            # Without a store the driver values remain the baseline.
+            got_K, _ = baseline_intrinsics(camera, SimpleNamespace(intrinsics_path=''))
+            np.testing.assert_allclose(got_K, camera.intrinsics)
+            other = SimpleNamespace(name='other', intrinsics=K, distortion=dist)
+            with self.assertRaises(CalibrationError):
+                baseline_intrinsics(other, SimpleNamespace(intrinsics_path=str(path)))
+
     def test_partial_capture_is_saved_without_solution(self):
         camera = SimpleNamespace(name='test', serial='123', width=640, height=480,
                                  intrinsics=np.eye(3), distortion=np.zeros(5))

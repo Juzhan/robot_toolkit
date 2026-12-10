@@ -222,10 +222,12 @@ def _refine_with_cv2(views, result: IntrinsicsResult):
         object_points.append(points.reshape(-1, 3))
         image_points.append(np.asarray(view['image_points'], dtype=np.float32).reshape(-1, 2))
     width, height = result.image_size
+    guess = result.K.astype(np.float64)
+    guess[0, 1] = 0.0   # cv2 rejects a non-zero skew in an intrinsic guess
     try:
         rms, K, dist, _, _ = cv2.calibrateCamera(
             object_points, image_points, (int(width), int(height)),
-            result.K.astype(np.float64), np.zeros(5),
+            guess, np.zeros(5),
             flags=cv2.CALIB_USE_INTRINSIC_GUESS)
     except Exception:
         return None

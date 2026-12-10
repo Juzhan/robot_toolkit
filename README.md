@@ -139,8 +139,11 @@ robot_toolkit/
 │   └── export.py             # LeRobot / manifest / 视频数据集导出
 ├── calibrate/
 │   ├── intrinsics.py         # 纯 NumPy Zhang 标定（可选 OpenCV 精修）
-│   ├── handeye.py            # 纯 NumPy Park-Martin AX=XB
-│   ├── session.py            # 棋盘格/机器人位姿采集 + 求解 + 保存
+│   ├── handeye.py  ****          # 纯 NumPy Park-Martin AX=XB
+│   ├── capture.py            # 棋盘格/ChArUco/双图案板检测 + 机器人位姿采集
+│   ├── hybrid.py             # 同页 ChArUco + AprilGrid 双图案板
+│   ├── board_shape.py        # 板面形变优化变量（二次曲面 / 双图案折角）
+│   ├── intrinsics_auto.py    # 自动内参扫描（让板走到画面四边）
 │   ├── store.py              # JSON 标定存储、旧配置导入/导出
 │   └── contact.py            # 接触检测标定：空载运动采集力矩 + 拟合（cli calib-contact）
 ├── examples/
@@ -482,6 +485,12 @@ python run.py piper_calibrate            # 空格=采集一帧，s=求解并保�
 - `handeye` 用从臂 `TCP`（含 `robot.options.tcp_offset`）+ 腕部相机；`intrinsics` 只采棋盘视角、不读机器人位姿；
 - 主从联动时摆位就是拖主臂，命令本身**不发送任何运动指令**；
 - 输出是 `CalibrationStore` JSON，可用 `python -m robot_toolkit.cli calib-show <path>` 查看摘要。
+
+标定板可以是普通棋盘格（`board: "chessboard"`）、ChArUco（`board: "charuco"`），
+或一张纸上同时印 ChArUco + AprilGrid 的双图案板（`board: "hybrid"`）。纸贴在木板上
+不平可以当优化变量解：`shape: "quadratic"`（整板二次曲面）或 `shape: "fold"`
+（双图案板两块之间的相对倾斜），与手眼变换一起求解。细节、实测偏移和验收方式见
+[calibrate/README.md](calibrate/README.md)。
 
 **全自动扫描**（只适用于主机单独控制的一台臂；会移动机械臂，必须 `--yes`）：
 

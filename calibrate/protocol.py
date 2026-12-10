@@ -68,8 +68,9 @@ def capture_station(session, frames=6, timeout=5.0, max_jitter_px=None):
         return None
     joints = [q for q in joints if q is not None]
     points = {}
+    group_of = {}
     for frame, obs, _ in records:
-        for obj, pixel in zip(obs.object_points, obs.image_points):
+        for position, (obj, pixel) in enumerate(zip(obs.object_points, obs.image_points)):
             key = tuple(obj)
             depth = None
             if frame.depth is not None:
@@ -81,6 +82,8 @@ def capture_station(session, frames=6, timeout=5.0, max_jitter_px=None):
                     if valid.size:
                         depth = float(np.median(valid))
             points.setdefault(key, []).append((pixel, depth))
+            if getattr(obs, 'groups', None) is not None:
+                group_of.setdefault(key, int(obs.groups[position]))
     keys = [k for k, v in points.items() if len(v) >= max(3, frames//2)]
     if len(keys) < getattr(detector, 'min_corners', 6):
         return None
@@ -96,21 +99,71 @@ def capture_station(session, frames=6, timeout=5.0, max_jitter_px=None):
     for k in keys:
         valid = [d for _, d in points[k] if d is not None]
         depth.append(float(np.median(valid)) if valid else None)
-    return dict(object_points=np.asarray(keys).tolist(),
+    view = dict(object_points=np.asarray(keys).tolist(),
                 image_points=[np.median([p for p, _ in points[k]], axis=0).tolist() for k in keys],
                 base_tcp=mean_pose.tolist(), frames_used=len(records), pose_spread_mm=spread,
                 pose_spread_deg=angular_spread,
                 board_jitter_px=board_jitter_px([r[1] for r in records]),
                 actual_q_rad=np.median(joints, axis=0).tolist() if joints else None,
                 point_depth_mm=depth, _rgb=records[-1][0].rgb)
+    if group_of:
+        view['groups'] = [group_of[k] for k in keys]
+    return view
+
+
+def baseline_intrinsics(camera, cfg):
+    """Intrinsics the solve starts from and offers as its ``factory`` candidate.
+
+    ``cfg.intrinsics_path`` names a verified calibration store; without it the
+    camera driver's values are used. A RealSense reports zero distortion, and on
+    a bent board refitting intrinsics is worse still (bend and distortion trade
+    off), so the driver values once won the selection and a run reported 1.02 px
+    where the verified intrinsics gave 0.81 px.
+    """
+    path = getattr(cfg, 'intrinsics_path', '')
+    if path:
+        from .auto import _resolve_config_path
+        entry = CalibrationStore(_resolve_config_path(path)).load().cameras.get(camera.name)
+        if entry is None or entry.intrinsics is None:
+            raise CalibrationError(f'{path} has no intrinsics for camera {camera.name!r}')
+        dist = np.zeros(5) if entry.distortion is None else np.asarray(entry.distortion, float)
+        return np.asarray(entry.intrinsics, float), dist
+    return np.asarray(camera.intrinsics, float), np.asarray(camera.distortion, float)
 
 
 def document(session, cfg, views):
+    K, dist = baseline_intrinsics(session.camera, cfg)
     return dict(schema='robot_toolkit.calibration.views.v1',
                 **calibration_identity(session.camera, cfg),
-                intrinsics=dict(K=session.camera.intrinsics.tolist(),
-                    dist=np.asarray(session.camera.distortion).tolist()),
+                intrinsics=dict(K=K.tolist(), dist=dist.reshape(-1).tolist()),
+                shape=dict(kind=getattr(cfg, 'shape', 'none')),
                 views=views)
+
+
+def verify_indices(total, verify):
+    """Capture indices held out for verification, spread evenly over the run.
+
+    Sweeps visit stations in nearest-neighbour order, so "the last N views" is one
+    corner of the pose space and verifying on it measures extrapolation, not the
+    calibration: three runs of the same cell scored 0.77, 0.84 and 1.24 px that way.
+    """
+    total, verify = int(total), max(0, int(verify))
+    if verify <= 0 or total <= verify:
+        return set()
+    step = total / verify
+    return {min(total - 1, int((j + 0.5) * step)) for j in range(verify)}
+
+
+def split_roles(views, cfg):
+    """(training, held-out) views; roles win when they leave enough training views."""
+    if not cfg.verify_after:
+        return list(views), []
+    roles = [view.get('role') for view in views]
+    if all(role in ('train', 'verify') for role in roles):
+        training = [view for view in views if view['role'] == 'train']
+        if len(training) >= cfg.min_samples:
+            return training, [view for view in views if view['role'] == 'verify']
+    return list(views[:cfg.min_samples]), list(views[cfg.min_samples:])
 
 
 def finish(session, cfg, path, views):
@@ -139,7 +192,8 @@ def finish(session, cfg, path, views):
         report = verify(state, doc, min_views=cfg.verify_samples)
         write_json(directory / 'verify.json', report)
     else:
-        training = dict(doc, views=views[:cfg.min_samples] if cfg.verify_after else views)
+        train_views, heldout_views = split_roles(views, cfg)
+        training = dict(doc, views=train_views)
         state, report = solve(training, source=cfg.intrinsics_mode, min_views=cfg.min_samples)
         write_json(directory / 'solution.json', state)
         write_json(directory / 'report.json', report)
@@ -149,7 +203,7 @@ def finish(session, cfg, path, views):
         entry.meta.update(quality_report='report.json', independent_verified=False,
                           serial=doc['serial'], board=doc['board'])
         if cfg.verify_after:
-            heldout = dict(doc, views=views[cfg.min_samples:])
+            heldout = dict(doc, views=heldout_views)
             if heldout['views']:
                 validation = verify(state, heldout, min_views=cfg.verify_samples)
                 save_overlays(state, heldout, directory / 'verify_overlays')
