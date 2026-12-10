@@ -1,0 +1,182 @@
+{
+  "slug": "piper_calibrate_hybrid",
+  "task": "piper wrist camera hand-eye calibration (aim + adaptive walk, ChArUco + AprilGrid hybrid v3 sheet)",
+  "mode": "calibrate",
+  "root": "outputs/robot_tasks",
+  "robot": {
+    "kind": "agx_piper",
+    "name": "piper_x",
+    "options": {
+      "model": "piper_x",
+      "interface": "auto",
+      "channel": "auto",
+      "firmware": "default",
+      "enable_on_connect": false,
+      "configure_on_connect": true,
+      "speed_percent": 20,
+      "ik_backend": "drake",
+      "has_gripper": true
+    },
+    "limits": {
+      "max_velocity": 3.0,
+      "max_step_rad": 0.5,
+      "obstacles": {
+        "note": "Base frame. backend drake checks the URDF's link meshes (convex hulls): margin_m from the obstacles, self_collision.margin_m between non-adjacent links (e.g. the gripper folding onto link1/link2 near the base). Fingers are checked at their widest commanded opening (max_width 0.076 m). The table plane is at the height measured for this desk (blocks.py TABLE_Z_M); the gripper may approach it to grasp; link1 only spins above the base.",
+        "backend": "drake",
+        "margin_m": 0.02,
+        "self_collision": {
+          "margin_m": 0.003
+        },
+        "fixed_joints": {
+          "gripper_joint1": 0.038,
+          "gripper_joint2": -0.038
+        },
+        "attached": [
+          {
+            "link": "link6",
+            "camera": "wrist_camera",
+            "camera_calibration": "robot_toolkit/configs/calibration/piper_x_wrist_d435.json"
+          }
+        ],
+        "obstacles": [
+          {
+            "type": "plane",
+            "name": "table",
+            "point": [
+              0,
+              0,
+              -0.0065
+            ],
+            "normal": [
+              0,
+              0,
+              1
+            ],
+            "ignore_links": [
+              "link1",
+              "gripper_base",
+              "gripper_link1",
+              "gripper_link2"
+            ]
+          }
+        ]
+      },
+      "workspace": {
+        "lower_m": [
+          0.0598,
+          -0.1888,
+          0.1206
+        ],
+        "upper_m": [
+          0.6237,
+          0.3119,
+          0.6142
+        ],
+        "margin_m": 0.01,
+        "step_rad": 0.01,
+        "lower_enabled": [
+          false,
+          true,
+          false
+        ],
+        "floor": {
+          "note": "Fingertips (open, 0.1358 m out of the link6 flange, fingers close along x) stay at or above the table whatever the tool tilt; a flange-height bound only matched them with the tool vertical.",
+          "z_m": -0.005,
+          "points_tool_m": [
+            [
+              0.04,
+              0.0,
+              0.1358
+            ],
+            [
+              -0.04,
+              0.0,
+              0.1358
+            ],
+            [
+              0.0,
+              0.0,
+              0.1358
+            ]
+          ]
+        },
+        "upper_enabled": [
+          true,
+          true,
+          true
+        ]
+      }
+    },
+    "safety": true
+  },
+  "gripper": {
+    "kind": "none"
+  },
+  "collect": {
+    "cameras": [
+      {
+        "kind": "realsense",
+        "name": "wrist_camera",
+        "width": 640,
+        "height": 480,
+        "fps": 30,
+        "depth": false,
+        "serial": "263022075825"
+      }
+    ]
+  },
+  "calibrate": {
+    "kind": "handeye",
+    "eye": "eye_in_hand",
+    "camera": "wrist_camera",
+    "board": "hybrid",
+    "board_preset": "hybrid_v3",
+    "shape": "none",
+    "squares": [
+      5,
+      6
+    ],
+    "square_size": 0.024,
+    "marker_size": 0.018,
+    "aruco_dict": "DICT_5X5_100",
+    "min_corners": 6,
+    "min_samples": 27,
+    "quality_protocol": true,
+    "frames_per_pose": 6,
+    "verify_samples": 8,
+    "verify_after": true,
+    "intrinsics_mode": "auto",
+    "auto": true,
+    "poses": [],
+    "pose_count": 140,
+    "pose_delta_rad": 0.35,
+    "pose_seed": 0,
+    "sweep_step_rad": 0.2,
+    "sweep_reanchor": false,
+    "sweep_joint_weights": [
+      0.0,
+      0.5,
+      0.5,
+      1.0,
+      1.0,
+      1.0
+    ],
+    "settle_s": 0.8,
+    "settle_tol_rad": 5e-05,
+    "settle_timeout_s": 4.0,
+    "board_jitter_px": 0.5,
+    "board_center_tol_px": 150.0,
+    "speed_scale": 0.2,
+    "use_native": false,
+    "require_safety_envelope": false,
+    "safety_path": "",
+    "require_initial_board": true,
+    "aim_at_board": true,
+    "aim_distance_m": 0.4,
+    "aim_iterations": 3,
+    "aim_hint_path": "configs/calibration/piper_x_wrist_d435.json",
+    "aim_grid": false,
+    "path": "",
+    "apply": false
+  }
+}

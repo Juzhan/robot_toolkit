@@ -96,8 +96,13 @@ class HybridDetector:
         tag_dictionary = cv2.aruco.getPredefinedDictionary(tag_id)
         self._grid_board = cv2.aruco.GridBoard(self.grid, self.tag_size, self.tag_gap,
                                                tag_dictionary)
-        self._marker_detector = cv2.aruco.ArucoDetector(
-            tag_dictionary, cv2.aruco.DetectorParameters())
+        # The default CORNER_REFINE_NONE returns integer contour vertices (1-2 px
+        # frame-to-frame jitter on a still arm). SUBPIX is pulled by the tag's inner
+        # bit edges; APRILTAG refinement is sub-pixel unless the tag edges are
+        # exactly parallel to the image axes.
+        parameters = cv2.aruco.DetectorParameters()
+        parameters.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_APRILTAG
+        self._marker_detector = cv2.aruco.ArucoDetector(tag_dictionary, parameters)
 
     def object_grid(self) -> np.ndarray:
         self._ensure()

@@ -16,7 +16,7 @@ import numpy as np
 
 from ..core.mathutils import matrix_to_pose, pose_to_matrix
 from ..core.workspace_guard import held_object_slack
-from ..errors import CalibrationError
+from ..errors import CalibrationError, SafetyViolation
 from .identity import calibration_identity
 from .protocol import capture_station, finish, verify_indices
 from .quality import write_json
@@ -234,6 +234,10 @@ def sweep_stations(robot, cfg, state, need, envelope=None, board=None, hint=None
         if len(stations) >= need:
             return dict(source='grid', stations=stations, start_q=None, abort_on_miss=False,
                         max_joint_error_rad=None, rejected={}, need=need)
+        if getattr(cfg, 'aim_sphere', False):
+            # The operator asked for spherical stations; a random walk is not a substitute.
+            raise CalibrationError(f'only {len(stations)} reachable spherical stations, need '
+                                   f'{need}; the sweep did not start (change distances/tilts or the start pose)')
         print(f'  可行位姿不足目标 {need}，改用自适应游走', flush=True)
     walker = SweepWalker(state.q, cfg, bounds, envelope)
     span = ''
@@ -311,13 +315,34 @@ def _fresh_board(camera, detector, intrinsics):
     return None
 
 
+def _sphere_eyes(cfg, centre, n_up, x_hint, y_hint):
+    """Camera positions on spherical caps around the board centre.
+
+    Each distance contributes the straight-down view plus, for every tilt from the board
+    normal, ``aim_sphere_azimuths`` evenly spaced azimuths, so the viewing direction varies
+    in two angles instead of only following the camera's translation.
+    """
+    count = max(1, int(getattr(cfg, 'aim_sphere_azimuths', 8)))
+    eyes = []
+    for distance in [float(value) for value in cfg.aim_sphere_distances]:
+        for tilt in [float(value) for value in cfg.aim_sphere_tilts_deg]:
+            azimuths = [0.0] if abs(tilt) < 1e-9 else [360.0 * k / count for k in range(count)]
+            for azimuth in azimuths:
+                t, a = np.radians(tilt), np.radians(azimuth)
+                direction = (np.cos(t) * n_up
+                             + np.sin(t) * (np.cos(a) * x_hint + np.sin(a) * y_hint))
+                eyes.append(centre + distance * direction)
+    return eyes
+
+
 def look_at_poses(robot, cfg, board, tcp_to_cam, heights=None, offsets=None, centre_xy=None):
-    """Stations that translate the camera around the board while still looking at it.
+    """Stations that move the camera around the board while still looking at it.
 
     Rotating joints at random swings the viewing angle and pushes the board to the image
     edge; a zero-distortion model then biases the hand-eye range by about a centimetre.
     Here every station keeps the board centred, so the spread comes from real camera
-    translation - exactly what the solve is short of.
+    translation - exactly what the solve is short of. With ``aim_sphere`` the camera sits
+    on spherical caps (distance, tilt, azimuth) instead of a translation grid.
 
     ``heights``/``offsets`` override the aim-grid defaults; the intrinsics sweep passes
     wider offsets so the board reaches the image corners.
@@ -343,59 +368,68 @@ def look_at_poses(robot, cfg, board, tcp_to_cam, heights=None, offsets=None, cen
     # agreed with each other while both sat about 1 deg off.
     preferred = [float(value) for value in (getattr(cfg, 'aim_grid_rolls_deg', None) or [0.0])]
     stations, seen, seed = [], set(), joints_now
-    grid_index = -1
-    for height in [float(value) for value in
-                   (cfg.aim_grid_heights if heights is None else heights)]:
-        for dx in [float(value) for value in
-                   (cfg.aim_grid_offsets if offsets is None else offsets)]:
-            for dy in [float(value) for value in
-                       (cfg.aim_grid_offsets if offsets is None else offsets)]:
-                grid_index += 1
-                start = preferred[grid_index % len(preferred)]
-                eye = centre + n_up * height + x_hint * dx + y_hint * dy
-                z_axis = centre - eye
-                z_axis /= np.linalg.norm(z_axis)
-                x_base = x_hint - z_axis * np.dot(x_hint, z_axis)
-                if np.linalg.norm(x_base) < 1e-6:
+    if getattr(cfg, 'aim_sphere', False) and heights is None and offsets is None:
+        eyes = _sphere_eyes(cfg, centre, n_up, x_hint / np.linalg.norm(x_hint),
+                            y_hint / np.linalg.norm(y_hint))
+    else:
+        eyes = [centre + n_up * float(height) + x_hint * float(dx) + y_hint * float(dy)
+                for height in (cfg.aim_grid_heights if heights is None else heights)
+                for dx in (cfg.aim_grid_offsets if offsets is None else offsets)
+                for dy in (cfg.aim_grid_offsets if offsets is None else offsets)]
+    for grid_index, eye in enumerate(eyes):
+        start = preferred[grid_index % len(preferred)]
+        z_axis = centre - eye
+        z_axis /= np.linalg.norm(z_axis)
+        x_base = x_hint - z_axis * np.dot(x_hint, z_axis)
+        if np.linalg.norm(x_base) < 1e-6:
+            continue
+        x_base /= np.linalg.norm(x_base)
+        y_base = np.cross(z_axis, x_base)
+        joints = None
+        # The wrist cannot twist arbitrarily: a straight look-at is often
+        # unreachable while the same point rolled 30 deg is fine.
+        for roll in rolls:
+            angle = np.radians(start + roll)
+            x_axis = np.cos(angle) * x_base + np.sin(angle) * y_base
+            T_cam = np.eye(4)
+            T_cam[:3, :3] = np.stack([x_axis, np.cross(z_axis, x_axis), z_axis], axis=1)
+            T_cam[:3, 3] = eye
+            target = T_cam @ np.linalg.inv(tcp_to_cam)
+            for candidate_seed in (seed, joints_now, home):
+                candidate = robot.inverse_kinematics(matrix_to_pose(target),
+                                                     seed=candidate_seed)
+                candidate = (None if candidate is None
+                             else np.asarray(candidate, float).ravel())
+                if candidate is None or candidate.size != 6:
                     continue
-                x_base /= np.linalg.norm(x_base)
-                y_base = np.cross(z_axis, x_base)
-                joints = None
-                # The wrist cannot twist arbitrarily: a straight look-at is often
-                # unreachable while the same point rolled 30 deg is fine.
-                for roll in rolls:
-                    angle = np.radians(start + roll)
-                    x_axis = np.cos(angle) * x_base + np.sin(angle) * y_base
-                    T_cam = np.eye(4)
-                    T_cam[:3, :3] = np.stack([x_axis, np.cross(z_axis, x_axis), z_axis], axis=1)
-                    T_cam[:3, 3] = eye
-                    target = T_cam @ np.linalg.inv(tcp_to_cam)
-                    for candidate_seed in (seed, joints_now, home):
-                        candidate = robot.inverse_kinematics(matrix_to_pose(target),
-                                                             seed=candidate_seed)
-                        candidate = (None if candidate is None
-                                     else np.asarray(candidate, float).ravel())
-                        if candidate is None or candidate.size != 6:
-                            continue
-                        if bounds is not None and not _within(candidate, bounds, margin):
-                            continue
-                        error = np.linalg.norm(np.asarray(robot.forward_kinematics(candidate),
-                                                         float)[:3] - target[:3, 3])
-                        if error > 0.003:
-                            continue
-                        joints = candidate
-                        break
-                    if joints is not None:
-                        break
-                if joints is None:
+                if bounds is not None and not _within(candidate, bounds, margin):
                     continue
-                key = tuple(np.round(np.degrees(joints), 1))
-                if key in seen:
+                error = np.linalg.norm(np.asarray(robot.forward_kinematics(candidate),
+                                                 float)[:3] - target[:3, 3])
+                # Rejects IK that did not converge, not small misses: the Piper's host IK
+                # accepts 5 mm, and a station a few mm off still keeps the board centred.
+                if error > 0.006:
                     continue
-                seen.add(key)
-                seed = joints
-                stations.append(dict(id=f'grid_{len(stations) + 1:03d}', q_rad=joints.tolist(),
-                                     eye_m=eye.tolist()))
+                workspace = getattr(robot, 'workspace', None)
+                if workspace is not None:
+                    try:
+                        workspace.check_position(
+                            np.asarray(robot.forward_kinematics(candidate), float))
+                    except Exception:
+                        continue
+                joints = candidate
+                break
+            if joints is not None:
+                break
+        if joints is None:
+            continue
+        key = tuple(np.round(np.degrees(joints), 1))
+        if key in seen:
+            continue
+        seen.add(key)
+        seed = joints
+        stations.append(dict(id=f'grid_{len(stations) + 1:03d}', q_rad=joints.tolist(),
+                             eye_m=eye.tolist()))
     # Nearest-neighbour order keeps the moves short.
     ordered, previous = [], joints_now
     while stations:
@@ -498,6 +532,25 @@ def wait_settled(robot, cfg, minimum_s=None):
         previous = joints
         time.sleep(.02)
     return False
+
+
+def _approach(robot, joints, cfg, native):
+    """Stop at ``joints - approach_rad`` first, so backlash settles on one side.
+
+    Without it each joint reaches a station from whichever side the previous one
+    was, and gear play leaves the link on that side; the camera then sees a pose
+    the encoder does not report. Joints already near their lower limit approach
+    from as far below as the limit allows.
+    """
+    approach = float(getattr(cfg, 'approach_rad', 0.0) or 0.0)
+    if approach <= 0:
+        return True
+    pre = np.asarray(joints, float) - approach
+    bounds = joint_bounds(robot)
+    if bounds is not None:
+        margin = max(0.0, float(getattr(cfg, 'sweep_joint_margin_rad', 0.05)))
+        pre = np.maximum(pre, np.minimum(bounds[0] + margin, np.asarray(joints, float)))
+    return _move_to(robot, pre, cfg, native)
 
 
 def _move_to(robot, joints, cfg, native):
@@ -610,8 +663,18 @@ def run_stations(robot, camera, session, cfg, run, need):
             tag = f'[{len(views) + 1}/{need}] {station["id"]}'
             if getattr(robot, 'protective_stop', lambda: False)():
                 raise CalibrationError('protective stop active')
-            if not _move_to(robot, station['q_rad'], cfg, native):
-                raise CalibrationError(f'{station["id"]}: move did not settle')
+            try:
+                if not _approach(robot, station['q_rad'], cfg, native):
+                    raise CalibrationError(f'{station["id"]}: approach move did not settle')
+                if not _move_to(robot, station['q_rad'], cfg, native):
+                    raise CalibrationError(f'{station["id"]}: move did not settle')
+            except SafetyViolation as exc:
+                # The guard refuses a move before sending it; a sweep or look-at plan can drop
+                # that station, a fixed plan cannot.
+                if run['abort_on_miss']:
+                    raise
+                print(f'{tag} 安全检查拒绝（{exc}），跳过', flush=True)
+                continue
             if not wait_settled(robot, cfg):
                 print(f'{tag} 关节未在 {cfg.settle_timeout_s:g}s 内完全静止，仍继续采集', flush=True)
             if clamp_width is not None:

@@ -69,6 +69,13 @@ class CalibrateOptions:
     # keeps the plain look-at grid. [0, 30, -30] halved the run-to-run translation
     # spread on the UR5 but did not fix the orientation spread.
     aim_grid_rolls_deg: list = field(default_factory=lambda: [0.0])
+    # Spherical look-at stations (needs aim_grid): the camera keeps the board centred from
+    # every combination of distance, tilt from the board normal and azimuth, which spreads
+    # the viewing direction in two angles instead of only translating over the board.
+    aim_sphere: bool = False
+    aim_sphere_distances: list = field(default_factory=lambda: [0.33, 0.42])
+    aim_sphere_tilts_deg: list = field(default_factory=lambda: [0.0, 12.0, 24.0, 34.0])
+    aim_sphere_azimuths: int = 8
     # Intrinsics-only sweep (kind=intrinsics with auto): the same look-at walk, but
     # the offsets reach far enough to push the board into the image corners, which
     # is where distortion is observable. Heights act as camera distances.
@@ -90,6 +97,10 @@ class CalibrateOptions:
     # pose: after 30 stations the board sat at grazing angles and the held-out views
     # failed at 3-6 px. Keep it off unless the board cannot stay in view otherwise.
     sweep_reanchor: bool = False
+    # Same-side approach against joint backlash: each station is first reached at
+    # q - approach_rad, then at q, so every joint arrives moving in the positive
+    # direction. 0 disables it (stations are reached from wherever the last one was).
+    approach_rad: float = 0.0
     safety_path: str = ''
     require_safety_envelope: bool = True
     require_initial_board: bool = True

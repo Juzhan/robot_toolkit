@@ -5,14 +5,14 @@
       "name": "wrist_camera",
       "intrinsics": [
         [
-          604.4064331054688,
+          607.3050309421708,
           0.0,
-          320.6171875
+          325.484845552784
         ],
         [
           0.0,
-          603.32861328125,
-          250.7830810546875
+          605.7173723114828,
+          253.41835770554678
         ],
         [
           0.0,
@@ -21,30 +21,30 @@
         ]
       ],
       "distortion": [
-        0.0,
-        0.0,
+        0.12216878362345576,
+        -0.26896112291881774,
         0.0,
         0.0,
         0.0
       ],
       "tcp_camera": [
         [
-          0.9994593594386744,
-          -0.020636514320941917,
-          -0.025595372767674575,
-          -0.03441450426631199
+          0.9986159369773293,
+          0.04602777935482441,
+          0.025449046004797006,
+          -0.04071630973467051
         ],
         [
-          0.02894876359064436,
-          0.9214123134709239,
-          0.3875065388748076,
-          -0.07135019247779903
+          -0.05184241923210957,
+          0.9429774863691082,
+          0.3287945008195253,
+          -0.06830573707491705
         ],
         [
-          0.0155871073970651,
-          -0.3880379915173789,
-          0.9215115621749685,
-          0.030854569159933107
+          -0.008864196695294542,
+          -0.32965876862092147,
+          0.9440585375326496,
+          0.032672234338833046
         ],
         [
           0.0,
@@ -56,33 +56,44 @@
       "base_camera": null,
       "width": 640,
       "height": 480,
-      "updated": "2026-11-30T21:20:42",
+      "updated": "2026-12-11T01:29:09",
       "meta": {
-        "hand_eye_residual": 5.746819833924348,
         "hand_eye_mode": "eye_in_hand",
         "quality_report": "report.json",
         "independent_verified": false,
         "serial": "263022075825",
         "board": {
-          "pattern": "charuco",
+          "pattern": "hybrid",
+          "preset": "hybrid_v3",
           "squares": [
-            7,
-            10
+            5,
+            6
           ],
-          "square_size": 0.026,
-          "marker_size": 0.0195,
-          "aruco_dict": "DICT_5X5_100"
+          "square_size": 0.024
         },
-        "verify_mean_rms_px": 5.746819833924348,
-        "verify_depth_error_mm": 2.031212720216544,
-        "verify_status": "fail",
-        "verify_drift_trans_mm": 13.136626790793883,
-        "verify_drift_angle_deg": 1.6395904695826606,
-        "run": "/home/jz/ws/outputs/robot_tasks/piper_calibrate_auto/20261130_210504_787516",
-        "board_plane_z_mm": 1.4,
-        "reference": "external camera on same ChArUco board: 25.8 mm (previous extrinsic 46.9 mm)",
-        "solution": "offline_resolve/solve_factory (factory intrinsics)",
-        "verify_depth_status": "pass"
+        "run": "/home/jz/ws/outputs/robot_tasks/piper_calibrate_hybrid/20261211_011327_115920",
+        "hand_eye_residual": 1.9572863770532751,
+        "intrinsics_source": "calibrated_k2",
+        "verify_mean_rms_px": 1.6858508862710089,
+        "verify_worst_rms_px": 3.74250285738097,
+        "verify_status": "warning",
+        "verify_drift_trans_mm": 1.603544237775402,
+        "verify_drift_angle_deg": 0.33673510814135865,
+        "note": "Joint zeros re-set with the AgileX host tool on 2026-12-11 (vs previous: j4 +4.6 deg, j6 +7.1 deg); previous extrinsic invalid for the new zeros.",
+        "solution": "joint hand-eye over two board placements (flat run 20261211_011327 + bent-board run 20261211_012509), shared extrinsic, frozen intrinsics",
+        "runs": [
+          "/home/jz/ws/outputs/robot_tasks/piper_calibrate_hybrid/20261211_011327_115920",
+          "/home/jz/ws/outputs/robot_tasks/piper_calibrate_hybrid_bent/20261211_012509_468143"
+        ],
+        "cross_rms_px": {
+          "flat": 1.988,
+          "bent": 1.908
+        },
+        "single_run_cross_rms_px": {
+          "flat_on_bent": 2.086,
+          "bent_on_flat": 2.141
+        },
+        "bent_run_verify_mean_rms_px": 1.562
       }
     },
     "external_camera": {
