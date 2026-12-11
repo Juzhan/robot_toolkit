@@ -177,7 +177,7 @@ class Station:
         """Build devices from a task config name/path (or a loaded TaskConfig)."""
         from ..calibrate.store import CalibrationStore
         from ..runtime.profiles import build_camera_hub, build_gripper, build_robot
-        from ..task_runner import load_task_config
+        from ..tasks import load_task_config
         source = task if isinstance(task, str) else None
         task = load_task_config(task) if isinstance(task, str) else task
         options = options or task.agent
@@ -911,7 +911,7 @@ class Station:
         """
         from dataclasses import fields
 
-        from ..task_runner import load_task_config
+        from ..tasks import load_task_config
 
         if self.task_source is None:
             raise Rejected('this station was not built from a task config file')

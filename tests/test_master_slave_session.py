@@ -5,8 +5,8 @@ import time
 
 import numpy as np
 
-from robot_toolkit import task_runner
-from robot_toolkit.task_runner import execute, load_task_config
+from robot_toolkit import tasks as task_runner
+from robot_toolkit.tasks import execute, load_task_config
 from robot_toolkit.teleop import session_input
 from robot_toolkit.teleop.session_input import DoublePress, SessionInput
 

@@ -57,10 +57,10 @@ pip install "git+https://github.com/agilexrobotics/pyAgxArm.git"
 
 ```powershell
 # 真实 CAN；默认 auto 选择 Windows agx_cando/0
-python -m robot_toolkit.cli piper-check --model piper_x
+rtk piper-check --model piper_x
 
 # 不接硬件也能验证后端契约
-python -m robot_toolkit.cli piper-check --model piper_x --mock
+rtk piper-check --model piper_x --mock
 ```
 
 输出包括固件、关节角、TCP、使能状态、夹爪宽度和 SDK 配置。`piper-check` 以
@@ -76,10 +76,10 @@ python -m robot_toolkit.cli piper-check --model piper_x --mock
 
 ```powershell
 # 监听 3 秒（默认），列出总线上出现的 CAN ID、帧率和估计在线手臂数
-python -m robot_toolkit.cli piper-scan
+rtk piper-scan
 
 # 指定 channel / 监听时长 / 落盘
-python -m robot_toolkit.cli piper-scan --channel 0 --seconds 5 --json scan.json
+rtk piper-scan --channel 0 --seconds 5 --json scan.json
 ```
 
 判定规则（基于 Piper 固定仲裁 ID）：
@@ -108,9 +108,9 @@ python -m robot_toolkit.cli piper-scan --channel 0 --seconds 5 --json scan.json
 
 ```powershell
 # 只给主臂上电
-python -m robot_toolkit.cli piper-linkage --role leader --yes
+rtk piper-linkage --role leader --yes
 # 断电，只给从臂上电
-python -m robot_toolkit.cli piper-linkage --role follower --yes
+rtk piper-linkage --role follower --yes
 ```
 
 `0xFA` = 示教输入臂（Leader，零力拖动），`0xFC` = 运动输出臂（Follower）。该命令只发
@@ -150,14 +150,13 @@ python -m robot_toolkit.examples.piper_collect `
 - 腕部相机的实际出图帧率由相机自身决定；`fps` 低于相机帧率时会重复取最新帧。
 
 ## 用配置文件启动（推荐）
-任务配置由 `task_runner` 驱动，一个 JSON 就够。仓库外的工作区里已放好
-`configs/tasks/piper_master_slave.json`。日常直接用 `python run.py`
-（跨平台等价 `python run.py`），它会选好解释器和包路径：
+任务配置由 `rtk task` 驱动，一个 JSON 就够，仓库里已放好
+`configs/tasks/piper_master_slave.json`：
 
 ```powershell
-python run.py --list                                   # 列出任务
-python run.py piper_master_slave                       # 直接跑：链路就绪即录，空格结束保存，q 退出（不限时长）
-python run.py piper_master_slave master_slave --dry-run  # 只解析，不连硬件
+rtk task --list                                   # 列出任务
+rtk task piper_master_slave                       # 直接跑：链路就绪即录，空格结束保存，q 退出（不限时长）
+rtk task piper_master_slave master_slave --dry-run  # 只解析，不连硬件
 ```
 
 默认和 UR5 的 `collect` 一样，是**一条命令就开录**：链路就绪后立即录制，按空格结束并保存
@@ -170,11 +169,8 @@ python run.py piper_master_slave master_slave --dry-run  # 只解析，不连硬
 | `collect.max_frames` | `0` | `0` = 单条 episode 不限帧数 |
 | `collect.compress` | `false` | spool 的 `.npz` 帧是否压缩。默认原始帧（~1.5 MB/帧、~3 ms/帧）；压缩只省约 5% 空间却慢 ~20 倍，30 Hz 会「write queue is full」中断 |
 
-`run.py` 的解释器优先级：`ROBOT_TOOLKIT_PYTHON` → 同目录或上级目录的
-`.robot_toolkit_python` 文件 → PATH 里的 `py`/`python`。要用 LeRobot 导出就指向装了
-`lerobot` 的环境。在工作区根目录放一份 `.robot_toolkit_python`，工作区根目录和仓库里的
-`run.py` 都能用到。
-等价的模块命令是 `python -m robot_toolkit.task_runner <task> [mode]`。
+要用 LeRobot 导出，就在装了 `lerobot` 的环境里安装本库并运行 `rtk`。
+等价的模块命令是 `python -m robot_toolkit <task> [mode]`。
 
 关键字段：
 
@@ -217,7 +213,7 @@ python run.py piper_master_slave master_slave --dry-run  # 只解析，不连硬
 仓库自带 `configs/tasks/piper_calibrate.json`，`mode` 是 `calibrate`：
 
 ```powershell
-python run.py piper_calibrate      # 空格=采集一帧，s=求解并保存，q=退出
+rtk task piper_calibrate      # 空格=采集一帧，s=求解并保存，q=退出
 ```
 
 ```json
@@ -236,13 +232,13 @@ python run.py piper_calibrate      # 空格=采集一帧，s=求解并保存，q
 - 主从联动下摆位 = 拖主臂，程序只读从臂 TCP + 腕部相机，**不发运动指令**；
 - `handeye` 需要 `robot.options.tcp_offset` 正确（否则外参偏一个固定量）；
 - `intrinsics` 只采棋盘视角、不读机器人位姿；
-- 输出为 `CalibrationStore` JSON，`python -m robot_toolkit.cli calib-show <path>` 可查看摘要；
+- 输出为 `CalibrationStore` JSON，`rtk calib-show <path>` 可查看摘要；
 - 标定板可用 `assets/board_charuco_300dpi.pdf`（ChArUco）或任意 9×6 棋盘，按实际内角点改 `pattern`。
 
 需要**全自动扫描**时用 `configs/tasks/piper_calibrate_auto.json`（单臂、主机可控，会移动机械臂）：
 
 ```powershell
-python run.py piper_calibrate_auto --yes
+rtk task piper_calibrate_auto --yes
 ```
 
 逐点 `move_j` → 停 `settle_s` → 检测棋盘 → 攒够样本自动求解；检测失败的位姿自动跳过。
@@ -395,7 +391,7 @@ LeRobot 图像数据集；数据保存为 `trajectory.npz` / `trajectory.json`�
 
 ```powershell
 # 先做只读自检，并在示教前关闭 AgileX 上位机
-python -m robot_toolkit.cli piper-check --model piper_x
+rtk piper-check --model piper_x
 
 # 进入零力拖动，开始示教
 python -m robot_toolkit.examples.piper_teach --name piper_01 --speed-percent 20
@@ -479,26 +475,25 @@ python -m robot_toolkit.examples.piper_collect --source teleop --cameras-json ca
 `tasks/` 读取任务 JSON：`robot` 决定用 Piper、UR5e、MuJoCo 还是 mock，
 `gripper` 决定夹爪后端；入口本身不判断机器人。任务 JSON 放在应用层，用
 `--config <path>` 直接指定（或用 `ROBOT_TASK_CONFIG_DIR` 指定配置目录后按任务名
-查找）。下面的命令也可以写成 `python -m robot_toolkit` 或 `python run.py`，
-三者参数完全一致：
+查找）。下面的 `rtk task` 也可以写成 `python -m robot_toolkit`，参数完全一致：
 
 ```powershell
 # 列出可用任务
-python run.py --list
+rtk task --list
 
 # 只看解析结果，不接硬件、不动机器人
-python run.py --config task.json --dry-run
+rtk task --config task.json --dry-run
 
 # 推荐：常驻 Joy-Con 会话
 # B 开始示教 / A 保存 / ZR 切夹爪 / X×2 回放并采集 / Y×2 删除上一条
-python run.py --config task.json session
+rtk task --config task.json session
 
 # 单次调试命令（不使用常驻会话）
-python run.py --config task.json teach
-python run.py --config task.json collect
+rtk task --config task.json teach
+rtk task --config task.json collect
 
 # 不接硬件跑通整个流程
-python run.py --config task.json collect --mock --yes
+rtk task --config task.json collect --mock --yes
 ```
 
 任务 JSON 不需要按操作系统分支，跨平台差异已经收在 CAN / 串口 / 相机适配器里。
@@ -554,7 +549,7 @@ UR5 开门这类任务同样是一份任务 JSON（Robotiq URCap + 腕部/外部
 用通用 runner 的常驻 Joy-Con 会话启动：
 
 ```powershell
-python -m robot_toolkit.task_runner --config open_the_door.json session
+rtk task --config open_the_door.json session
 ```
 
 会话里：
@@ -571,7 +566,7 @@ python -m robot_toolkit.task_runner --config open_the_door.json session
 
 数据在 `outputs/robot_tasks/open_the_door/`。`session` 模式只负责
 Joy-Con 常驻示教/采集；单次 `teach` / `collect --mock` 可用
-`python -m robot_toolkit.task_runner --config open_the_door.json teach` /
+`rtk task --config open_the_door.json teach` /
 `collect` 显式调用。
 
 这份 UR 配置启用了 `replay.continuous=true`（Ruckig/限幅连续参考）和

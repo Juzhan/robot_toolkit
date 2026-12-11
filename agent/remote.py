@@ -229,7 +229,7 @@ class IdleKeeper:
 
 
 def serve(argv=None) -> int:
-    parser = argparse.ArgumentParser(description='Serve one robot_toolkit station over HTTP')
+    parser = argparse.ArgumentParser(prog='rtk serve', description='Serve one robot_toolkit station over HTTP')
     parser.add_argument('task', help='task config name or path, e.g. piper_agent')
     parser.add_argument('--execute', action='store_true', help='allow motion (default: observe only)')
     parser.add_argument('--mock', action='store_true')

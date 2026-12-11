@@ -16,7 +16,7 @@ metadata:
 # Robot station client
 
 A **station** owns one arm, its gripper and cameras. It is started on the robot
-machine (`python -m robot_toolkit.agent.remote serve <task> --execute`), and every
+machine (`rtk serve <task> --execute`), and every
 client (this skill, StrangeLoop, UNI, scripts) talks to it over HTTP. Safety,
 planning, joint limits, the workspace floor, recording and scene judging all
 live in the station; a client never commands servos directly.

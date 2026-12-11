@@ -94,7 +94,7 @@ python -m robot_toolkit.examples.piper_collect --source teleop --yes
 python -m robot_toolkit.examples.piper_collect --source trajectory --name piper_02
 
 # 按任务 JSON 启动：示教 -> 回放 -> 采集（可带相机）
-python -m robot_toolkit.task_runner --config task.json
+rtk task --config task.json
 ```
 
 所有入口共用同一个装配层：
@@ -115,5 +115,5 @@ build_teleop_session()
 * `piper_teach`：键盘空格 + 拖动示教，采关节轨迹；
 * `joycon_teleop`：Joy-Con 连续笛卡尔遥操作，不产生示教轨迹；
 * `piper_collect --source trajectory`：把 `piper_teach` 轨迹转成数据集；
-* `task_runner`：读取任务 JSON，`robot` / `gripper` 决定后端；
+* `rtk task`（`robot_toolkit.tasks`）：读取任务 JSON，`robot` / `gripper` 决定后端；
   按 `mode` 组织示教、回放和采集，回放时可按 `collect.fps` 同步记录相机帧。

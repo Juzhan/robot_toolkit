@@ -1,15 +1,14 @@
-"""Unified command line: internal checks, demos and calibration helpers.
+"""``rtk``: one command line for the toolkit (installed by ``pip install -e .``).
 
-    python -m projects.robot_toolkit.cli info
-    python -m projects.robot_toolkit.cli doctor
-    python -m projects.robot_toolkit.cli selftest
-    python -m projects.robot_toolkit.cli demo --out outputs/robot_toolkit_demo
-    python -m projects.robot_toolkit.cli calib-handeye --demo
-    python -m projects.robot_toolkit.cli calib-intrinsics --synthetic
-    python -m projects.robot_toolkit.cli calib-show path/to/calibration.json
-    python -m projects.robot_toolkit.cli calib-contact collect --url http://HOST:8770 --out s.npz --yes
+    rtk doctor                         which optional SDKs are installed
+    rtk selftest                       offline checks of the core maths
+    rtk task --list                    task configs (configs/tasks/*.json)
+    rtk task ur5e_calibrate calibrate --yes
+    rtk serve ur5e_agent --execute     the robot station over HTTP (--image-channels: shared-memory frames)
+    rtk nudge ur5e_agent 0 0 3 --yes   move the control point 3 cm up
+    rtk calib-show path/to/calibration.json
 
-Nothing in the demo touches hardware.
+``python -m robot_toolkit.cli ...`` is the same. Nothing in ``demo``/``selftest`` touches hardware.
 """
 
 from __future__ import annotations
@@ -141,7 +140,7 @@ _DOCTOR_GROUPS = (
     ('连续运动（auto/ruckig 动作流）', 'control', ('ruckig',)),
     ('网格碰撞检查（obstacles.backend = drake）', 'collision', ('pydrake',)),
     ('UR3/UR5/UR10 真机', 'ur', ('rtde_control', 'rtde_receive')),
-    ('Piper / Piper X', 'piper', ('can', 'pyAgxArm')),
+    ('Piper / Piper X', 'piper-sdk', ('can', 'pyAgxArm')),
     ('Robotiq Modbus', 'modbus', ('pymodbus',)),
     ('RealSense 深度相机', 'cameras', ('pyrealsense2',)),
     ('Agent HTTP 服务（robot_toolkit.agent.uni）', 'server', ('fastapi', 'uvicorn')),
@@ -178,7 +177,7 @@ def cmd_doctor(args) -> int:
         for name, extra in missing:
             target = f'pip install -e ".[{extra}]"' if extra else '核心依赖，必须安装'
             print(f'  {name:14s} {target}')
-        print('\n常用组合：pip install -e ".[vision,control,ur,cameras,server,dev]"')
+        print('\n整机一次装齐：pip install -e ".[ur5]"（UR）或 pip install -e ".[piper]"（Piper）')
     else:
         print('\n所有可选模块均已安装。')
     return 0
@@ -510,7 +509,7 @@ def cmd_station_check(args) -> int:
 
     if args.task:
         from .agent import blocks
-        from .task_runner import load_task_config
+        from .tasks import load_task_config
 
         check(f'task config {args.task} builds (mock devices)', build)
         try:
@@ -833,10 +832,16 @@ def cmd_drag_envelope(args) -> int:
 
 # ----------------------------------------------------------------------- main
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog='robot_toolkit',
-                                     description='Robot-agnostic teleop / teach / collect / calib toolkit')
+    parser = argparse.ArgumentParser(
+        prog='rtk', description='robot_toolkit: one command for tasks, the station, calibration and checks')
     parser.add_argument('--version', action='version', version=__version__)
     subparsers = parser.add_subparsers(dest='command')
+
+    # Forwarded verbatim to their own CLIs (see main); listed here for --help.
+    subparsers.add_parser('task', add_help=False,
+                          help='run a task config: rtk task --list | rtk task <task> [mode] [--mock|--yes]')
+    subparsers.add_parser('serve', add_help=False,
+                          help='serve a station over HTTP: rtk serve <task> [--execute] [--port 8770]')
 
     info = subparsers.add_parser('info', help='print the shared contract')
     info.set_defaults(func=cmd_info)
@@ -1000,7 +1005,23 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+_FORWARDED = {
+    'task': ('robot_toolkit.tasks.cli', 'main'),
+    'serve': ('robot_toolkit.agent.remote', 'serve'),
+}
+
+
 def main(argv=None) -> int:
+    # Output is partly Chinese; do not depend on the terminal code page.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding='utf-8', errors='replace')
+        except Exception:
+            pass
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] in _FORWARDED:
+        module, function = _FORWARDED[argv[0]]
+        return int(getattr(importlib.import_module(module), function)(argv[1:]) or 0)
     parser = build_parser()
     args = parser.parse_args(argv)
     if not getattr(args, 'command', None):

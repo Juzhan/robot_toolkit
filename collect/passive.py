@@ -3,7 +3,7 @@
 Nothing is commanded: the backend is expected to be connected read-only, so the
 loop only reads the robot state and any leader joints the backend exposes and
 writes state/action/image frames.  Shared by ``examples.piper_collect`` and the
-config-driven ``task_runner``.
+config-driven task runner (``rtk task``).
 """
 from __future__ import annotations
 

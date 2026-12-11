@@ -282,7 +282,7 @@ def execute(task: TaskConfig, mode: str | None = None, name: str | None = None,
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog='piper-task',
+        prog='rtk task',
         description='按任务 JSON 启动 Piper X 示教 / 回放 / 采集')
     parser.add_argument('task', nargs='?', help='任务配置名，或 JSON 路径')
     parser.add_argument('action', nargs='?', choices=MODES,
@@ -316,7 +316,7 @@ def main(argv=None) -> int:
         print_configs()
         return 0
     if args.config and args.task in MODES and args.action is None:
-        # ``python run.py --config task.json collect``: the first positional is
+        # ``rtk task --config task.json collect``: the first positional is
         # the action, not a task name.
         args.action, args.task = args.task, None
     if not args.task and not args.config:

@@ -1,32 +1,29 @@
 # 真机运行
 
 本文件讲现场怎么把解释器、SDK 和配置对齐，以及一条命令验证机械臂能不能动。
-所有命令都在**仓库根目录的父目录**执行（或先 `pip install -e .`）。
+先按 README 的「安装」装好（`pip install -e ".[ur5]"` 或 `".[piper]"`），之后在任意目录用 `rtk`。
 
 ## 1. 解释器与依赖
 
-不需要 activate。`run.py` 按下面的顺序选解释器，三个平台一致：
+`rtk` 装在哪个虚拟环境里，就用哪个环境的解释器；激活该环境，或直接写全路径
+（Windows `.venv\Scripts\rtk.exe`，Linux `.venv/bin/rtk`）。
 
-1. 环境变量 `ROBOT_TOOLKIT_PYTHON`；
-2. `run.py` 同目录或上级目录的 `.robot_toolkit_python`（内容为解释器路径，已 gitignore）；
-3. 当前运行 `run.py` 的解释器。
-
-用 `python -m robot_toolkit.cli doctor` 核对，它会打印解释器、平台和每个 SDK 是否就绪：
+用 `rtk doctor` 核对，它会打印解释器、平台和每个 SDK 是否就绪：
 
 ```bash
-python -m robot_toolkit.cli doctor
+rtk doctor
 ```
 
 | 缺什么 | 影响 | 处理 |
 |---|---|---|
-| `rtde_control` | UR5e 连接直接报错 | `pip install -r requirements/ur5.txt` |
-| `pyrealsense2` | 相机打不开 | `pip install -r requirements/cameras.txt` |
-| `pyAgxArm` | Piper 连不上 CAN | `pip install -r requirements/piper.txt` |
-| `fastapi` / `uvicorn` | agent 服务起不来 | `pip install -r requirements/server.txt` |
-| `pydrake` | 配置选了 `drake` 碰撞/IK 后端的工作站启动时报缺 Drake | `pip install -r requirements/collision.txt` |
+| `rtde_control` | UR5e 连接直接报错 | `pip install -e ".[ur]"` |
+| `pyrealsense2` | 相机打不开 | `pip install -e ".[cameras]"` |
+| `pyAgxArm` | Piper 连不上 CAN | `pip install -e ".[piper-sdk]"` |
+| `fastapi` / `uvicorn` | agent 服务起不来 | `pip install -e ".[server]"` |
+| `pydrake` | 配置选了 `drake` 碰撞/IK 后端的工作站启动时报缺 Drake | `pip install -e ".[collision]"` |
 
-agent 工作站一次装齐：`pip install -r requirements/station.txt -r requirements/piper.txt`
-（通用部分：RealSense、连续运动、Drake；再加机械臂驱动，UR 换成 `ur5.txt`）。
+整机一次装齐：UR 用 `pip install -e ".[ur5]"`，Piper 用 `pip install -e ".[piper]"`
+（机械臂驱动 + RealSense + 视觉 + 连续运动；Piper 另含 Drake）。
 SAM3 分割和双目深度是单独运行的服务，不在这些清单里。
 
 ## 2. 只读检查（不动机器人）
@@ -53,7 +50,7 @@ r.disconnect()
 
 ```python
 import numpy as np
-from robot_toolkit.task_runner import load_task_config
+from robot_toolkit.tasks import load_task_config
 from robot_toolkit.runtime.profiles import build_robot
 
 task = load_task_config("ur5e_agent")
@@ -72,7 +69,7 @@ robot.disconnect()
 先 `--mock` 只看计划：
 
 ```bash
-python -m robot_toolkit.cli nudge ur5e_agent 0 0 3 --mock
+rtk nudge ur5e_agent 0 0 3 --mock
 # start xyz_m [0.0, 0.0, 0.0]
 # delta_m [0.0, 0.0, 0.03]
 # mock: nothing sent to hardware
@@ -81,7 +78,7 @@ python -m robot_toolkit.cli nudge ur5e_agent 0 0 3 --mock
 真机必须显式确认（**会让机械臂动**，先确认工作区无人、急停在手）：
 
 ```bash
-python -m robot_toolkit.cli nudge ur5e_agent 0 0 3 --yes
+rtk nudge ur5e_agent 0 0 3 --yes
 # accepted=True outcome=completed reason=completed
 # end xyz_m [...]
 ```
@@ -95,7 +92,7 @@ python -m robot_toolkit.cli nudge ur5e_agent 0 0 3 --yes
 全程只读连接，不使能、不运动。它用来给任务判据取数值、定阈值。
 
 ```bash
-python -m robot_toolkit.cli red-cube piper_agent --camera external_camera --repeats 3
+rtk red-cube piper_agent --camera external_camera --repeats 3
 ```
 
 输出每帧一个 JSON，关键字段：
@@ -118,7 +115,7 @@ python -m robot_toolkit.cli red-cube piper_agent --camera external_camera --repe
 带目标区域判定（区域自定，这里是示意）：
 
 ```bash
-python -m robot_toolkit.cli red-cube piper_agent --camera external_camera \
+rtk red-cube piper_agent --camera external_camera \
   --goal-lower 0.20 -0.05 0.00 --goal-upper 0.40 0.15 0.06 --tolerance-m 0.02
 ```
 
@@ -189,8 +186,8 @@ Piper 的 3 mm 余量是用历次真机运行记录的姿态核对过的：正�
 重力项由 Drake 按 URDF 计算，参数和每个关节的阈值从空载运动中拟合：
 
 ```bash
-python -m robot_toolkit.cli calib-contact collect --url http://HOST:8770 --out data/contact_samples.npz --yes
-python -m robot_toolkit.cli calib-contact fit data/contact_samples.npz \
+rtk calib-contact collect --url http://HOST:8770 --out data/contact_samples.npz --yes
+rtk calib-contact fit data/contact_samples.npz \
     --out robot_toolkit/configs/calibration/piper_x_contact.json --fixed gripper_joint1=0.038 gripper_joint2=-0.038
 ```
 
@@ -234,7 +231,7 @@ StrangeLoop 的真机后端把它作为 `invoke(operation="look_back")` 开放�
 
 ```bash
 # 机器人机器：默认只观察、只监听本机；--execute 允许运动，--host 0.0.0.0 才对外开放
-python -m robot_toolkit.agent.remote serve piper_agent --execute --host 0.0.0.0 --port 8770
+rtk serve piper_agent --execute --host 0.0.0.0 --port 8770
 # 首次启动生成令牌 ~/.config/robot_toolkit/station.token（0600），或用 ROBOT_STATION_TOKEN 指定
 ```
 
@@ -291,9 +288,9 @@ python robot_toolkit/examples/stack_blocks.py --yes --station-url http://127.0.0
 ```bash
 # 只读，不动机器人：--task 用模拟设备构建配置（Drake 碰撞/IK、标定、接触模型）并探测 SAM3 与双目深度服务；
 # --url 检查运行中的工作站：令牌、能否运动/是否被 block、机械臂状态与力矩、每个相机出图。全部通过退出码为 0
-python -m robot_toolkit.cli station-check --task piper_agent --url http://127.0.0.1:8770
+rtk station-check --task piper_agent --url http://127.0.0.1:8770
 # 改了任务配置后免重启生效（servo 进行中会拒绝；改错了直接报错，原配置不变）
-python -m robot_toolkit.cli station-reload --url http://127.0.0.1:8770
+rtk station-reload --url http://127.0.0.1:8770
 ```
 
 - 热重载生效的 `agent` 字段：容差、`joint_margin_rad`、`move_options`（速度/加速度）、超时、夹爪死区、
@@ -363,7 +360,7 @@ robot_toolkit，设 `ROBOT_STATION_URL` 和令牌即可；运动命令必须加 
 
 ```powershell
 pip install -e ".[ur,cameras,server,vision,control]"
-python -m robot_toolkit.cli doctor
+rtk doctor
 ```
 
 ### 网络（必须先做对）
@@ -391,13 +388,13 @@ ping 192.168.1.50
 cd D:\ws\robot          # 仓库的父目录
 
 # 只读：能读状态、拍照，运动请求一律拒绝
-python -m robot_toolkit.agent.remote serve ur5e_agent
+rtk serve ur5e_agent
 
 # 允许运动；--host 0.0.0.0 才接受其他机器的连接
-python -m robot_toolkit.agent.remote serve ur5e_agent --execute --host 0.0.0.0 --port 8770
+rtk serve ur5e_agent --execute --host 0.0.0.0 --port 8770
 
 # 不接硬件，先验证配置、令牌和端口
-python -m robot_toolkit.agent.remote serve ur5e_agent --mock --execute
+rtk serve ur5e_agent --mock --execute
 ```
 
 - 默认只监听 `127.0.0.1:8770`。
@@ -411,7 +408,7 @@ python -m robot_toolkit.agent.remote serve ur5e_agent --mock --execute
 另开一个终端检查（只读，不动机器人）：
 
 ```powershell
-python -m robot_toolkit.cli station-check --url http://127.0.0.1:8770
+rtk station-check --url http://127.0.0.1:8770
 ```
 
 客户端用法不变：

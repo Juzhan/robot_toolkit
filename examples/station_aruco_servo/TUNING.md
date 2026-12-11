@@ -6,36 +6,34 @@
 
 ## 0. 启动命令（Windows PowerShell，在 `D:\ws\robot` 下）
 
+先按根目录 README 安装（`pip install -e ".[ur5]"`），并激活该环境。下面的命令都在仓库根目录 `robot_toolkit\` 下运行。
+
 ```powershell
 # 1) 启动 station（独占机械臂和相机；也可以在 VS Code 里运行任务 "UR station 8770"）
 #    --image-channels：同时把相机帧镜像到共享内存，供本机算法和 --detect shm 使用（见第 4 节）
-cd D:\ws\robot\robot_toolkit
-$env:PYTHONPATH = 'D:\ws\robot'
-$env:ROBOT_SAM3_URL = 'http://10.76.7.228:16767'
-D:\app\conda\python.exe -m robot_toolkit.agent.remote serve ur5e_agent --execute --host 0.0.0.0 --port 8770 --image-channels
+$env:ROBOT_SAM3_URL = 'http://10.76.7.228:16767'      # 只有场景任务要用 SAM3 时才需要
+rtk serve ur5e_agent --execute --host 0.0.0.0 --port 8770 --image-channels
 # 停止：在这个终端按 Ctrl+C，让它正常停机，不要直接关窗口或强杀进程
 
 # 2) 另开一个终端，下面的命令都在这里运行
-cd D:\ws\robot
-$env:PYTHONPATH = 'D:\ws\robot'
-$servo = 'robot_toolkit\examples\station_aruco_servo\station_aruco_servo.py'
+$servo = 'examples\station_aruco_servo\station_aruco_servo.py'
 
 # 只检测、不动（确认能看到 marker）
-D:\app\conda\python.exe $servo --url http://127.0.0.1:8770 --read-only --duration 5
+python $servo --url http://127.0.0.1:8770 --read-only --duration 5
 
 # 保守默认参数（新场景先用这个）
-D:\app\conda\python.exe $servo --url http://127.0.0.1:8770 --execute --yes --control ibvs `
-    --stream-mode velocity --distance .30 --duration 30 --log robot_toolkit\outputs\ibvs_default.jsonl
+python $servo --url http://127.0.0.1:8770 --execute --yes --control ibvs `
+    --stream-mode velocity --distance .30 --duration 30 --log outputs\ibvs_default.jsonl
 
 # UR5 快速跟手参数
-D:\app\conda\python.exe $servo --url http://127.0.0.1:8770 --execute --yes --control ibvs `
+python $servo --url http://127.0.0.1:8770 --execute --yes --control ibvs `
     --stream-mode velocity --distance .30 --control-hz 60 --servo-rate-hz 125 --gain 3 `
     --max-linear-speed .50 --max-angular-speed 1.5 --max-joint-speed 1.0 --max-joint-accel 8 `
     --max-joint-jerk 120 --feedforward .7 --ff-window .08 --ff-max-speed .7 `
-    --duration 30 --log robot_toolkit\outputs\ibvs_fast.jsonl
+    --duration 30 --log outputs\ibvs_fast.jsonl
 
 # 分析日志
-D:\app\conda\python.exe robot_toolkit\examples\station_aruco_servo\analyze_servo_log.py robot_toolkit\outputs\ibvs_fast.jsonl
+python examples\station_aruco_servo\analyze_servo_log.py outputs\ibvs_fast.jsonl
 ```
 
 注意事项：

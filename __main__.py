@@ -1,4 +1,4 @@
-"""``python -m robot_toolkit`` is the same task CLI as ``run.py``."""
+"""``python -m robot_toolkit`` is the task CLI, the same as ``rtk task``."""
 
 from .tasks.cli import main
 

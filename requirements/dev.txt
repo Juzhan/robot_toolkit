@@ -1,3 +1,0 @@
-# Tests and the offline self-check.
--r base.txt
-pytest>=7

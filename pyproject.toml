@@ -27,7 +27,17 @@ classifiers = [
 ]
 dependencies = ["numpy>=1.23"]
 
+[project.scripts]
+# One command for everything: rtk doctor | task | serve | calib-* | nudge | ... (rtk --help)
+rtk = "robot_toolkit.cli:main"
+
 [project.optional-dependencies]
+# ---- whole-robot presets: install one of these for a real station -------------------
+# UR3/5/10 + RealSense + Robotiq (URCap socket): station, calibration, visual servo.
+ur5 = ["robot-toolkit[ur,cameras,vision,control]"]
+# AgileX Piper + RealSense; Drake for its mesh collision model / IK / planning.
+piper = ["robot-toolkit[piper-sdk,cameras,vision,control,collision]"]
+# ---- components ----------------------------------------------------------------------
 vision = ["opencv-python>=4.8,<5", "scipy>=1.10"]
 reconstruction = ["open3d>=0.19,<0.20"]
 control = ["ruckig>=0.12"]
@@ -54,7 +64,7 @@ voice = ["comtypes>=1.2 ; sys_platform == 'win32'"]
 # commit without a PyTorch build; pick its CUDA extra by hand (robot/ik.py). The CPU
 # alternative is DrakeIK from the collision extra (ik_backend = "drake").
 ik = ["robokit @ git+https://github.com/openrobokit/robokit.git@736f112"]
-piper = [
+piper-sdk = [
     "python-can>=4.0",
     "pyAgxArm @ git+https://github.com/agilexrobotics/pyAgxArm.git",
     "python-can-agx-cando @ git+https://github.com/agilexrobotics/python-can-agx-cando.git ; sys_platform == 'win32'",
@@ -83,7 +93,8 @@ packages = [
 ]
 
 [tool.setuptools.package-data]
-# Demo task configs ship with the package so `python run.py <demo>` works after install.
+# Task configs ship with the package; hardware assets (URDFs) are read from the checkout,
+# so install editable from a clone: pip install -e ".[ur5]".
 robot_toolkit = ["configs/tasks/*.json", "configs/external_tools.json",
                  "configs/scene_tasks/*.json", "configs/scene_objects.json",
                  "assets/audio/*.wav",

@@ -3,7 +3,7 @@ from pathlib import Path
 import numpy as np
 
 from robot_toolkit.agent.station import Station
-from robot_toolkit.task_runner import load_task_config
+from robot_toolkit.tasks import load_task_config
 
 TASK = Path(__file__).resolve().parents[1] / 'configs' / 'tasks' / 'ur5e_agent.json'
 

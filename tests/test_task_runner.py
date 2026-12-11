@@ -7,11 +7,11 @@ import queue
 import numpy as np
 import pytest
 
-import robot_toolkit.task_runner as task_runner
+import robot_toolkit.tasks as task_runner
 from robot_toolkit.tasks import constants as task_constants
 from robot_toolkit.tasks import session as task_session
 from robot_toolkit.tasks import teach as task_teach
-from robot_toolkit.task_runner import (dataset_root, execute,
+from robot_toolkit.tasks import (dataset_root, execute,
                                        load_task_config, lerobot_root,
                                        trajectory_root)
 from robot_toolkit.teach import Trajectory, save_trajectory

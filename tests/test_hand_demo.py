@@ -196,7 +196,7 @@ def test_lerobot_delete_preserves_depth_sidecar(tmp_path):
 
 
 def test_hand_demo_mode_is_config_driven(tmp_path):
-    from robot_toolkit.task_runner import execute, load_task_config
+    from robot_toolkit.tasks import execute, load_task_config
 
     payload = {
         'slug': 'hand_task',
@@ -230,7 +230,7 @@ def test_hand_demo_mode_is_config_driven(tmp_path):
 def test_joycon_keys_map_to_record_actions():
     import queue
 
-    from robot_toolkit.task_runner import _JoyConKeys
+    from robot_toolkit.tasks import _JoyConKeys
 
     class Hub:
         def __init__(self):
@@ -263,7 +263,7 @@ def test_joycon_keys_map_to_record_actions():
 
 
 def test_hand_demo_rejects_unknown_input(tmp_path):
-    from robot_toolkit.task_runner import load_task_config
+    from robot_toolkit.tasks import load_task_config
 
     payload = {
         'slug': 'hand_task', 'task': 'hand task', 'mode': 'hand_demo',

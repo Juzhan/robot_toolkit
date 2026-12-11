@@ -1,7 +1,0 @@
-# What an agent station needs on any arm (python -m robot_toolkit.agent.remote serve
-# <task> --execute): cameras, continuous motion and Drake collision checking / IK /
-# planning. Add the arm's driver file: -r piper.txt, -r ur5.txt, ... Perception
-# services (SAM3, stereo depth) run separately; see docs/real_robot_run.md.
--r cameras.txt
--r control.txt
--r collision.txt

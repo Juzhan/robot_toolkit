@@ -9,7 +9,7 @@
 #   loginctl enable-linger $USER                     # optional: run without a login session
 #
 # Edit the task config, then apply what can change live without a restart:
-#   python -m robot_toolkit.cli station-reload --url http://127.0.0.1:8770
+#   rtk station-reload --url http://127.0.0.1:8770
 # Device, camera, calibration or recording changes need: systemctl --user restart robot-station
 #
 # The station runs with --execute: it accepts motion from any client holding the token.
@@ -22,11 +22,10 @@ After=network-online.target
 Type=simple
 # EDIT: the directory that contains the robot_toolkit checkout (task paths resolve from it).
 WorkingDirectory=%h/ws
-Environment=PYTHONPATH=%h/ws
 Environment=PYTHONUNBUFFERED=1
-# EDIT: the interpreter with the station requirements (requirements/station.txt + the arm's
-# driver file); EDIT: the task config name. --host 0.0.0.0 exposes the arm to the network.
-ExecStart=%h/ws/RealSense-Stereo-Trial/.venv-linux/bin/python -m robot_toolkit.agent.remote serve piper_agent --execute --host 0.0.0.0 --port 8770
+# EDIT: the venv where robot_toolkit is installed (pip install -e ".[piper]" or ".[ur5]");
+# EDIT: the task config name. --host 0.0.0.0 exposes the arm to the network.
+ExecStart=%h/ws/robot_toolkit/.venv/bin/rtk serve piper_agent --execute --host 0.0.0.0 --port 8770
 # SIGTERM stops the server and closes the devices; give them time to let go.
 KillSignal=SIGTERM
 TimeoutStopSec=30

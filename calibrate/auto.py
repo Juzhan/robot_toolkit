@@ -277,7 +277,7 @@ def _resolve_config_path(path):
     """Resolve a config-relative path against the CWD, the package and its parent.
 
     Task configs name files like ``robot_toolkit/configs/calibration/...`` but
-    ``run.py`` chdirs into the package directory, so a plain relative open looks
+    the task runner may run from inside the package directory, so a plain relative open looks
     one level too deep and silently fails.
     """
     candidate = Path(path).expanduser()

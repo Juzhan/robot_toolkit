@@ -160,29 +160,29 @@ ChArUco 板坐标系，一幅图从 42 个角点变成 186 个（v2），PnP 位
 
 ## 运行
 
-仓库根目录（`run.py` 所在）执行，或在父目录用 `python -m robot_toolkit.tasks.cli`：
+装好本库后（见根目录 README「安装」），任意目录执行：
 
 ```powershell
 # 自动扫描标定（会动机械臂；确认工作区无人、急停在手）
-python run.py ur5e_calibrate calibrate --yes
+rtk task ur5e_calibrate calibrate --yes
 
 # 单独标内参：自动把板扫到画面四边（需要已有的手眼外参当运动提示）
-python run.py ur5e_intrinsics calibrate --yes
+rtk task ur5e_intrinsics calibrate --yes
 
 # 同一台设备、双图案板 + 面板形变（推荐先拿它和上一份结果对比）
-python run.py ur5e_calibrate_hybrid calibrate --yes
+rtk task ur5e_calibrate_hybrid calibrate --yes
 
 # Piper X 腕部相机，双图案板 v3，对准后游走
-python run.py piper_calibrate_hybrid calibrate --yes
+rtk task piper_calibrate_hybrid calibrate --yes
 
 # 现有 ChArUco 板，只把板面弯曲当优化变量
-python run.py ur5e_calibrate_shape calibrate --yes
+rtk task ur5e_calibrate_shape calibrate --yes
 
 # 不接硬件，先看配置解析出的计划
-python run.py ur5e_calibrate calibrate --dry-run
+rtk task ur5e_calibrate calibrate --dry-run
 
 # 只读检查配置能否构建（mock 设备）
-python run.py ur5e_calibrate calibrate --mock
+rtk task ur5e_calibrate calibrate --mock
 ```
 
 手动摆位（`auto: false`）时程序会提示逐位姿摆放并回车采集，适合自动扫描不安全或
@@ -303,7 +303,7 @@ j2/j3 约 ∓1.3°。j4 这一项与上面从标定数据估计的零位偏差�
 同时手臂只转腕不动肩，姿态始终可达。
 
 ```powershell
-python run.py ur5e_intrinsics calibrate --yes
+rtk task ur5e_intrinsics calibrate --yes
 ```
 
 | 字段 | 说明 |
