@@ -59,13 +59,14 @@ class CameraHub:
         self.close()
         return False
 
-    def snapshot(self, strict: bool = True, stale_s: float | None = None) -> dict[str, CameraFrame]:
+    def snapshot(self, strict: bool = True, stale_s: float | None = None,
+                 depth: bool = True) -> dict[str, CameraFrame]:
         limit = self.stale_s if stale_s is None else float(stale_s)
         now = time.perf_counter()
         frames = {}
         stale = []
         for name, camera in self.cameras.items():
-            frame = camera.snapshot()
+            frame = camera.snapshot() if depth else camera.snapshot(depth=False)
             if frame.rgb is None:
                 stale.append(f'{name}: no frame')
             elif limit > 0 and frame.age(now) > limit:

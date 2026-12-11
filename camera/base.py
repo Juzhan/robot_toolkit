@@ -89,11 +89,14 @@ class Camera(abc.ABC):
 
     # ------------------------------------------------------------------ data
     @abc.abstractmethod
-    def read(self) -> CameraFrame:
-        """Return the newest frame (never blocks on the camera driver)."""
+    def read(self, depth: bool = True) -> CameraFrame:
+        """Return the newest frame (never blocks on the camera driver).
 
-    def snapshot(self) -> CameraFrame:
-        frame = self.read()
+        ``depth=False`` lets a driver skip producing depth the caller will not use.
+        """
+
+    def snapshot(self, depth: bool = True) -> CameraFrame:
+        frame = self.read() if depth else self.read(depth=False)
         frame.intrinsics = None if self.intrinsics is None else self.intrinsics.copy()
         frame.distortion = None if self.distortion is None else self.distortion.copy()
         frame.T_world_camera = (None if self.T_world_camera is None
@@ -138,6 +141,8 @@ class ThreadedCamera(Camera):
         """Publish owned arrays; the producer must not mutate them afterwards.
 
         Readers retain these buffers while copying outside the publication lock.
+        ``depth`` may also be a thread-safe callable returning the owned array, so
+        costly depth processing only runs for readers that ask for depth.
         """
         stamp = time.perf_counter()
         color_meta = dict(color_meta or {})
@@ -152,13 +157,18 @@ class ThreadedCamera(Camera):
             self._depth_meta = depth_meta
         self.frames_seen += 1
 
-    def read(self) -> CameraFrame:
+    def read(self, depth: bool = True) -> CameraFrame:
+        want_depth = depth
         with self._lock:
             rgb = self._rgb
             depth = self._depth
             stamp = self._stamp
             color_meta = dict(self._color_meta)
             depth_meta = dict(self._depth_meta)
+        if not want_depth:
+            depth = None
+        elif callable(depth):
+            depth = depth()
         rgb = None if rgb is None else rgb.copy()
         depth = None if depth is None else depth.copy()
         return CameraFrame(name=self.name, t=stamp, rgb=rgb, depth=depth,

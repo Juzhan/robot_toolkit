@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -25,6 +26,27 @@ def _import_realsense():
         raise ImportError('RealSense 相机需要 pyrealsense2：pip install pyrealsense2') from None
 
 
+class _AlignedDepth:
+    """Depth of one frameset aligned to colour, computed on first use and cached.
+
+    ``rs.align.process`` holds the GIL for several ms per frame; aligning every
+    frame on the capture thread starved the 100 Hz servo loop (≈27 Hz with two
+    cameras), while most readers (servo observation, recorder) need only RGB.
+    """
+
+    def __init__(self, align, lock, frames):
+        frames.keep()   # outlive the pipeline's frame pool until aligned or superseded
+        self._align, self._lock, self._frames, self._depth = align, lock, frames, None
+
+    def __call__(self):
+        with self._lock:
+            if self._frames is not None:
+                depth = self._align.process(self._frames).get_depth_frame()
+                self._depth = np.asanyarray(depth.get_data()).copy() if depth else None
+                self._frames = None
+            return self._depth
+
+
 class RealSenseCamera(ThreadedCamera):
     def __init__(self, name: str = 'camera', serial: str = '', width: int = 640,
                  height: int = 480, fps: int = 30, depth: bool = False,
@@ -41,6 +63,7 @@ class RealSenseCamera(ThreadedCamera):
         self.gain = gain
         self._pipeline = None
         self._align = None
+        self._align_lock = threading.Lock()
         self.depth_scale = 0.001
         self.distortion = np.zeros(5, dtype=float)
 
@@ -150,8 +173,6 @@ class RealSenseCamera(ThreadedCamera):
                             np.asanyarray(right.get_data()).copy(), meta)
                     with self._lock:
                         self._ir_pair = pair
-            if self._align is not None:
-                frames = self._align.process(frames)
             color = frames.get_color_frame()
             if not color:
                 continue
@@ -167,7 +188,7 @@ class RealSenseCamera(ThreadedCamera):
             if self.depth_enabled:
                 depth_frame = frames.get_depth_frame()
                 if depth_frame:
-                    depth = np.asanyarray(depth_frame.get_data()).copy()
+                    depth = _AlignedDepth(self._align, self._align_lock, frames)
                     depth_meta = {'depth_scale': self.depth_scale,
                                   'hw_time_ms': float(depth_frame.get_timestamp()),
                                   'time_domain': int(depth_frame.get_frame_timestamp_domain()),

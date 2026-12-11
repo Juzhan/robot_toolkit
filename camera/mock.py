@@ -31,7 +31,8 @@ class MockCamera(Camera):
         self._t0 = time.perf_counter()
         return self
 
-    def read(self) -> CameraFrame:
+    def read(self, depth: bool = True) -> CameraFrame:
+        want_depth = depth
         if not self._opened:
             self.open()
         now = time.perf_counter()
@@ -45,7 +46,7 @@ class MockCamera(Camera):
         frame[y0:y1, x0:x1] = (255, 64, 32) if 'wrist' in self.name else (32, 255, 64)
         frame[8:20, 8:20] = (255, 255, 255)
         depth = None
-        if self.depth_enabled:
+        if self.depth_enabled and want_depth:
             depth = np.full((self.height, self.width), 1000, dtype=np.uint16)
             depth[center_y - 4:center_y + 4, center_x - 4:center_x + 4] = 500
         self.frames_seen += 1

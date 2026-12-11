@@ -73,6 +73,19 @@ def test_camera_read_before_first_frame_remains_empty():
     assert frame.rgb is None and frame.depth is None and frame.t == 0.0
 
 
+def test_camera_lazy_depth_runs_only_for_readers_that_want_depth():
+    camera = ThreadedCamera('wrist')
+    calls = []
+    depth = np.full((3, 4), 100, dtype=np.uint16)
+    camera._publish(_image(), lambda: calls.append(1) or depth)
+    rgb_only = CameraHub([camera]).snapshot(strict=False, depth=False)['wrist']
+    assert rgb_only.rgb is not None and rgb_only.depth is None and calls == []
+    full = camera.read()
+    assert np.all(full.depth == 100) and len(calls) == 1
+    full.depth.fill(0)
+    assert np.all(depth == 100)
+
+
 def test_synchronizer_pairs_host_history_not_robot_sdk_time():
     camera = ThreadedCamera('wrist')
     camera._publish(_image())

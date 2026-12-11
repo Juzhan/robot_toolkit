@@ -241,7 +241,7 @@ class Station:
 
     def _recording_sample(self):
         """Cached camera buffers and the arm feedback now, for the recorder; moves nothing."""
-        frames = self.cameras.snapshot(strict=False)
+        frames = self.cameras.snapshot(strict=False, depth=False)
         images = {name: frame.rgb for name, frame in frames.items() if frame.rgb is not None}
         state = self.read()
         robot = {'q': [round(float(v), 5) for v in state.q],
