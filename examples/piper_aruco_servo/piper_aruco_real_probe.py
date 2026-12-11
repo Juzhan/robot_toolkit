@@ -269,7 +269,18 @@ def detect_marker(cv2, detector, object_points, rgb, intrinsics, distortion, mar
     if not candidates:
         return None
     chosen = max(candidates, key=lambda index: scores[index])
-    image_points = corners[chosen].reshape(4, 2).astype(np.float32)
+    return marker_from_corners(cv2, object_points, corners[chosen], intrinsics, distortion,
+                               area=scores[chosen])
+
+
+def marker_from_corners(cv2, object_points, corners, intrinsics, distortion, area=None):
+    """Marker pose and reprojection from 4 detected image corners; ``None`` if unusable."""
+    if corners is None or intrinsics is None:
+        return None
+    image_points = np.asarray(corners, float).reshape(4, 2).astype(np.float32)
+    intrinsics = np.asarray(intrinsics, float)
+    if area is None:
+        area = float(cv2.contourArea(image_points))
     coeffs = None if distortion is None or not np.any(distortion) else np.asarray(distortion, float)
     ok, rvec, tvec = cv2.solvePnP(object_points, image_points, np.asarray(intrinsics, float),
                                   coeffs, flags=cv2.SOLVEPNP_IPPE_SQUARE)
@@ -291,7 +302,7 @@ def detect_marker(cv2, detector, object_points, rgb, intrinsics, distortion, mar
     pixel_error = float(np.linalg.norm(center - [intrinsics[0, 2], intrinsics[1, 2]]))
     return {'T_camera_marker': transform, 'corners': image_points,
             'center_uv': center, 'pixel_error_px': pixel_error,
-            'reprojection_error_px': reprojection, 'area': scores[chosen]}
+            'reprojection_error_px': reprojection, 'area': area}
 
 
 def desired_camera_pose(T_base_marker, current_camera, distance, roll_deg):

@@ -140,6 +140,34 @@ class SafeRobot(RobotBackend):
         self._last_servo, self._last_servo_at = decision.target, now
         return self.inner.servo_j(decision.target, dt)
 
+    def speed_j(self, velocity, acceleration: float, horizon_s: float) -> bool:
+        """Native joint velocity, checked along the straight joint path it covers in ``horizon_s``."""
+        velocity = np.asarray(velocity, dtype=float)
+        state = self.inner.state()
+        if state.q is None:
+            raise SafetyViolation('cannot guard a velocity command without joint state')
+        current = np.asarray(state.q, dtype=float)
+        if velocity.shape != current.shape or not np.isfinite(velocity).all():
+            raise SafetyViolation('joint velocity must be a finite joint vector')
+        if np.any(np.abs(velocity) > self.guard.limits.max_velocity + 1e-9):
+            self.rejected_commands += 1
+            raise SafetyViolation('joint velocity exceeds the hardware limit')
+        ahead = current + velocity * float(horizon_s)
+        try:
+            if self.guard.limits.violates(ahead):
+                raise SafetyViolation('joint velocity heads past the joint limits')
+            for guard in self._path_guards:
+                guard.check_feedback(state)
+                guard.check_path(current, ahead)
+        except Exception:
+            self.rejected_commands += 1
+            self.inner.speed_stop()
+            raise
+        return self.inner.speed_j(velocity, acceleration)
+
+    def speed_stop(self, deceleration: float = 4.0) -> bool:
+        return self.inner.speed_stop(deceleration)
+
     def servo_l(self, pose, dt: float) -> bool:
         """Cartesian servo delegates: the backend runs IK, so validate afterwards."""
         if self._path_guards:

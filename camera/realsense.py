@@ -64,6 +64,7 @@ class RealSenseCamera(ThreadedCamera):
         self._pipeline = None
         self._align = None
         self._align_lock = threading.Lock()
+        self._color_number = None
         self.depth_scale = 0.001
         self.distortion = np.zeros(5, dtype=float)
 
@@ -111,6 +112,7 @@ class RealSenseCamera(ThreadedCamera):
         if self.infrared:
             self.ir_calibration = self._ir_calibration(rs, profile)
         self._stop.clear()
+        self._color_number = None
         self._start_worker()
         self._opened = True
         return self
@@ -176,6 +178,12 @@ class RealSenseCamera(ThreadedCamera):
             color = frames.get_color_frame()
             if not color:
                 continue
+            number = int(color.get_frame_number())
+            if number == self._color_number:
+                # A frameset completed by a new depth/IR frame repeats the old colour
+                # frame; republishing it would look like a new capture to readers.
+                continue
+            self._color_number = number
             rgb = np.asanyarray(color.get_data()).copy()
             depth = None
             depth_meta = {}

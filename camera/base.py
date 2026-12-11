@@ -129,6 +129,10 @@ class ThreadedCamera(Camera):
         self._stamp = 0.0
         self._color_meta: dict = {}
         self._depth_meta: dict = {}
+        # Called on the camera thread with each published ``(rgb, color_meta)``;
+        # e.g. ``camera.shm.FrameRing.write``. A failing sink is recorded, not raised.
+        self.sinks: list = []
+        self.sink_error = ''
 
     def _start_worker(self) -> None:
         self._thread = threading.Thread(target=self._loop, daemon=True, name=f'cam-{self.name}')
@@ -156,6 +160,11 @@ class ThreadedCamera(Camera):
             self._color_meta = color_meta
             self._depth_meta = depth_meta
         self.frames_seen += 1
+        for sink in self.sinks:
+            try:
+                sink(rgb, color_meta)
+            except Exception as exc:  # noqa: BLE001 - a sink must not stop the camera
+                self.sink_error = f'{type(exc).__name__}: {exc}'
 
     def read(self, depth: bool = True) -> CameraFrame:
         want_depth = depth

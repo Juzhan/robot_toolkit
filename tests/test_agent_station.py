@@ -476,3 +476,38 @@ def test_camera_roles_come_from_calibration_or_configuration():
     station.close()
     with pytest.raises(ConfigurationError, match='camera_roles'):
         _station(camera_roles={'wrist': 'wrist_camera'})            # not a configured camera
+
+
+def test_jacobian_matches_forward_kinematics_differences():
+    """One RPC must give the control-point Jacobian a vision client integrates with."""
+    station = _station()
+    q = np.array([0.3, 0.0, 0.3, 0.0, 0.0, 0.0])
+    J = station.jacobian(q)
+    assert J.shape == (6, 6)
+    # this mock station maps joints 1:1 to the TCP pose, so the Jacobian is identity
+    np.testing.assert_allclose(J, np.eye(6), atol=1e-4)
+    delta = 1e-4 * np.array([1.0, -1.0, 0.5, -0.5, 0.3, -0.3])
+    predicted = station.control_pose(q)[:3, 3] + J[:3] @ delta
+    np.testing.assert_allclose(predicted, station.control_pose(q + delta)[:3, 3], atol=1e-7)
+    station.close()
+
+
+def test_jacobian_rejects_bad_arguments():
+    station = _station()
+    with pytest.raises(Rejected):
+        station.jacobian([0.0, 0.0])
+    with pytest.raises(Rejected):
+        station.jacobian(np.zeros(6), step_rad=0.0)
+    station.close()
+
+
+def test_camera_extrinsics_serves_the_stored_calibration():
+    station = _station()
+    entry = station.camera_extrinsics('scene')
+    np.testing.assert_allclose(entry['intrinsics'], np.diag([100.0, 100.0, 1.0]))
+    np.testing.assert_allclose(entry['base_camera'][:3, 3], [0.5, 0.0, 1.0])
+    with pytest.raises(Rejected):
+        station.camera_extrinsics('nope')
+    with pytest.raises(Rejected):
+        station.camera_extrinsics('wrist')          # no calibration stored for it
+    station.close()

@@ -190,6 +190,22 @@ class StationClient:
         return np.asarray(self.call('station.solve', np.asarray(T_world_control, float),
                                     seed=None if seed is None else np.asarray(seed, float)), float)
 
+    def control_pose(self, joints) -> np.ndarray:
+        """Control point in world for one joint vector (FK only, no motion)."""
+        return np.asarray(self.call('station.control_pose', np.asarray(joints, float)), float)
+
+    def jacobian(self, joints) -> np.ndarray:
+        """World-frame control-point Jacobian ``(6, dof)``; visual servoing needs it."""
+        return np.asarray(self.call('station.jacobian', np.asarray(joints, float)), float)
+
+    def camera_extrinsics(self, name: str) -> dict:
+        """Calibration entry for one camera: ``intrinsics``, ``distortion``, ``tcp_camera``."""
+        entry = self.call('station.camera_extrinsics', name)
+        for key in ('intrinsics', 'distortion', 'tcp_camera', 'base_camera'):
+            if entry.get(key) is not None:
+                entry[key] = np.asarray(entry[key], float)
+        return entry
+
     def task(self, operation: str, *args: Any, **kwargs: Any) -> Any:
         """Scene-task services: catalogue, inventory, scene_task, goal_verdict, locate_objects."""
         return self.call('task.' + operation, *args, **kwargs)
@@ -262,13 +278,34 @@ class StationClient:
     # -------------------------------------------------------------------- servo
     def servo_start(self, rate_hz: float = 100.0, max_speed_rad_s: float | None = None,
                     hold_timeout_s: float = 0.2, response: str = 'planned',
-                    max_accel_rad_s2: float | None = None) -> dict:
+                    max_accel_rad_s2: float | None = None, mode: str = 'position',
+                    max_jerk_rad_s3: float = 30.) -> dict:
         """Stream toward the newest ``servo_target``; holds still when targets stop coming.
 
         ``response='direct'`` (with ``max_accel_rad_s2``) has the arm follow the stream at once
         instead of planning toward each command, where the robot supports it."""
+        extra = {} if mode == 'position' else {'mode': mode, 'max_jerk_rad_s3': max_jerk_rad_s3}
         return self.call('station.servo_start', rate_hz=rate_hz, max_speed_rad_s=max_speed_rad_s,
-                         hold_timeout_s=hold_timeout_s, response=response, max_accel_rad_s2=max_accel_rad_s2)
+                         hold_timeout_s=hold_timeout_s, response=response,
+                         max_accel_rad_s2=max_accel_rad_s2, **extra)
+
+    def servo_observe(self, camera: str, marker: dict | None = None, stamp: float | None = None) -> dict:
+        """Capture-time observation. With ``marker`` (``dictionary``, ``id``) the station
+        detects the ArUco corners itself and omits the image (no ~1 MB transfer per frame).
+        With ``stamp`` (a ``capture_t`` read from the shared-memory image channel) only the
+        capture-time pose, Jacobian and observation token are returned."""
+        extra = {} if marker is None else {'marker': marker}
+        if stamp is not None:
+            extra['stamp'] = float(stamp)
+        return self.call('station.servo_observe', camera, **extra)
+
+    def image_channels(self) -> dict:
+        """``{camera: {name, shape, slots, latest_seq}}``; open with ``camera.shm.FrameReader``.
+        Empty unless the station was served with ``--image-channels``. Same computer only."""
+        return self.call('station.image_channels')
+
+    def servo_velocity(self, velocity, observation: str) -> dict:
+        return self.call('station.servo_velocity', np.asarray(velocity, float), observation)
 
     def servo_target(self, joints=None, T_world_control=None, gripper: float | None = None) -> dict:
         """New target (joints or a control pose); returns ``q``, ``position_m``, ``gripper_width_m``,

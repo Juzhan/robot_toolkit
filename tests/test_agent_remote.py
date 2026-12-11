@@ -135,6 +135,26 @@ def test_remote_station_exposes_the_local_station_surface(served):
     assert missing == set(), f'RemoteStation lacks {sorted(missing)}'
 
 
+def test_velocity_rpc_is_supported_by_both_clients(served):
+    from robot_toolkit.agent.station_client import StationClient, StationError
+
+    station, remote, url = served
+    for client in (remote, StationClient(url, token=TOKEN)):
+        try:
+            result = client.servo_start(mode='velocity', max_accel_rad_s2=4., max_jerk_rad_s3=30.)
+            assert result['mode'] == 'velocity'
+            token = station._servo.observe(time.perf_counter() - .001)
+            assert client.servo_velocity(np.zeros(6), token)['active']
+            with pytest.raises((Rejected, StationError), match='consumed'):
+                client.servo_velocity(np.zeros(6), token)
+            with pytest.raises((Rejected, StationError), match='eye-in-hand'):
+                client.servo_observe('scene')
+        finally:
+            assert client.servo_stop()['stop_confirmed']
+            if client is not remote:
+                client.close()
+
+
 def test_capture_fresh_waits_for_a_new_frame(served):
     _, remote, _ = served
     first = remote.capture_fresh(['scene'], timeout_s=2.0)

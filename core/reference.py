@@ -125,6 +125,70 @@ class ContinuousReference:
         return self.q.copy()
 
 
+class VelocityReference(ContinuousReference):
+    """Fixed-period velocity integration with bounded acceleration and jerk."""
+
+    def _init_ruckig(self) -> None:
+        from ruckig import ControlInterface
+
+        super()._init_ruckig()
+        self._inp.control_interface = ControlInterface.Velocity
+
+    def step(self, velocity) -> np.ndarray:
+        velocity = np.asarray(velocity, float)
+        if velocity.shape != (self.dof,) or not np.isfinite(velocity).all():
+            raise ValueError('velocity must be a finite joint vector')
+        if np.any(np.abs(velocity) > self.max_velocity + 1e-9):
+            raise ValueError('velocity exceeds configured speed limit')
+        self._inp.target_velocity = velocity.tolist()
+        result = self._otg.update(self._inp, self._out)
+        if result not in (Result.Working, Result.Finished):
+            raise RuntimeError(f'Ruckig velocity error: {result}')
+        self.q = self.validate(self._out.new_position)
+        self.v = np.asarray(self._out.new_velocity, float)
+        self.a = np.asarray(self._out.new_acceleration, float)
+        self._out.pass_to_input(self._inp)
+        return self.q.copy()
+
+    def braking_margin(self, direction) -> np.ndarray:
+        speed = np.maximum(np.asarray(direction) * self.v, 0.)
+        acceleration = np.maximum(np.asarray(direction) * self.a, 0.)
+        speed = speed + acceleration ** 2 / (2 * self.max_jerk)
+        return (speed ** 2 / (2 * self.max_acceleration)
+                + speed * (self.max_acceleration + acceleration) / self.max_jerk
+                + speed * self.dt + .02)
+
+    def stopping(self):
+        """``(offset, seconds)``: where the reference comes to rest if commanded zero now.
+
+        Solved by Ruckig offline with the same limits and synchronisation as ``step``,
+        so a controller can act on the motion already in flight.
+        """
+        from ruckig import ControlInterface, Trajectory
+
+        q, v, a = (np.array(value, float) for value in (self.q, self.v, self.a))
+        if not (np.any(np.abs(v) > 1e-9) or np.any(np.abs(a) > 1e-9)):
+            return np.zeros(self.dof), 0.
+        inp = InputParameter(self.dof)
+        inp.control_interface = ControlInterface.Velocity
+        inp.current_position, inp.current_velocity, inp.current_acceleration = \
+            q.tolist(), v.tolist(), a.tolist()
+        inp.target_velocity = inp.target_acceleration = [0.0] * self.dof
+        inp.max_velocity = self.max_velocity.tolist()
+        inp.max_acceleration = self.max_acceleration.tolist()
+        inp.max_jerk = self.max_jerk.tolist()
+        trajectory = Trajectory(self.dof)
+        if Ruckig(self.dof).calculate(inp, trajectory) not in (Result.Working, Result.Finished):
+            return np.zeros(self.dof), 0.
+        duration = float(trajectory.duration)
+        final = np.asarray(trajectory.at_time(duration)[0], float)
+        return final - q, duration
+
+    @property
+    def stopped(self) -> bool:
+        return bool(np.max(np.abs(self.v)) < 1e-8 and np.max(np.abs(self.a)) < 1e-8)
+
+
 def progress_allowed(reference_gap: float, tracking_gap: float,
                      max_reference_gap: float, max_tracking_gap: float) -> bool:
     """Shared action clock gate: never advance actions ahead of the arm."""

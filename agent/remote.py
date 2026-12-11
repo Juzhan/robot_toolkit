@@ -68,6 +68,7 @@ def build_server(station: Station, token: str) -> RpcServer:
               'preview_pose': station.preview_pose, 'prepare': station.prepare,
               'freedrive': station.freedrive, 'servo_start': station.servo_start,
               'servo_target': station.servo_target, 'servo_stop': station.servo_stop,
+              'servo_velocity': station.servo_velocity,
               'reload_options': station.reload_options}
     for name, handler in motion.items():
         server.register('station.' + name, handler)
@@ -79,6 +80,10 @@ def build_server(station: Station, token: str) -> RpcServer:
         'status': lambda: {'execute': station.execute, 'blocked': station.blocked,
                            'physical': station.physical, 'gripper_command': station.gripper_command},
         'joint_limits': station.joint_limits, 'control_pose': station.control_pose,
+        'jacobian': station.jacobian,
+        'servo_observe': station.servo_observe,
+        'image_channels': station.image_channels,
+        'camera_extrinsics': station.camera_extrinsics,
         'solve': station.solve, 'check_joint_path': station.check_joint_path,
         'capture': lambda names=None: {name: _wire_frame(frame)
                                        for name, frame in station.capture(names).items()},
@@ -233,10 +238,17 @@ def serve(argv=None) -> int:
     parser.add_argument('--port', type=int, default=DEFAULT_PORT)
     parser.add_argument('--token-file', type=Path, default=DEFAULT_TOKEN_FILE,
                         help=f'used when {TOKEN_ENV} is unset; created if missing')
+    parser.add_argument('--image-channels', action='store_true',
+                        help='also publish camera frames to shared memory for local algorithms '
+                             '(camera.shm.FrameReader; names via station.image_channels)')
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(name)s: %(message)s')
     token = _token(args.token_file)
     station = Station.from_task(args.task, mock=args.mock).open(execute=args.execute)
+    if args.image_channels:
+        channels = station._open_image_channels(f'rtk{args.port}')
+        print('image channels: ' + ', '.join(f"{name} -> {info['name']}" for name, info in channels.items()),
+              flush=True)
     server = build_server(station, token)
     keeper = IdleKeeper(station, server._lock).start()
 
@@ -402,6 +414,16 @@ class RemoteStation:
     def control_pose(self, joints) -> np.ndarray:
         return np.asarray(self._call('control_pose', np.asarray(joints, float)), float)
 
+    def jacobian(self, joints) -> np.ndarray:
+        return np.asarray(self._call('jacobian', np.asarray(joints, float)), float)
+
+    def camera_extrinsics(self, name: str) -> dict:
+        entry = self._call('camera_extrinsics', name)
+        for key in ('intrinsics', 'distortion', 'tcp_camera', 'base_camera'):
+            if entry.get(key) is not None:
+                entry[key] = np.asarray(entry[key], float)
+        return entry
+
     def solve(self, T_world_control, seed=None) -> np.ndarray:
         return np.asarray(self._call('solve', np.asarray(T_world_control, float),
                                      seed=None if seed is None else np.asarray(seed, float)), float)
@@ -447,9 +469,24 @@ class RemoteStation:
 
     def servo_start(self, rate_hz: float = 100.0, max_speed_rad_s: float | None = None,
                     hold_timeout_s: float = 0.2, response: str = 'planned',
-                    max_accel_rad_s2: float | None = None) -> dict:
+                    max_accel_rad_s2: float | None = None, mode: str = 'position',
+                    max_jerk_rad_s3: float = 30.) -> dict:
+        extra = {} if mode == 'position' else {'mode': mode, 'max_jerk_rad_s3': max_jerk_rad_s3}
         return self._call('servo_start', rate_hz=rate_hz, max_speed_rad_s=max_speed_rad_s,
-                          hold_timeout_s=hold_timeout_s, response=response, max_accel_rad_s2=max_accel_rad_s2)
+                          hold_timeout_s=hold_timeout_s, response=response,
+                          max_accel_rad_s2=max_accel_rad_s2, **extra)
+
+    def servo_observe(self, camera: str, marker: dict | None = None, stamp: float | None = None) -> dict:
+        extra = {} if marker is None else {'marker': marker}
+        if stamp is not None:
+            extra['stamp'] = float(stamp)
+        return self._call('servo_observe', camera, **extra)
+
+    def image_channels(self) -> dict:
+        return self._call('image_channels')
+
+    def servo_velocity(self, velocity, observation: str) -> dict:
+        return self._call('servo_velocity', np.asarray(velocity, float), observation)
 
     def servo_target(self, joints=None, T_world_control=None, gripper: float | None = None) -> dict:
         return self._call('servo_target',

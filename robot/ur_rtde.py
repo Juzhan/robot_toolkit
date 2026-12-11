@@ -71,6 +71,7 @@ class UrRtdeRobot(RobotBackend):
                                      max_velocity=self.config.max_joint_speed,
                                      forward_kinematics=lambda q: np.zeros(6)) if self.mock else None
         self._freedrive = False
+        self._speeding = False
         self._t0 = time.monotonic()
 
     # ------------------------------------------------------------------ link
@@ -97,6 +98,11 @@ class UrRtdeRobot(RobotBackend):
         import rtde_control
         if self.control is not None:
             try:
+                # Ending the script also ends an armed watchdog; a bare disconnect lets it trip.
+                self.control.stopScript()
+            except Exception:
+                pass
+            try:
                 self.control.disconnect()
             except Exception:
                 pass
@@ -106,6 +112,7 @@ class UrRtdeRobot(RobotBackend):
                 control = rtde_control.RTDEControlInterface(self.config.ip, self.config.frequency)
                 if control.isConnected():
                     self.control = control
+                    self._speeding = False
                     if self.config.payload_kg:
                         control.setPayload(float(self.config.payload_kg), list(self.config.payload_cog))
                     if any(abs(value) > 1e-9 for value in self.config.tcp_offset):
@@ -309,6 +316,36 @@ class UrRtdeRobot(RobotBackend):
                                        float(self.config.servo_lookahead),
                                        float(self.config.servo_gain)))
 
+    def speed_j(self, velocity, acceleration: float) -> bool:
+        """Native joint velocity: the controller integrates it until the next command or speed_stop."""
+        if self.mock:
+            raise NotSupported('MockRobot has no native joint velocity')
+        if self.control is None:
+            raise RobotUnavailable('RTDE control interface is not connected')
+        self._require_speed_slider()
+        self._speeding = True
+        # t>0 makes the controller's speed thread block a step instead of busy-looping (C218A1).
+        return bool(self.control.speedJ(list(map(float, velocity)), float(acceleration),
+                                        1.0 / float(self.config.frequency)))
+
+    def speed_stop(self, deceleration: float = 4.0) -> bool:
+        if self.mock or self.control is None:
+            return self.mock
+        if not self._speeding:
+            return True
+        try:
+            stopped = bool(self.control.speedStop(float(deceleration)))
+        except Exception:
+            return False
+        self._speeding = not stopped
+        return stopped
+
+    def arm_watchdog(self, min_frequency: float) -> bool:
+        """Controller stops the script when commands arrive slower than this; only a script reload clears it."""
+        if self.mock or self.control is None:
+            return self.mock
+        return bool(self.control.setWatchdog(float(min_frequency)))
+
     def servo_l(self, pose, dt: float) -> bool:
         if self.mock:
             return self._mock_robot.servo_l(pose, dt)
@@ -360,9 +397,10 @@ class UrRtdeRobot(RobotBackend):
         if self.control is None:
             return False
         try:
-            return bool(self.control.servoStop(float(deceleration)))
+            servo = bool(self.control.servoStop(float(deceleration)))
         except Exception:
             return False
+        return self.speed_stop(deceleration) and servo
 
     def freedrive(self, enabled: bool) -> bool:
         if self.mock:

@@ -270,6 +270,34 @@ class Station:
         raise RobotUnavailable('cameras did not deliver frames within 8 s'
                                + (' (after a hardware reset)' if attempt else ''))
 
+    def _open_image_channels(self, prefix: str) -> dict:
+        """Mirror every threaded camera's frames into shared memory (``camera.shm``).
+
+        Local algorithms then read frames with ``FrameReader(name)`` instead of
+        ``capture`` over HTTP; ``image_channels()`` tells them the names.
+        """
+        from ..camera.shm import FrameRing
+
+        rings = self.__dict__.setdefault('_image_rings', {})
+        for camera in (self.cameras or ()):
+            if camera.name in rings or not hasattr(camera, 'sinks'):
+                continue
+            ring = FrameRing(f'{prefix}_{camera.name}', camera.height, camera.width)
+            camera.sinks.append(ring.write)
+            rings[camera.name] = ring
+        return self.image_channels()
+
+    def image_channels(self) -> dict:
+        """``{camera: {name, shape, slots, latest_seq}}`` of the shared-memory frame rings."""
+        return {name: ring.describe() for name, ring in self.__dict__.get('_image_rings', {}).items()}
+
+    def _close_image_channels(self) -> None:
+        for name, ring in self.__dict__.pop('_image_rings', {}).items():
+            camera = self.cameras[name] if self.cameras is not None else None
+            if camera is not None and ring.write in getattr(camera, 'sinks', []):
+                camera.sinks.remove(ring.write)
+            ring.close()
+
     def close(self) -> None:
         errors = []
         if self.actions is not None:
@@ -284,6 +312,7 @@ class Station:
                     (device.close if device is self.cameras else device.disconnect)()
                 except Exception as exc:
                     errors.append(f'{type(exc).__name__}: {exc}')
+        self._close_image_channels()
         try:
             self.robot.disconnect()
         except Exception as exc:
@@ -526,6 +555,27 @@ class Station:
     def camera_for(self, role: str) -> str:
         """Name of the ``'scene'`` or ``'wrist'`` camera (see ``agent.camera_roles``)."""
         return camera_for(role, self._camera_entries(), self.options.camera_roles)
+
+    def camera_extrinsics(self, name: str) -> dict:
+        """Stored calibration of one camera: intrinsics, distortion and mount transform.
+
+        Vision clients need the mount transform to turn their own marker pose into a
+        station pose; keeping it here means they never read the calibration file.
+        """
+        if self.cameras is None or name not in self.cameras.names:
+            raise Rejected(f'unknown cameras: {name!r}')
+        calibration = self.calibrations.get(name)
+        if calibration is None:
+            raise Rejected(f'camera {name!r} has no calibration entry')
+
+        def array(value):
+            return None if value is None else np.asarray(value, float)
+
+        return {'name': calibration.name, 'intrinsics': array(calibration.intrinsics),
+                'distortion': array(calibration.distortion),
+                'tcp_camera': array(calibration.tcp_camera),
+                'base_camera': array(calibration.base_camera),
+                'width': int(calibration.width), 'height': int(calibration.height)}
 
     def stereo_pair(self, name: str | None = None) -> dict:
         """Latest left/right IR images, their calibration and frame timing (default: the wrist camera).
@@ -1040,6 +1090,29 @@ class Station:
         tcp = pose_to_matrix(np.asarray(self.robot.forward_kinematics(joints), float))
         return self.T_world_base @ tcp @ self.T_tcp_control
 
+    def jacobian(self, joints, step_rad: float = 1e-4) -> np.ndarray:
+        """World-frame control-point Jacobian ``(6, dof)`` by central differences on FK.
+
+        A visual-servo client needs the model to turn a camera-frame twist into joint
+        rates.  Serving it here keeps that client backend-agnostic: it never has to
+        ship its own URDF or know which arm is behind the station.
+        """
+        q = np.asarray(joints, float).ravel()
+        if q.shape != (self.robot.spec.dof,) or not np.isfinite(q).all():
+            raise Rejected('jacobian needs one finite joint vector of the configured size')
+        step = float(step_rad)
+        if not np.isfinite(step) or not 1e-7 <= step <= 1e-2:
+            raise Rejected('jacobian step must be between 1e-7 and 1e-2 rad')
+        columns = np.empty((6, q.size))
+        for index in range(q.size):
+            delta = np.zeros_like(q)
+            delta[index] = step
+            plus = self.control_pose(q + delta)
+            minus = self.control_pose(q - delta)
+            columns[:3, index] = (plus[:3, 3] - minus[:3, 3]) / (2 * step)
+            columns[3:, index] = matrix_to_rotvec(plus[:3, :3] @ minus[:3, :3].T) / (2 * step)
+        return columns
+
     def _check_ik_available(self) -> None:
         """Refuse controller IK while a stream runs on a backend that cannot serve both.
 
@@ -1242,7 +1315,8 @@ class Station:
     # ------------------------------------------------------------- servo
     def servo_start(self, rate_hz: float = 100.0, max_speed_rad_s: float | None = None,
                     hold_timeout_s: float = 0.2, response: str = 'planned',
-                    max_accel_rad_s2: float | None = None) -> dict:
+                    max_accel_rad_s2: float | None = None, mode: str = 'position',
+                    max_jerk_rad_s3: float = 30.) -> dict:
         """Start streaming toward client targets (``servo_target``) at ``rate_hz``.
 
         Joint speed is capped at ``max_speed_rad_s`` (default: the station's motion profile
@@ -1255,8 +1329,12 @@ class Station:
         each streamed command at once instead of planning toward it, for the session only; it
         requires ``max_accel_rad_s2`` so the stream itself is smooth.
         """
-        from .servo import ServoSession
+        from .servo import NativeVelocitySession, ServoSession, VelocityServoSession
 
+        if mode not in ('position', 'velocity', 'native'):
+            raise Rejected('servo mode must be position, velocity or native')
+        if mode != 'position' and max_accel_rad_s2 is None:
+            raise Rejected(f'{mode} mode needs max_accel_rad_s2')
         if response not in ('planned', 'direct'):
             raise Rejected("response must be 'planned' or 'direct'")
         if response == 'direct' and not callable(getattr(self.robot, 'set_servo_response', None)):
@@ -1271,18 +1349,135 @@ class Station:
         speed = self.speed if max_speed_rad_s is None else float(max_speed_rad_s)
         guard = getattr(self.robot, 'guard', None)
         ceiling = self.speed if guard is None else float(np.min(guard.limits.max_velocity))
-        session = ServoSession(self.robot, rate_hz=rate_hz, max_speed_rad_s=min(speed, ceiling),
+        factory, extra = ServoSession, {}
+        if mode != 'position':
+            limits = self.joint_limits()
+            if self.physical and limits['lower'] is None:
+                raise Rejected(f'{mode} mode requires configured joint limits on hardware')
+            factory = VelocityServoSession if mode == 'velocity' else NativeVelocitySession
+            margin = limits['margin_rad']
+            extra = {'max_jerk_rad_s3': max_jerk_rad_s3,
+                     'lower': None if limits['lower'] is None else limits['lower'] + margin,
+                     'upper': None if limits['upper'] is None else limits['upper'] - margin}
+        session = factory(self.robot, rate_hz=rate_hz, max_speed_rad_s=min(speed, ceiling),
                                hold_timeout_s=hold_timeout_s, abort=self._abort,
                                stream_limits=getattr(self.robot, 'stream_limits', None),
-                               response=response, max_accel_rad_s2=max_accel_rad_s2)
+                               response=response, max_accel_rad_s2=max_accel_rad_s2, **extra)
         session.start()
         self._servo = session
         _log.info('servo: started at %.0f Hz, max %.2f rad/s, %s response', 1.0 / session.dt,
                   session.max_step / session.dt, response)
-        return {'active': True, 'rate_hz': round(1.0 / session.dt, 3),
+        return {'active': True, 'mode': mode, 'rate_hz': round(1.0 / session.dt, 3),
                 'max_speed_rad_s': round(session.max_step / session.dt, 4),
                 'max_accel_rad_s2': max_accel_rad_s2, 'response': response,
                 'hold_timeout_s': session.hold_timeout_s}
+
+    def servo_observe(self, camera: str, marker: dict | None = None, stamp: float | None = None) -> dict:
+        """RGB plus capture-time FK/Jacobian; no guessed timestamp or depth RPC.
+
+        With ``marker={'dictionary': 'DICT_4X4_50', 'id': 0}`` the ArUco corners are
+        detected here and returned as ``corners`` (``None`` if not visible) instead of
+        the RGB image, so a fast servo loop does not ship a full frame per tick.
+        With ``stamp`` (a frame's ``capture_t`` the caller already holds, e.g. read from
+        the shared-memory image channel) no image is taken or returned: only the
+        capture-time pose, Jacobian and an observation token for that stamp.
+        """
+        from .servo import VelocityServoSession
+
+        session = self._servo
+        if not isinstance(session, VelocityServoSession) or not session.active:
+            raise Rejected('servo_observe requires an active velocity session')
+        if self.cameras is None or camera not in self.cameras.names:
+            raise Rejected('unknown servo camera')
+        calibration = self.calibrations.get(camera)
+        if calibration is None or calibration.tcp_camera is None:
+            raise Rejected('servo camera must have eye-in-hand calibration')
+        if stamp is not None and marker is not None:
+            raise Rejected('servo_observe takes marker or stamp, not both')
+        finder = None if marker is None else self._marker_finder(marker)
+        frame = None
+        if stamp is None:
+            frame = self.cameras[camera].snapshot(depth=False)
+            if frame is None or frame.rgb is None:
+                return {'ready': False, 'reason': 'no_image'}
+            stamp = (frame.meta.get('color') or {}).get('capture_t')
+        if stamp is None or not np.isfinite(stamp):
+            return {'ready': False, 'reason': 'capture_clock_unavailable'}
+        stamp = float(stamp)
+        if not 0 <= time.perf_counter() - stamp <= session.hold_timeout_s:
+            return {'ready': False, 'reason': 'stale_image'}
+        joints = session.state_at(stamp, wait_s=2 * session.dt)
+        if joints is None:
+            return {'ready': False, 'reason': 'history_unavailable'}
+        control = self.control_pose(joints)
+        control_camera = invert_transform(self.T_tcp_control) @ np.asarray(calibration.tcp_camera, float)
+        world_camera = control @ control_camera
+        jacobian = self.jacobian(joints)
+        offset = control[:3, :3] @ control_camera[:3, 3]
+        cross = np.cross(offset, np.eye(3)).T
+        rotation = world_camera[:3, :3].T
+        camera_jacobian = np.vstack((rotation @ (jacobian[:3] - cross @ jacobian[3:]),
+                                     rotation @ jacobian[3:]))
+        observation = session.observe(stamp)
+        if observation is None:
+            return {'ready': False, 'reason': 'duplicate_image'}
+        q_stop, stop_s = session.stopping_point()
+        result = {'ready': True, 'observation': observation, 't': stamp,
+                  'q': joints, 'T_world_control': control, 'T_world_optical': world_camera,
+                  'camera_jacobian': camera_jacobian, 'alignment': 'host_capture_interpolated',
+                  'q_stop': q_stop, 'stop_s': stop_s}
+        if frame is None:
+            pass
+        elif finder is None:
+            result['rgb'] = frame.rgb
+        else:
+            began = time.perf_counter()
+            result['corners'] = finder(frame.rgb)
+            result['detect_ms'] = (time.perf_counter() - began) * 1000.
+        result['age_s'] = time.perf_counter() - stamp
+        return result
+
+    def _marker_finder(self, marker: dict):
+        """Cached ``rgb -> 4x2 corners | None`` for one ArUco dictionary and id."""
+        if not isinstance(marker, dict):
+            raise Rejected('marker must be {"dictionary": ..., "id": ...}')
+        key = (str(marker.get('dictionary', 'DICT_4X4_50')), int(marker.get('id', 0)))
+        finders = self.__dict__.setdefault('_marker_finders', {})
+        if key not in finders:
+            import cv2
+
+            dictionary_id = getattr(cv2.aruco, key[0], None)
+            if dictionary_id is None or not key[0].startswith('DICT_'):
+                raise Rejected(f'unknown ArUco dictionary {key[0]!r}')
+            parameters = cv2.aruco.DetectorParameters()
+            parameters.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+            detector = cv2.aruco.ArucoDetector(
+                cv2.aruco.getPredefinedDictionary(dictionary_id), parameters)
+
+            def find(rgb, detector=detector, wanted=key[1]):
+                corners, ids, _ = detector.detectMarkers(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY))
+                if ids is None:
+                    return None
+                chosen = [c.reshape(4, 2) for c, i in zip(corners, ids.reshape(-1)) if i == wanted]
+                if not chosen:
+                    return None
+                return max(chosen, key=lambda c: cv2.contourArea(c.astype(np.float32))).astype(float)
+            finders[key] = find
+        return finders[key]
+
+    def servo_velocity(self, velocity, observation: str) -> dict:
+        """Update a velocity reference using one fresh, unconsumed observation."""
+        from .servo import VelocityServoSession
+
+        session = self._servo
+        if not isinstance(session, VelocityServoSession) or not session.active:
+            raise Rejected('servo_velocity requires an active velocity session')
+        try:
+            session.command(velocity, observation)
+        except ValueError as exc:
+            raise Rejected(str(exc)) from exc
+        self.last_command_at = time.monotonic()
+        return {'active': session.active, 'holding': session.holding, 'targets': session.targets}
 
     def servo_target(self, joints=None, T_world_control=None, gripper: float | None = None) -> dict:
         """Set the newest target (joints, or a control pose solved from the current target) and
@@ -1292,6 +1487,9 @@ class Station:
         if session is None or not session.active:
             reason = 'no servo session' if session is None else f'servo session ended: {session.reason}'
             raise Rejected(reason)
+        from .servo import VelocityServoSession
+        if isinstance(session, VelocityServoSession):
+            raise Rejected('velocity session requires servo_velocity, not servo_target')
         if (joints is None) == (T_world_control is None):
             raise Rejected('give joints or T_world_control')
         if joints is None:
@@ -1329,7 +1527,10 @@ class Station:
         if session is None:
             return {'active': False, 'reason': 'no servo session'}
         session.stop()
-        still = self.stationary()
+        still = False if session.active else self.stationary()
+        if session.active:
+            self._servo = session
+            self.blocked = 'servo_stop_timeout'
         if session.reason != 'stopped' and still is not True and self.blocked is None:
             self.blocked = f'servo_{session.reason}'
         _log.info('servo: stopped (%s%s), %d targets, still=%s', session.reason,

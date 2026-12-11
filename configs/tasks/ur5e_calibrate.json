@@ -15,8 +15,8 @@
       "urdf_path": "robot_toolkit/assets/ur5_assets/generated/ur5.urdf",
       "home_joints": [0.0, -1.5708, 1.5708, -1.5708, -1.5708, 0.0],
       "max_joint_speed": 2.0,
-      "servo_lookahead": 0.1,
-      "servo_gain": 300,
+      "servo_lookahead": 0.03,
+      "servo_gain": 500,
       "approach_speed": 0.2,
       "approach_accel": 0.4
     },

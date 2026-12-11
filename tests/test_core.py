@@ -174,12 +174,15 @@ def test_config_dataclass_roundtrip(tmp_path):
 
 def test_realtime_gc_pause_and_resume():
     import gc
-    from robot_toolkit.core.realtime import collect_idle, gc_paused, pause_gc
+    import sys
+    from robot_toolkit.core.realtime import STREAM_SWITCH_INTERVAL_S, collect_idle, gc_paused, pause_gc
 
     was = gc.isenabled()
+    interval = sys.getswitchinterval()
     try:
         pause_gc()
         assert gc_paused() and not gc.isenabled()
+        assert sys.getswitchinterval() <= STREAM_SWITCH_INTERVAL_S
         gc.enable()                       # a library re-enabling it is overridden
         pause_gc()
         assert not gc.isenabled()
@@ -187,8 +190,10 @@ def test_realtime_gc_pause_and_resume():
         assert not gc.isenabled()         # still paused after an idle collection
         collect_idle(resume=True)
         assert gc.isenabled() and not gc_paused()
+        assert sys.getswitchinterval() == pytest.approx(interval)
     finally:
         gc.unfreeze()
+        sys.setswitchinterval(interval)
         if was:
             gc.enable()
 
