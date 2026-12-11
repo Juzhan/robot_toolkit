@@ -142,6 +142,58 @@ rtk task <任务> collect               # 按任务配置采集
 
 ---
 
+## 写自己的程序
+
+上面这些命令都是现成功能。要写自己的逻辑，有两种方式：
+
+**方式一：通过工作站（推荐，真机首选）**。先 `rtk serve <任务> --execute`，你的程序用
+`StationClient` 调用它。规划、平滑、碰撞和安全检查都由工作站完成，你的程序崩溃也不会让机械臂失控；
+同一时间也可以有多个程序观察同一台机器人。
+
+```python
+import numpy as np
+from robot_toolkit.agent.station_client import StationClient, StationError
+
+station = StationClient('http://127.0.0.1:8770')
+state = station.read()                                  # q, T_world_control(4x4), gripper_width
+frames = station.capture()                              # 每路相机：rgb, depth_m, K, T_world_optical
+point = station.pixel_to_world(frames['wrist_camera'], (320, 240))   # 像素 -> 世界坐标 (m)
+
+target = np.asarray(state['T_world_control'])
+target[2, 3] += 0.02                                    # 上抬 2 cm
+if station.reachable([target], line=True)[0]['ok']:     # 先检查，不动
+    station.move_line(target)                           # 规划 + 检查 + 执行
+station.gripper(0.0)                                    # 0 闭合，1 全开
+
+station.servo_start(rate_hz=100)                        # 自己的实时循环：以任意频率发目标
+for q in my_joint_targets:                              # 你的算法算出的关节角
+    station.servo_target(joints=q)
+station.servo_stop()
+```
+
+完整的可运行示例：[examples/my_program.py](examples/my_program.py)（`rtk serve ur5e_agent --mock --execute`
+起一个 mock 工作站就能直接跑）。更多接口：拍照时间对齐的伺服观测（`servo_observe`）、动作队列（`queue`）、
+共享内存读图（`camera.shm.FrameReader`），见 [docs/agent_api.md](docs/agent_api.md) 和
+[TUNING.md](examples/station_aruco_servo/TUNING.md)。被安全检查拒绝时抛 `StationError`（`kind == 'Rejected'`），
+机械臂不会动。UR 在伺服流运行时不能求逆解，所以 `servo_target` 只发关节角，位姿请先用 `station.solve()` 换算。
+
+**方式二：在自己的进程里直接用底层模块**，适合仿真、离线处理、接入新硬件。
+机器人后端、相机、标定、轨迹、采集都可以单独使用：
+
+```python
+from robot_toolkit.robot import MockRobot, SafeRobot      # 换成 UrRtdeRobot / MujocoRobot / 你的后端
+from robot_toolkit.safety.limits import JointLimits, SafetyGuard
+
+robot = SafeRobot(MockRobot(), SafetyGuard(JointLimits.symmetric(6, 3.14, 1.0)))
+robot.connect()
+robot.move_j(robot.state().q + 0.1, speed=0.5)
+```
+
+各模块的用法（遥操、示教回放、连续动作流、采集、标定）和怎样接入一台新机械臂（实现
+`state()` 和 `servo_j()` 两个方法即可），见 [docs/python_api.md](docs/python_api.md)。
+
+---
+
 ## 命令速查
 
 | 命令 | 作用 |
