@@ -283,6 +283,54 @@ python robot_toolkit/examples/stack_blocks.py --yes --station-url http://127.0.0
 `accel`（rad/s²），station 的所有运动都用它；`robot.limits.max_velocity` 是机器人上限，
 `speed` 超过它时 station 启动即报错。
 
+### 浏览器控制台（方向键 / 键盘）
+
+工作站启动后在浏览器打开 `http://<机器人IP>:8770/ui`（启动时也会打印 `console:` 地址）。
+页面由工作站直接提供，同一套 HTTP 服务和令牌，不需要额外的 UI 服务或构建工具：
+
+- 顶部显示全部相机的实时画面（当前配置为外部相机 + 腕部相机），约 10 fps；逐帧从
+  `GET /ui/frame?camera=<名>&width=<像素>` 取图，端点要求 Bearer 令牌，图像优先用 OpenCV
+  编成 JPEG、其次 Pillow，两者都没装时退回内置 PNG 编码，方便 mock 工作站离线使用；
+- 下方是控制区，采用按住式上下左右方向键面板而不是虚拟摇杆/手柄 UI。World 方向以机器人
+  底座坐标为准（未配置 `agent.T_world_base` 时即 Piper 底座：+X 向前、+Y 向左、+Z 向上），
+  按“站在底座后方朝前看”标注：平移 ▲/▼ 前进/后退（±X）、◀/▶ 左移/右移（+Y/−Y）；
+  旋转方向键绕控制点转动夹爪尖端：▲/▼ 抬头/低头（绕 −Y/+Y）、◀/▶ 左转/右转（绕 +Z/−Z）；
+  旁边是 Z 升降与 Roll 按住键、World/Tool 坐标系切换（Tool 按控制点自身坐标轴）、速度滑杆
+  （同时调整线/角速度与加速度上限，默认约 0.09 m/s）；关节点动模式提供每关节的
+  按住式 `−/+` 按钮与选中关节；
+- 键盘与方向键面板等价：按住 **Space** 作 Deadman，W/S 前进/后退、A/D 左移/右移、
+  R/F 上升/下降，E/Q 控制 Roll，↑/↓ 抬头/低头、←/→ 左转/右转，G 切换夹爪，Esc 停止，1–6 在关节模式选择关节；
+  页面不再显示手柄状态，但浏览器接有标准手柄时仍兼容原手柄映射（可选）；
+- 页面上的 `张开夹爪`/`闭合夹爪`、`回 Home`、`使能伺服`/`解除伺服` 和 `停止` 按钮都调用
+  `station.*` 的正常接口；回 Home 需要确认，先解除伺服再调用 `station.home`。
+
+安全和权限语义与直接调用工作站一致：
+
+- 只有按住 Deadman（方向键/按住式按钮本身、键盘 Space，或可选手柄 LB）才发送运动目标；
+  页面按加速度上限平滑速度，松开 Deadman 或窗口失焦时先平滑减速到 0 再停止发送目标，
+  不会把滞后的测量位姿当作保持目标反向拉回；切换标签、断开手柄或页面隐藏会立即清零输入，
+  工作站按 `hold_timeout_s` 保持最后目标；重新使能或失焦恢复后必须先松开再按 Deadman，
+  避免残留输入立即运动；
+- 伺服使用 `servo_start(rate_hz=100, hold_timeout_s=0.3, response='planned', max_accel_rad_s2=...)`
+  + `servo_target` + `servo_stop`，流本身按关节加速度上限逐步改变速度（保持 `planned`
+  响应，不切到固件直接跟随的 `direct`/`move_js`）；速度滑杆在点击「使能伺服」时决定该
+  伺服会话的关节限速与加速度上限，运动中调高滑杆仍受该会话上限约束；每一步仍经过工作站的关节限位、余量、
+  工作空间、指尖地板和碰撞检查；位姿模式要求后端能在伺服流中解 IK
+  （`describe()['servo']['pose_targets']`）：Piper 用宿主 IK；UR 的控制器 IK
+  （`getInverseKinematics`）在 servoJ 流中会阻塞约 300 s，所以 UR 需要宿主 Drake IK——
+  `robot.options.ik_backend` 设为 `auto`（`ur5e_agent.json` 已设置：装了 pydrake 且
+  `urdf_path` 存在时启用，否则退回控制器 IK）或 `drake`（缺失即启动报错），它按
+  `tcp_offset` 和控制器基座 `fk_base_link` 求解 TCP 位姿，容差
+  `ik_position_tolerance_m`/`ik_rotation_tolerance_rad` 默认 0.5 mm / 0.005 rad
+  （流式目标以前一目标为种子，求解停在容差边界上，宽容差会留下等量的稳态偏差）；
+  没有宿主 IK 的后端会自动切到关节点动模式；
+- `停止` 按钮调用 `station.stop` 再结束伺服，是软件停止而不是物理急停；如果回执显示结果
+  未知或工作站已锁定，页面不会自动清除锁定，必须在现场检查后由人在工作站侧处理（页面上的
+  `停止` 不会调用 `clear_block`）；
+- 令牌只存在当前标签页的 `sessionStorage`，通过 `Authorization: Bearer` 发给 `/call` 和
+  `/ui/frame`；与 RPC 一样是 HTTP + 令牌明文，只在实验室内网使用。页面关闭或离开时用
+  `keepalive` 请求 `servo_stop`，但浏览器异常退出仍以工作站的 `hold_timeout_s` 保底。
+
 ### 上线检查、热重载、开机自启、空闲收尾
 
 ```bash

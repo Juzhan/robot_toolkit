@@ -25,6 +25,13 @@ The server serializes all business calls with one lock: one environment is one
 physical resource, so concurrent motion calls are never correct. Handlers
 registered `unlocked` (stop, state reads) run beside a call in progress.
 
+Finite GET routes can be served beside `POST /call` with
+`server.register_get(path, handler, auth=False)`: the handler receives the
+parsed query and headers and returns an `HttpReply` (`status`, `body`,
+`content_type`, optional `headers`). The served station uses this for its
+browser console (`/ui`, `/ui/app.js`, `/ui/app.css`) and the token-protected
+`/ui/frame` camera endpoint.
+
 ```python
 from robot_toolkit.agent_rpc import RpcServer, make_client, wait_for_ready
 

@@ -98,5 +98,6 @@ packages = [
 robot_toolkit = ["configs/tasks/*.json", "configs/external_tools.json",
                  "configs/scene_tasks/*.json", "configs/scene_objects.json",
                  "assets/audio/*.wav",
+                 "agent/ui/*.html", "agent/ui/*.js", "agent/ui/*.css",
                  "third_party/joycon-robotics/joyconrobotics/*.py",
                  "third_party/joycon-robotics/LICENSE", "third_party/joycon-robotics/SOURCE.txt"]

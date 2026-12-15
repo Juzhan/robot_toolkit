@@ -28,6 +28,7 @@ from ..config import build_dataclass
 from ..errors import RobotUnavailable, SafetyViolation
 from .options import AgentOptions
 from .station import Receipt, Rejected, Station, StationFrame, StationState, camera_for
+from .webui import register_ui
 
 _log = logging.getLogger(__name__)
 DEFAULT_PORT = 8770
@@ -101,6 +102,7 @@ def build_server(station: Station, token: str) -> RpcServer:
         server.register('station.' + name, handler, readonly=name != 'stop', unlocked=True)
     _register_actions(server, station)
     _register_block_task(server, station)
+    register_ui(server, station)
     return server
 
 
@@ -260,6 +262,10 @@ def serve(argv=None) -> int:
     signal.signal(signal.SIGTERM, interrupt)
     print(f'station {args.task}: execute={args.execute} mock={args.mock}; token from '
           f'{TOKEN_ENV if os.environ.get(TOKEN_ENV) else args.token_file}', flush=True)
+    if args.host in ('0.0.0.0', '::'):
+        print(f'console: http://<robot host>:{args.port}/ui (listening on {args.host})', flush=True)
+    else:
+        print(f'console: http://{args.host}:{args.port}/ui', flush=True)
     try:
         server.serve(args.host, args.port)
     except KeyboardInterrupt:

@@ -15,17 +15,31 @@ tagged by :mod:`robot_toolkit.agent_rpc.codec`.
 from __future__ import annotations
 
 import hmac
+import json
 import sys
 import threading
 import time
 import traceback
+import urllib.parse
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable
+from typing import Any
 
 from .codec import dumps, loads
 
 SESSION_TIMEOUT_S = 3600.0
 MAX_BODY_BYTES = 16 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class HttpReply:
+    """One finite GET response served beside the RPC endpoint."""
+
+    status: int
+    body: bytes
+    content_type: str = 'application/octet-stream'
+    headers: dict[str, str] = field(default_factory=dict)
 
 
 class RpcServer:
@@ -41,6 +55,7 @@ class RpcServer:
         self._methods: dict[str, Callable[..., Any]] = {}
         self._readonly: set[str] = set()
         self._unlocked: set[str] = set()
+        self._routes: dict[str, tuple[Callable[[dict[str, list[str]], Mapping[str, str]], HttpReply], bool]] = {}
         self.token = token or None
         self._lock = threading.RLock()
         self._shutdown = threading.Event()
@@ -86,6 +101,15 @@ class RpcServer:
     @property
     def methods(self) -> tuple[str, ...]:
         return tuple(sorted(self._methods))
+
+    def register_get(self, path: str, handler: Callable[[dict[str, list[str]], Mapping[str, str]], HttpReply], *,
+                     auth: bool = False) -> None:
+        """Serve one finite GET route beside ``POST /call``; ``auth`` requires the bearer token."""
+        if not isinstance(path, str) or not path.startswith('/'):
+            raise ValueError('route path must start with "/"')
+        if not callable(handler):
+            raise TypeError('route handler must be callable')
+        self._routes[path] = (handler, bool(auth))
 
     # ------------------------------------------------------------- dispatch
     def dispatch(self, method: str, args: tuple = (), kwargs: dict | None = None,
@@ -205,9 +229,28 @@ class _Handler(BaseHTTPRequestHandler):
         return
 
     def do_GET(self):  # noqa: N802 - BaseHTTPRequestHandler API
-        self.send_response(404)
-        self.send_header('Content-Length', '0')
-        self.end_headers()
+        parsed = urllib.parse.urlsplit(self.path)
+        route = self.server.rpc._routes.get(parsed.path)
+        if route is None:
+            self._send_http(HttpReply(404, b'not found', 'text/plain; charset=utf-8'))
+            return
+        handler, auth = route
+        if auth and not self.server.rpc.authorized(self.headers.get('Authorization')):
+            self._send_http(HttpReply(
+                401, json.dumps({'ok': False, 'error': 'missing or wrong token', 'type': 'PermissionError'}).encode(),
+                'application/json'))
+            return
+        try:
+            query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+            reply = handler(query, self.headers)
+            if not isinstance(reply, HttpReply):
+                raise TypeError('route handler must return HttpReply')
+        except Exception as exc:  # noqa: BLE001 - the response reports the failure
+            self._send_http(HttpReply(
+                500, json.dumps({'ok': False, 'error': str(exc), 'type': type(exc).__name__}).encode(),
+                'application/json'))
+            return
+        self._send_http(reply)
 
     def do_POST(self):  # noqa: N802 - BaseHTTPRequestHandler API
         if self.path != '/call':
@@ -247,5 +290,18 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         try:
             self.wfile.write(payload)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _send_http(self, reply: HttpReply) -> None:
+        self.send_response(reply.status)
+        self.send_header('Content-Type', reply.content_type)
+        self.send_header('Content-Length', str(len(reply.body)))
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        for key, value in reply.headers.items():
+            self.send_header(key, value)
+        self.end_headers()
+        try:
+            self.wfile.write(reply.body)
         except (BrokenPipeError, ConnectionResetError):
             pass

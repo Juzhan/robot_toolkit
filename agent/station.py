@@ -355,6 +355,11 @@ class Station:
                 roles[role] = camera_for(role, cameras, self.options.camera_roles)
             except Rejected:
                 roles[role] = None
+        inner = getattr(self.robot, 'inner', self.robot)
+        capabilities = getattr(self.robot, 'capabilities', None)
+        pose_targets = bool(
+            getattr(inner, 'ik_while_streaming', True)
+            and (capabilities is None or bool(getattr(capabilities, 'inverse_kinematics', False))))
         return {
             'arm': self.options.arm_name, 'robot_id': self.options.robot_id or spec.name,
             'robot': spec.name, 'backend': type(self.robot).__name__, 'dof': spec.dof,
@@ -365,6 +370,8 @@ class Station:
             'gripper': None if self.gripper is None else {
                 'min_width_m': self.gripper.min_width, 'max_width_m': self.gripper.max_width},
             'stop_motion_kind': self.robot.capabilities.stop_motion_kind,
+            'servo': {'joint_targets': bool(getattr(capabilities, 'servo_j', True)),
+                      'pose_targets': pose_targets, 'rate_hz': round(1.0 / _DT, 3)},
             'cameras': cameras,
             'camera_roles': roles,
             'limits': {'workspace_m': self.workspace_bounds(),

@@ -6,6 +6,7 @@ teaching / replay / collection code never branches on the robot.
 
 from __future__ import annotations
 
+import importlib.util
 import platform
 import time
 from dataclasses import dataclass, field
@@ -15,7 +16,7 @@ import numpy as np
 
 from ..core.conventions import RobotSpec
 from ..core.mathutils import matrix_to_rotvec, rotvec_to_matrix
-from ..errors import ConnectionFailed, NotSupported, RobotUnavailable
+from ..errors import ConfigurationError, ConnectionFailed, NotSupported, RobotUnavailable
 from .base import Capabilities, RobotBackend, RobotState
 from .mock import MockRobot
 
@@ -44,14 +45,64 @@ class UrRtdeConfig:
     approach_accel: float = 0.8
     max_joint_speed: float = 1.0
     freedrive_axes: list = field(default_factory=lambda: [1, 1, 1, 1, 1, 1])
+    # IK source: 'controller' (getInverseKinematics over RTDE), 'drake' (host IK on
+    # ``urdf_path``, requires pydrake) or 'auto' (Drake when pydrake and the URDF are
+    # present, otherwise the controller). Only a host IK can solve while servoJ streams,
+    # which streamed pose targets (the browser console's pose mode) need.
+    ik_backend: str = 'controller'
+    # Host IK accepts any solution within these bounds and keeps the one nearest the seed, so a
+    # stream seeded with its previous target tracks at the bound: 5 mm / 0.05 rad left ~5 mm and
+    # 2.3 deg of steady error on a 1 mm-step line; 0.5 mm / 0.005 rad cost no extra solve time.
+    ik_position_tolerance_m: float = 0.0005
+    ik_rotation_tolerance_rad: float = 0.005
     mock: bool = False
 
 
+UR_JOINT_NAMES = ('shoulder_pan_joint', 'shoulder_lift_joint', 'elbow_joint',
+                  'wrist_1_joint', 'wrist_2_joint', 'wrist_3_joint')
+
+
+class _TcpIK:
+    """Host IK for TCP poses: removes ``tcp_offset`` and solves the URDF ``tool0`` frame.
+
+    ``solve(pose, seed)`` takes the controller's TCP ``[x, y, z, rx, ry, rz]`` in the base
+    frame (``fk_base_link``), matching ``forward_kinematics``, and returns six joints or ``[]``.
+    """
+
+    def __init__(self, solver, tcp_offset):
+        self.solver = solver
+        offset = np.asarray(tcp_offset, float).reshape(6)
+        T = np.eye(4)
+        T[:3, :3] = rotvec_to_matrix(offset[3:])
+        T[:3, 3] = offset[:3]
+        self._tool0_from_tcp = np.linalg.inv(T)
+
+    def _tool0_pose(self, pose):
+        pose = np.asarray(pose, float).reshape(6)
+        T = np.eye(4)
+        T[:3, :3] = rotvec_to_matrix(pose[3:])
+        T[:3, 3] = pose[:3]
+        T = T @ self._tool0_from_tcp
+        return np.r_[T[:3, 3], matrix_to_rotvec(T[:3, :3])]
+
+    def solve(self, pose, seed=None):
+        return self.solver.solve(self._tool0_pose(pose), seed=seed)
+
+    def warmup(self, pose, seed=None) -> bool:
+        try:
+            self.solve(pose, seed=seed)
+            return True
+        except Exception:
+            return False
+
+
 class UrRtdeRobot(RobotBackend):
-    # The controller serialises RTDE script calls behind ``servoJ``: on CB3 a
-    # getInverseKinematics issued mid-stream blocked for the 300 s script timeout
-    # and returned nothing (measured 301 s).  Solve poses before starting the stream.
-    ik_while_streaming = False
+    @property
+    def ik_while_streaming(self) -> bool:
+        # The controller serialises RTDE script calls behind ``servoJ``: on CB3 a
+        # getInverseKinematics issued mid-stream blocked for the 300 s script timeout
+        # and returned nothing (measured 301 s). A host IK never touches the controller.
+        return self._ik_solver is not None
 
     def __init__(self, config: UrRtdeConfig | None = None, spec: RobotSpec | None = None,
                  mock: bool | None = None):
@@ -73,6 +124,48 @@ class UrRtdeRobot(RobotBackend):
         self._freedrive = False
         self._speeding = False
         self._t0 = time.monotonic()
+        if not self.mock:
+            self._attach_host_ik()
+
+    def _attach_host_ik(self) -> None:
+        """Attach the Drake host IK selected by ``ik_backend`` (see ``UrRtdeConfig``)."""
+        backend = str(self.config.ik_backend or 'controller').lower()
+        if backend not in ('controller', 'drake', 'auto'):
+            raise ConfigurationError(
+                f"ur_rtde ik_backend must be 'controller', 'drake' or 'auto', got {backend!r}")
+        if backend == 'controller':
+            return
+        try:
+            have_drake = importlib.util.find_spec('pydrake') is not None
+        except Exception:
+            have_drake = False
+        urdf = self._urdf_file()
+        if backend == 'auto' and (not have_drake or urdf is None):
+            return
+        if not have_drake:
+            raise ConfigurationError('ur_rtde ik_backend="drake" but pydrake is not installed')
+        if urdf is None:
+            raise ConfigurationError('ur_rtde ik_backend="drake" needs robot.options.urdf_path')
+        from .drake_ik import DrakeIK
+
+        self.set_inverse_kinematics(_TcpIK(
+            DrakeIK(urdf, target_link_name='tool0', joint_names=list(UR_JOINT_NAMES),
+                    base_link=self.config.fk_base_link,
+                    position_tolerance=self.config.ik_position_tolerance_m,
+                    rotation_tolerance=self.config.ik_rotation_tolerance_rad),
+            self.config.tcp_offset))
+
+    def _urdf_file(self) -> Path | None:
+        configured = str(self.config.urdf_path or '').strip()
+        if not configured:
+            return None
+        candidate = Path(configured)
+        if not candidate.is_absolute():
+            package = Path(__file__).resolve().parents[1]
+            for option in (candidate, package.parent / candidate, package / candidate):
+                if option.is_file():
+                    return option
+        return candidate if candidate.is_file() else None
 
     # ------------------------------------------------------------------ link
     def connect_read_only(self):
@@ -151,13 +244,7 @@ class UrRtdeRobot(RobotBackend):
                 'UR forward kinematics needs robot.options.urdf_path '
                 '(e.g. robot_toolkit/assets/ur5_assets/generated/ur5.urdf)')
         from ..core.collision import UrdfChain
-        candidate = Path(configured)
-        if not candidate.is_absolute():
-            package = Path(__file__).resolve().parents[1]
-            for option in (candidate, package.parent / candidate, package / candidate):
-                if option.is_file():
-                    candidate = option
-                    break
+        candidate = self._urdf_file() or Path(configured)
         chain = UrdfChain(candidate, base_link=self.config.fk_base_link)
         self._fk_chain_cache = chain
         return chain

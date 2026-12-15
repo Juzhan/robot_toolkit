@@ -529,6 +529,34 @@ def test_ur_mock_forward_kinematics_delegates():
     assert np.allclose(robot.forward_kinematics(np.zeros(6)), np.zeros(6))
 
 
+def test_ur_controller_ik_cannot_stream_and_unknown_backends_are_refused():
+    from robot_toolkit.errors import ConfigurationError
+
+    assert UrRtdeRobot(UrRtdeConfig(urdf_path=UR5_URDF), mock=False).ik_while_streaming is False
+    with pytest.raises(ConfigurationError):
+        UrRtdeRobot(UrRtdeConfig(urdf_path=UR5_URDF, ik_backend='robokit'), mock=False)
+
+
+def test_ur_host_ik_solves_tcp_poses_tightly_along_a_streamed_line():
+    pytest.importorskip('pydrake')
+    from robot_toolkit.core.mathutils import rotvec_to_matrix
+
+    robot = UrRtdeRobot(UrRtdeConfig(urdf_path=UR5_URDF, tcp_offset=[0.0, 0.0, 0.1488, 0.0, 0.0, 0.0],
+                                     ik_backend='drake'), mock=False)
+    assert robot.ik_while_streaming is True
+    seed = np.array([0.0, -1.9, 1.9, -1.57, -1.5708, 0.0])
+    start = np.asarray(robot.forward_kinematics(seed), float)
+    for step in range(1, 21):          # seeded with the previous solution, as a servo stream is
+        target = start.copy()
+        target[2] += 0.001 * step
+        seed = np.asarray(robot.inverse_kinematics(target, seed=seed), float)
+        assert seed.shape == (6,)
+        reached = np.asarray(robot.forward_kinematics(seed), float)
+        assert np.linalg.norm(reached[:3] - target[:3]) < 0.001
+        delta = rotvec_to_matrix(target[3:]).T @ rotvec_to_matrix(reached[3:])
+        assert np.arccos(np.clip((np.trace(delta) - 1) / 2, -1, 1)) < 0.01
+
+
 def test_ur_fk_drives_the_tool_point_floor():
     from robot_toolkit.core.workspace_guard import WorkspaceGuard
 

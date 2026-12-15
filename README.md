@@ -77,6 +77,9 @@ rtk nudge ur5e_agent 0 0 3 --yes                   # 让末端向上移动 3 cm�
 - 客户端：[`agent/station_client.py`](agent/station_client.py) 是一个只依赖标准库和 NumPy
   的单文件，复制到任何程序里都能用。
 - `--image-channels`：把相机帧放进共享内存，同一台电脑上的算法可以直接读最新帧，不用经过 HTTP。
+- 浏览器控制台：工作站启动后打开 `http://<机器人IP>:8770/ui`，上方是各路相机画面，下方是按住才运动的
+  上下左右方向键（平移、旋转、Z、Roll）和键盘控制；Piper 与 UR（`ik_backend: auto`，宿主 Drake IK）
+  都支持位姿方向键，说明见 [docs/real_robot_run.md](docs/real_robot_run.md)。
 - 接口约定：[docs/agent_api.md](docs/agent_api.md)；控制方式和实机经验：[docs/control_contract.md](docs/control_contract.md)。
 
 ### 2. 相机标定（内参 + 手眼）

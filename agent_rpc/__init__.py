@@ -5,6 +5,6 @@ The served station (:mod:`robot_toolkit.agent.remote`) registers its methods on
 """
 
 from .client import RpcClient, RpcError, make_client, parse_endpoint, wait_for_ready
-from .server import RpcServer
+from .server import HttpReply, RpcServer
 
-__all__ = ['RpcClient', 'RpcError', 'RpcServer', 'make_client', 'parse_endpoint', 'wait_for_ready']
+__all__ = ['HttpReply', 'RpcClient', 'RpcError', 'RpcServer', 'make_client', 'parse_endpoint', 'wait_for_ready']
