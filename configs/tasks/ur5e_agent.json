@@ -14,6 +14,7 @@
       "tcp_offset": [0.0, 0.0, 0.1488, 0.0, 0.0, 0.0],
       "urdf_path": "robot_toolkit/assets/ur5_assets/generated/ur5.urdf",
       "ik_backend": "auto",
+      "ik_service": "127.0.0.1:8790",
       "home_joints": [0.0, -1.5708, 1.5708, -1.5708, -1.5708, 0.0],
       "freedrive_axes": [1, 1, 1, 1, 1, 1],
       "max_joint_speed": 2.0,
@@ -71,9 +72,9 @@
     "cameras": [
       {"kind": "realsense", "name": "wrist_camera", "width": 640, "height": 480,
        "fps": 60, "exposure_ms": 8, "gain": 96,
-       "depth": true, "infrared": true, "serial": "846112070112"},
+       "depth": true, "infrared": false, "serial": "846112070112"},
       {"kind": "realsense", "name": "external_camera", "width": 640, "height": 480,
-       "fps": 30, "depth": true, "infrared": true, "serial": "342522071753"}
+       "fps": 30, "depth": true, "infrared": false, "serial": "342522071753"}
     ]
   },
   "agent": {

@@ -46,10 +46,11 @@ rtk selftest                        # 不接硬件，检查核心计算
 ```powershell
 rtk demo                                  # 离线跑完整链路：遥操 → 示教录制 → 回放 → 采集导出
 rtk task --list                           # 列出 configs/tasks/ 里的所有任务
-rtk serve ur5e_agent --mock               # 用 mock 设备起一个工作站（另开终端调用它）
+rtk serve ur5e_agent --mock --execute     # 用 mock 设备起一个可运动的工作站
 ```
 
-在另一个终端里用 Python 调用这个工作站：
+工作站启动后，浏览器打开 `http://127.0.0.1:8770/ui` 就是内置的控制台（不接硬件也能用）。
+也可以在另一个终端里用 Python 调用这个工作站：
 
 ```python
 from robot_toolkit.agent.station_client import StationClient
@@ -77,9 +78,20 @@ rtk nudge ur5e_agent 0 0 3 --yes                   # 让末端向上移动 3 cm�
 - 客户端：[`agent/station_client.py`](agent/station_client.py) 是一个只依赖标准库和 NumPy
   的单文件，复制到任何程序里都能用。
 - `--image-channels`：把相机帧放进共享内存，同一台电脑上的算法可以直接读最新帧，不用经过 HTTP。
-- 浏览器控制台：工作站启动后打开 `http://<机器人IP>:8770/ui`，上方是各路相机画面，下方是按住才运动的
-  上下左右方向键（平移、旋转、Z、Roll）和键盘控制；Piper 与 UR（`ik_backend: auto`，宿主 Drake IK）
-  都支持位姿方向键，说明见 [docs/real_robot_run.md](docs/real_robot_run.md)。
+- **浏览器控制台（内置 `/ui`）**：工作站直接提供页面，不需要额外前端或构建；启动后打开
+  `http://<机器人IP>:8770/ui`。上方是腕部/外部两路实时画面，下方是按住才运动的
+  方向键（平移 X/Y、旋转、Z、Roll，支持 World/Tool 坐标系和速度滑杆）、键盘控制，以及
+  「使能/解除伺服」「张开/闭合夹爪」「回 Home」「停止」按钮；状态区实时显示控制点位姿、姿态、
+  夹爪宽度和关节角。`/ui/frame` 只取相机的 RGB 帧（不做深度对齐），令牌只保存在当前标签页的
+  `sessionStorage`。所有运动仍然经过工作站限位、碰撞、工作空间和指尖地面检查；页面上的「停止」
+  是软件停止，不是物理急停。Piper 与 UR 都支持位姿方向键，说明见 [docs/real_robot_run.md](docs/real_robot_run.md)。
+- **UR 宿主 IK / Windows**：UR 的流式位姿方向键需要宿主 IK（`robot.options.ik_backend: auto`）。
+  Linux/macOS 可直接安装 Drake（`pip install -e ".[collision]"`）；Windows 无法安装 pydrake 时，
+  在 WSL 或 Linux 上运行 `python -m robot_toolkit.robot.ik_service --port 8790`（该环境需装
+  `drake` 和 `numpy`），并在任务配置里设置 `robot.options.ik_service: "127.0.0.1:8790"`
+  （`configs/tasks/ur5e_agent.json` 已配置）。服务不可用时 `auto` 会打印提示并退回控制器 IK；
+  显式设为 `drake` 时则启动报错。`ur5e_agent.json` 示例还关闭了两路 RealSense 的红外流
+  （`infrared: false`）。
 - 接口约定：[docs/agent_api.md](docs/agent_api.md)；控制方式和实机经验：[docs/control_contract.md](docs/control_contract.md)。
 
 ### 2. 相机标定（内参 + 手眼）
@@ -220,8 +232,8 @@ robot.move_j(robot.state().q + 0.1, speed=0.5)
 
 | 目录 | 内容 |
 |---|---|
-| `agent/` | 工作站（`station.py`）、HTTP 服务、客户端、实时伺服会话 |
-| `robot/` `gripper/` `camera/` | 硬件后端：UR、Piper、MuJoCo、mock；Robotiq、AgX 夹爪；RealSense、USB 相机、共享内存图像通道 |
+| `agent/` | 工作站（`station.py`）、HTTP 服务、浏览器控制台（`agent/ui/`）、客户端、实时伺服会话 |
+| `robot/` `gripper/` `camera/` | 硬件后端：UR、Piper、MuJoCo、mock（含 Windows 用的 `ik_service.py`）；Robotiq、AgX 夹爪；RealSense、USB 相机、共享内存图像通道 |
 | `control/` `core/` `safety/` | 轨迹规划与时间参数化、实时参考生成、碰撞模型、安全检查 |
 | `calibrate/` | 内参、手眼、标定板、质量评估 |
 | `teach/` `teleop/` `collect/` | 示教回放、遥操、数据采集与导出 |

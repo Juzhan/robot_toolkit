@@ -144,7 +144,7 @@ class FrameStore:
         except ValueError as exc:
             return _json_reply(400, {'error': str(exc)})
         try:
-            frame = cameras[name].snapshot()
+            frame = cameras[name].snapshot(depth=False)   # RGB only: depth alignment holds the GIL
         except Exception as exc:  # noqa: BLE001 - a camera failure is reported to the page
             return _json_reply(503, {'error': f'camera {name!r} failed: {type(exc).__name__}: {exc}'})
         if frame.rgb is None:

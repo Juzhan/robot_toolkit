@@ -50,6 +50,9 @@ class UrRtdeConfig:
     # present, otherwise the controller). Only a host IK can solve while servoJ streams,
     # which streamed pose targets (the browser console's pose mode) need.
     ik_backend: str = 'controller'
+    # Where pydrake cannot be installed (Windows), 'drake'/'auto' use a Drake IK service at
+    # this ``host:port`` instead (``python -m robot_toolkit.robot.ik_service`` in WSL/Linux).
+    ik_service: str = ''
     # Host IK accepts any solution within these bounds and keeps the one nearest the seed, so a
     # stream seeded with its previous target tracks at the bound: 5 mm / 0.05 rad left ~5 mm and
     # 2.3 deg of steady error on a 1 mm-step line; 0.5 mm / 0.005 rad cost no extra solve time.
@@ -140,6 +143,24 @@ class UrRtdeRobot(RobotBackend):
         except Exception:
             have_drake = False
         urdf = self._urdf_file()
+        service = str(self.config.ik_service or '').strip()
+        if not have_drake and service and urdf is not None:
+            from .ik_service import RemoteIK
+
+            solver = RemoteIK(service, urdf, target_link_name='tool0', joint_names=list(UR_JOINT_NAMES),
+                              base_link=self.config.fk_base_link,
+                              position_tolerance=self.config.ik_position_tolerance_m,
+                              rotation_tolerance=self.config.ik_rotation_tolerance_rad)
+            try:
+                solver.connect()
+            except Exception as exc:
+                if backend == 'drake':
+                    raise ConfigurationError(f'ur_rtde IK service {service} unavailable: {exc}') from exc
+                print(f'ur_rtde: IK service {service} unavailable ({exc}); using the controller IK',
+                      flush=True)
+                return
+            self.set_inverse_kinematics(_TcpIK(solver, self.config.tcp_offset))
+            return
         if backend == 'auto' and (not have_drake or urdf is None):
             return
         if not have_drake:
