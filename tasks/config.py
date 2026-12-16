@@ -119,16 +119,42 @@ def load_task_config(name_or_path: str) -> TaskConfig:
         raise ValueError(f'{path}: calibrate.kind 只能是 handeye / intrinsics / both')
     if str(task.calibrate.eye).lower() not in ('eye_in_hand', 'eye_to_hand'):
         raise ValueError(f'{path}: calibrate.eye 只能是 eye_in_hand 或 eye_to_hand')
-    if str(task.calibrate.board).lower() not in ('chessboard', 'charuco', 'hybrid'):
-        raise ValueError(f'{path}: calibrate.board 只能是 chessboard / charuco / hybrid')
+    if str(task.calibrate.board).lower() not in ('chessboard', 'charuco', 'hybrid', 'tag_cluster'):
+        raise ValueError(f'{path}: calibrate.board 只能是 chessboard / charuco / hybrid / tag_cluster')
     if str(task.calibrate.shape).lower() not in ('none', 'quadratic', 'fold'):
         raise ValueError(f'{path}: calibrate.shape 只能是 none / quadratic / fold')
     task.calibrate.kind = str(task.calibrate.kind).strip().lower()
     task.calibrate.eye = str(task.calibrate.eye).strip().lower()
     task.calibrate.board = str(task.calibrate.board).strip().lower()
     task.calibrate.shape = str(task.calibrate.shape).strip().lower()
+    task.calibrate.scene_board = str(task.calibrate.scene_board or '').strip().lower()
+    if task.calibrate.scene_board not in ('', 'chessboard', 'charuco', 'hybrid'):
+        raise ValueError(f'{path}: calibrate.scene_board 只能是空 / chessboard / charuco / hybrid')
     if len(task.calibrate.pattern) != 2 or float(task.calibrate.square_size) <= 0:
         raise ValueError(f'{path}: calibrate.pattern 需要 [cols, rows]，square_size > 0')
+    if task.calibrate.board == 'tag_cluster':
+        if task.calibrate.eye != 'eye_to_hand':
+            raise ValueError(f'{path}: board=tag_cluster 需要 eye=eye_to_hand')
+        if task.calibrate.kind != 'handeye':
+            raise ValueError(f'{path}: board=tag_cluster 只支持 kind=handeye')
+        ids = task.calibrate.tag_ids
+        if (not isinstance(ids, list) or not ids
+                or any(not isinstance(value, int) or value < 0 for value in ids)
+                or len(set(ids)) != len(ids)):
+            raise ValueError(f'{path}: tag_ids 必须是非负且不重复的整数数组')
+        if float(task.calibrate.tag_size) <= 0:
+            raise ValueError(f'{path}: tag_size 必须大于 0（黑方块边长，m）')
+        if not (1 <= int(task.calibrate.min_tags) <= len(ids)):
+            raise ValueError(f'{path}: min_tags 必须在 1 和 tag_ids 数量之间')
+    if task.calibrate.scene_board:
+        if task.calibrate.board != 'tag_cluster':
+            raise ValueError(f'{path}: scene_board 只用于 board=tag_cluster')
+        if float(task.calibrate.scene_square_size) <= 0:
+            raise ValueError(f'{path}: scene_square_size 必须大于 0（实测方格边长，m）')
+        if int(task.calibrate.scene_min_corners) < 4:
+            raise ValueError(f'{path}: scene_min_corners 至少为 4')
+        if int(task.calibrate.scene_min_views) < 0:
+            raise ValueError(f'{path}: scene_min_views 不能为负')
     if not isinstance(task.collect.cameras, list):
         raise ValueError(f'{path}: collect.cameras 必须是数组')
     if any(not isinstance(item, dict) for item in task.collect.cameras):

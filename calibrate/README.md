@@ -12,7 +12,7 @@
 | `both` | 两套一起解 | 从零标定 |
 
 `eye` 选择安装方式：`eye_in_hand`（相机装在腕部，标定板固定）或
-`eye_to_hand`（相机固定，标定板夹在手上或由人举着）。
+`eye_to_hand`（相机固定，标定板夹在手上/由人举着，或在末端贴少量稀疏标签）。
 
 ## 标定板
 
@@ -58,6 +58,109 @@ ChArUco 板坐标系，一幅图从 42 个角点变成 186 个（v2），PnP 位
 的偏移都按 `square_size / 名义方格` 同比例缩放，所以只需要量一个尺寸。
 `board_preset` 留空时按 `squares` 自动匹配。两种板都在 PDF 上印了 100 mm 校验尺，
 打印后先量校验尺。
+
+### 眼在手外稀疏标签 + 可选固定场景板（`board: "tag_cluster"`）
+
+相机固定、机械臂末端贴少量 AprilTag/ArUco 时，不需要把大标定板夹在手上：
+末端标签刚贴在法兰/夹爪底座等刚体上，标定期间不会因为板掉落或碰撞受限。
+每个标签的四角独立检测；标签相对 TCP 的布局**不需要事先知道**，求解器会把
+`T_base_camera` 和每个标签的 `T_tcp_tag` 一起优化（先用同标签位姿对的 AX=XB
+初始化，再做四角重投影的非线性拟合）。`board: "tag_cluster"` 目前只支持
+`eye: "eye_to_hand"` 和 `kind: "handeye"`。
+
+项目自带打印文件：
+
+- `assets/EndEffector_AprilTag36h11_hybrid_v3.pdf`：50 mm（ID 16–19）+ 30 mm（ID 20–23）
+- `assets/EndEffector_AprilTag36h11_hybrid_v3_small.pdf`：30 mm（ID 24–27）+ 20 mm（ID 28–31）
+- 生成脚本：`assets/make_end_effector_tags.py`
+
+使用 100% 缩放打印，量黑方块边长和 100 mm 校验尺；`tag_size` 填**黑方块边长**
+（不含白边）。若和固定板 V3 同时使用，V3 板占用 `DICT_APRILTAG_36h11` ID 0–15
+和 `DICT_5X5_100` ID 0–14，上面的 ID 段都不冲突；标签之间不要重复 ID。
+标签要哑光、平整贴在刚性底板上；不要贴在会开合的手指上（除非单独建模）。
+
+`scene_board` 是一个**场景中固定不动**的标定板（通常就是 `hybrid_v3`）。它可以在
+部分甚至大部分帧被机械臂挡住：只有检测到板的帧才参与，缺失帧直接跳过，不会导致
+采集失败。若配置了 `require_scene_board: true`，则整次采集至少要有 `scene_min_views`
+帧看到板。求解后会把固定板位姿写进标定结果：`meta.scene_board_pose` 同时给出
+`T_cam_board` 和 `T_base_board`（后者可作为场景/工作台坐标系用于定位），并检查
+各次观测是否稳定；独立验证阶段也会对比 held-out 帧里的板位姿。
+
+注意：`tag_cluster` 用**固定内参**求解，`intrinsics_mode` 只能为 `factory`
+（`auto` 会退化成 `factory`）；请先用相机驱动内参或已验证的 `intrinsics_path`，
+不要用稀疏小标签同时重标焦距/畸变。末端标签布局是刚性的；如果换了贴法或标签，
+`board.tag_ids/tag_size/tag_dictionary` 变化会让旧解失效（身份检查会拒绝）。
+
+示例配置（`configs/tasks/piper_calibrate_tags_v3.json`，机器人/相机按实际修改）：
+
+```json
+"calibrate": {
+  "kind": "handeye", "eye": "eye_to_hand", "camera": "external_camera",
+  "board": "tag_cluster",
+  "tag_dictionary": "DICT_APRILTAG_36h11",
+  "tag_ids": [20, 21, 22, 23],
+  "tag_size": 0.030,
+  "min_tags": 1,
+  "scene_board": "hybrid", "scene_board_preset": "hybrid_v3",
+  "scene_square_size": 0.024,
+  "scene_min_views": 1, "require_scene_board": false,
+  "intrinsics_mode": "factory",
+  "auto": true, "pose_count": 400, "pose_delta_rad": 0.5,
+  "sweep_step_rad": 0.15, "sweep_reanchor": true,
+  "min_samples": 24, "verify_samples": 8, "verify_after": true,
+  "quality_protocol": true, "require_initial_board": true
+}
+```
+
+自动采集使用关节空间自适应游走，起始位姿必须能看见末端标签（`require_initial_board`）；
+`poses` 数组可给出固定位姿清单。标签在末端，不需要配置 `held_object_*` 或
+`clamp_force_n`。求解结果写入 `CalibrationStore` 的 `base_camera`，并在 `meta` 中附带
+`tag_poses`（各标签 `T_tcp_tag`）和 `scene_board_pose`（若检测到固定板）。报告包含
+每个标签的可见帧数、独立验证的重投影/漂移，以及固定板位姿一致性的
+`scene_board` 检查。定位时可用 `calibrate.tag_cluster.locate_tcp(state, view)` 从
+一帧标签观测估计 `T_base_tcp`；固定板的 `T_base_board` 可作为场景坐标系。
+
+### 评估起点（`start_eval`，不动机械臂）
+
+自适应扫描只在起点附近（`pose_delta_rad`，按 `sweep_joint_weights` 加权，基座不转）游走，
+所以起点决定了能拍到什么。`start_eval` 用一次已有结果（`solution.json` 的外参、标签布局和内参）
+预测：从这个起点出发，扫描能到达的位姿（关节限位、安全包络、工作空间都会过滤）里，
+哪些位姿能让相机看到标签（在画面内留边、朝向相机、足够大）。然后用这些位姿上标签角点重投影的
+Fisher 信息，把标签布局当作冗余参数消去，预测外参的 1σ 误差（mm / °）：
+
+```bash
+python -m robot_toolkit.calibrate.start_eval configs/tasks/piper_calibrate_tags_v3.json \
+    --solution <上次运行>/solution.json --station http://127.0.0.1:8770 [--improve]
+```
+
+`--q` 可以直接给关节角，并且可以写多次，一次比较多个起点。`--improve` 会在附近逐个关节试探 ±0.15 rad，
+给出预测更好的起点。σ 是相对分数：它假设先验正确、噪声为白噪声，不包含滑动、晃动和检测偏差，
+只能用来比较起点，不代表绝对精度。输出里还有被拒原因的计数，例如起点本身超出安全包络。
+实测（Piper，外部相机）：好起点（TCP 离相机约 0.37 m，标签约 41–45 px）预测 0.2 mm，实际重新拟合
+漂移约 3 mm；差起点（约 0.57 m 远，末端移动范围小）预测 0.4–0.5 mm，实际漂移 19–46 mm。
+排序一致，只是实际差距比预测更大。
+
+### 合并多次采集（`quality_cli merge`）
+
+末端标签分布在不同面上时，一次扫描只能正对其中一面。可以每面各跑一次标定（各自正对相机），
+再离线合并求解：
+
+```bash
+python -m robot_toolkit.calibrate.quality_cli merge runA/views.json runB/views.json \
+    --per-run-layout --out outputs/robot_tasks/<任务>/merged_<时间>
+```
+
+- 各次采集的相机、序列号、板/标签定义、场景板和固定内参必须完全一致，否则拒绝合并。
+- 训练视角和验证视角按各次采集时的角色保留：在训练视角上求解，在验证视角上独立验证，
+  输出 `views.json`、`solution.json`、`report.json`、`verify.json`、`calibration.json`，
+  不会自动应用。
+- 不加 `--per-run-layout` 时所有运行共用一套标签布局，要求两次之间夹持物**完全没动**。
+  加上后每次运行的标签位姿各自求解（ID 记作 `id + 1000·运行序号`），只共用相机外参，
+  再靠固定场景板把各次运行连起来；夹持物在两次之间可能被碰动或滑动时应加上。
+- 实测（Piper，夹爪夹着贴标签的盒子，默认 1 N 夹持力）：腕部转动 ±60° 后，盒子相对 TCP
+  整体移动了 6–9 mm / 4–5°（同一面两个标签之间只差 0.4–0.8 mm），共用布局合并后残差从
+  约 1 px 升到 1.9 px，按运行分开布局后回到 1.16 px。要让多面标签真正加强约束，应先把
+  标签固定到法兰或夹紧，别只依靠夹爪的摩擦力。
 
 ## 板面形变（可选）
 
@@ -138,8 +241,12 @@ ChArUco 板坐标系，一幅图从 42 个角点变成 186 个（v2），PnP 位
 | 字段 | 说明 |
 |---|---|
 | `camera` | 参与标定的相机名；必须在 `collect.cameras` 里 |
-| `board` | `charuco` / `chessboard` / `hybrid`（双图案板） |
+| `board` | `charuco` / `chessboard` / `hybrid`（双图案板）/ `tag_cluster`（末端稀疏标签） |
 | `board_preset` | `hybrid` 用的板型：`hybrid_v2` / `hybrid_v3`；留空按 `squares` 匹配 |
+| `tag_dictionary` / `tag_ids` / `tag_size` / `min_tags` | `board=tag_cluster` 时的末端标签字典、ID 列表、黑方块边长（m）和每帧最少标签数 |
+| `tag_corner_refine` | 末端标签角点精修：`apriltag`（默认，最精确，但标签四周都要有白边）、`subpix`（标签贴边或被夹爪挡住白边时用）或 `none` |
+| `scene_board` / `scene_board_preset` / `scene_square_size` | 可选固定场景板（`hybrid` / `charuco` / `chessboard`）及其实测尺寸；只有检测到才参与，缺帧视为遮挡 |
+| `scene_min_views` / `require_scene_board` | 整次采集至少多少帧看到固定板；`true` 时不足则拒绝求解，默认 `false` |
 | `shape` | 板面形变优化变量：`none` / `quadratic` / `fold`，见上文 |
 | `min_samples` | 训练位姿下限；`quality_protocol` 时实际需求是 `min_samples + verify_samples` |
 | `frames_per_pose` | 每个位姿采几帧（≥3），取最新且板停稳的帧 |
@@ -150,11 +257,17 @@ ChArUco 板坐标系，一幅图从 42 个角点变成 186 个（v2），PnP 位
 | `settle_s` | 每个位姿到位后等待时间；`settle_tol_rad` 到位判定 |
 | `approach_rad` | 同向接近：每个位姿先到 `q - approach_rad` 再到 `q`，让关节间隙总停在同一侧；0 = 关闭 |
 | `speed_scale` | 自动扫描的速度倍率 |
+| `use_native` | 机械臂移动方式。不填（默认）由后端决定：Piper 走宿主 min-jerk 流，UR 走控制器 moveJ。`true` 强制控制器规划；Piper 上扫描速度 0.2 rad/s 只对应约 6 % 速度档，固件规划在这个档位停下时会来回抖动（实测关节 6 移 0.1 rad，停后有 3–7 次反向）。`false` 强制宿主流 |
 | `require_initial_board` | 起始位姿必须能看到板，否则直接失败 |
+| `held_object_radius_m` / `held_object_drop_m` | 板夹在手上（眼在手外）：TCP 半径内的任何点都不能比起始高度低 `held_object_drop_m` 以上；每个位姿移动前沿关节线性路径检查，不满足就跳过。半径界很保守，带倾斜的位姿大多被拒 |
+| `held_object_points_tool_m` | 用 TCP 坐标系下的实际点（例如夹着的平板四角，含厚度）代替半径界：这些点里最低的一个不能比起始时最低点低 `held_object_drop_m` 以上；非空时自动启用检查 |
+| `clamp_force_n` | 采集前以该力（N）夹紧，夹爪开度变化超过 `clamp_slip_m` 时停止 |
+| `drag` | 拖动采集：手臂进入拖动模式，关节在 `drag_still_s` 内变化不超过 `drag_still_tol_rad` 且和已采姿态至少有一个关节相差 `drag_min_change_rad` 时自动采一组；`drag_timeout_s` 为总时长上限，Ctrl-C 提前结束并求解。Piper 拖动时会放开夹爪，所以眼在手外的板必须用其他方式固定在法兰上 |
 | `aim_at_board` / `aim_hint_path` | 用已有外参当粗略提示，视觉伺服把相机对准板中心再扫描 |
 | `aim_grid` | `true` = 对准网格（只平移、始终瞄板心）；`false` = 对准后做自适应随机游走。UR5 用 `false`，见"可重复性" |
+| `coverage_count` | 游走前先采的覆盖位姿数：在对准距离上取对准视角方向（板心→相机）及偏离它 `coverage_tilts_deg`（默认 30°）× `coverage_azimuths`（默认 4）个倾斜视点，相机原地转动让板心落在画面四角和四边中点（离主点 `coverage_image_fraction`，默认 0.5）；不受 `board_center_tol_px` 限制；`coverage_max_joint_delta_rad` 丢弃任一关节离对准位姿超过该值的位姿（0 = 不限）；`coverage_count` 为 0 = 关闭 |
 | `require_safety_envelope` / `safety_path` | 只用采样 TCP 范围约束运动；没有包络时置 false，靠任务的碰撞/工作空间检查 |
-| `intrinsics_mode` | `auto`（三种内参模型按交叉验证选）/ `factory` / `calibrated` / `calibrated_k2`，见"内参模型怎么选" |
+| `intrinsics_mode` | `auto`（三种内参模型按交叉验证选）/ `factory` / `calibrated` / `calibrated_k2`，见"内参模型怎么选"；`tag_cluster` 只支持固定内参（`auto` 等价于 `factory`） |
 | `intrinsics_path` | 已验证的标定文件；其中的内参作为 `factory` 候选和求解起点。留空则用相机驱动给的值（RealSense 报零畸变） |
 | `apply` | 求解后是否直接写回 `calibration_paths` 指向的标定文件；`quality_protocol` 下必须人工确认后再 apply |
 
@@ -174,6 +287,13 @@ rtk task ur5e_calibrate_hybrid calibrate --yes
 
 # Piper X 腕部相机，双图案板 v3，对准后游走
 rtk task piper_calibrate_hybrid calibrate --yes
+
+# Piper X 外部固定相机：末端 AprilTag + 场景固定 V3 板（板可被遮挡）
+rtk task piper_calibrate_tags_v3 calibrate --yes
+
+# Piper X 腕部相机，拖动采集：手臂进入拖动模式，拖到新姿态停约 1 秒自动采一组，
+# 不用按键；采够或 Ctrl-C 后用已采到的视角求解，结束时退出拖动模式并保持姿态
+rtk task piper_calibrate_hybrid_drag calibrate --yes
 
 # 现有 ChArUco 板，只把板面弯曲当优化变量
 rtk task ur5e_calibrate_shape calibrate --yes
@@ -273,6 +393,13 @@ j2/j3 约 ∓1.3°。j4 这一项与上面从标定数据估计的零位偏差�
 接近）后，交叉验证 3.61 px，关闭时 3.51 px，没有改善，所以 Piper 配置保持关闭。延长
 `settle_s` 也不解决间隙：相机抖动门限已经保证采集时板在画面里静止（中位 0.32 px）。
 
+**覆盖位姿（2026-12-11，`coverage_count: 12`，倾斜 20°，关节偏离 ≤40°）**：先采 12 个板心落在
+画面边角/边缘、含倾斜视角的位姿，再游走补到 35 个。结果明显变差：独立验证 3.17 px，外参漂移
+17 mm / 2.3°，交叉验证 5.3 px（同一流程不加覆盖位姿时分别是 1.69 px、1.6 mm、2.1 px）。用生产
+外参看，覆盖视角 7.2 px、游走视角 3.2 px；最差的覆盖视角正是 j1 转了 ±30–46° 的那几个
+（10–12 px）。拟合畸变也没有改善交叉验证。所以误差来自随构型变化的运动学误差，不是画面
+边缘的畸变；在 Piper 上扩大构型范围只会让固定外参更难拟合，配置保持 `coverage_count: 0`。
+
 ### 内参模型怎么选
 
 `solve()` 会同时尝试三种内参，用交叉验证残差（`candidates.*.cv_rms_px`）挑最小的：
@@ -348,6 +475,8 @@ rtk task ur5e_intrinsics calibrate --yes
 | 文件 | 职责 |
 |---|---|
 | `capture.py` | ChArUco/棋盘格检测、`CalibrationSession` 采集成对观测 |
+| `tag_cluster.py` | 末端稀疏 AprilTag/ArUco 检测、联合手眼/标签布局求解、固定板观测 |
+| `targets.py` | 按 `calibrate` 配置构建目标检测器与可选固定场景板检测器 |
 | `hybrid.py` | 双图案板（ChArUco + AprilGrid）检测与合并 |
 | `board_shape.py` | 板面形变模型（`quadratic` / `fold`）与规范固定 |
 | `protocol.py` | 新帧聚合、机械臂与板双重停稳、报告保存 |

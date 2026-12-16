@@ -27,6 +27,12 @@ from .intrinsics import IntrinsicsResult, estimate_intrinsics
 from .store import CalibrationStore
 
 
+def _observation_view(observation) -> dict:
+    view = getattr(observation, 'view', None)
+    value = view() if callable(view) else view
+    return dict(value or {})
+
+
 @dataclass
 class BoardObservation:
     object_points: np.ndarray
@@ -157,12 +163,15 @@ class CalibrationSession:
     """Collect paired robot/board observations and solve hand-eye calibration."""
 
     def __init__(self, robot=None, camera=None, detector=None,
-                 mode: str = 'eye_in_hand', camera_name: str | None = None):
+                 mode: str = 'eye_in_hand', camera_name: str | None = None,
+                 scene_detector=None):
         if mode not in ('eye_in_hand', 'eye_to_hand'):
             raise CalibrationError("mode must be 'eye_in_hand' or 'eye_to_hand'")
         self.robot = robot
         self.camera = camera
         self.detector = detector
+        self.scene_detector = scene_detector
+        self.tag_cluster = bool(getattr(detector, 'is_tag_cluster', False))
         self.mode = mode
         self.camera_name = camera_name or getattr(camera, 'name', 'camera')
         self.base_tcp: list[np.ndarray] = []
@@ -188,7 +197,7 @@ class CalibrationSession:
             self.images.append(np.asarray(image).copy())
 
     def capture(self, image=None, base_tcp=None) -> BoardObservation | None:
-        """Read one robot pose + camera frame and detect the board."""
+        """Read one robot pose + camera frame and detect the board or tag cluster."""
         if base_tcp is None:
             if self.robot is None:
                 raise CalibrationError('capture needs a robot or an explicit base_tcp')
@@ -210,14 +219,34 @@ class CalibrationSession:
         observation = self.detector.detect(image, K=K, dist=dist)
         if observation is None:
             return None
+        scene = None
+        if self.scene_detector is not None:
+            try:
+                scene = self.scene_detector.detect(image, K=K, dist=dist)
+            except Exception:  # noqa: BLE001 - the fixed scene board is optional
+                scene = None
+        if self.tag_cluster or getattr(observation, 'tags', None) is not None:
+            base = np.asarray(base_tcp, dtype=float).reshape(6)
+            view = _observation_view(observation)
+            view['base_tcp'] = base.tolist()
+            if scene is not None:
+                view['scene_board'] = _observation_view(scene)
+            self.last_observation = observation
+            self.base_tcp.append(base.copy())
+            self.views.append(view)
+            self.images.append(np.asarray(image).copy())
+            return observation
         if observation.T_cam_board is None:
             raise CalibrationError('board detected but PnP failed; check camera intrinsics')
         self.last_observation = observation
         self.add_sample(base_tcp, observation.T_cam_board,
-                        view=observation.view, image=image)
+                        view=_observation_view(observation), image=image)
         return observation
 
     def solve_hand_eye(self) -> HandEyeResult:
+        if self.tag_cluster:
+            raise CalibrationError(
+                'tag_cluster solves camera-to-base and tag poses jointly; use save() or quality.solve()')
         if len(self.base_tcp) < 3:
             raise CalibrationError('need at least three robot/board pose pairs')
         return solve_hand_eye(self.mode, self.base_tcp, self.cam_target)
@@ -230,9 +259,46 @@ class CalibrationSession:
                           getattr(self.camera, 'height', 0))
         return estimate_intrinsics(self.views, image_size=image_size or None)
 
-    def save(self, path, camera_name: str | None = None, apply: bool = False) -> dict:
+    def _save_tag_cluster(self, path, name: str, apply: bool, cfg) -> dict:
+        if cfg is None:
+            raise CalibrationError('tag_cluster save requires calibration options')
+        if getattr(self.camera, 'intrinsics', None) is None and not getattr(cfg, 'intrinsics_path', ''):
+            raise CalibrationError(
+                'tag_cluster needs camera intrinsics or calibrate.intrinsics_path')
+        from .protocol import document
+        from .quality import solve
+        from .tag_cluster import to_plain
+        doc = document(self, cfg, list(self.views))
+        state, report = solve(doc, source=cfg.intrinsics_mode,
+                              min_views=max(6, int(cfg.min_samples)))
+        store = CalibrationStore(path)
+        store.set_intrinsics(name, state['K'], state['dist'], doc['image_size'])
+        entry = store.set_hand_eye(name, self.mode, state['extrinsic'],
+                                   residual=report.get('pooled_rms_px'))
+        entry.meta.update(quality_report='', independent_verified=False,
+                          serial=doc.get('serial', ''), board=doc['board'])
+        if state.get('tag_poses') is not None:
+            entry.meta['tag_poses'] = to_plain(state['tag_poses'])
+        if state.get('scene_board_pose') is not None:
+            entry.meta['scene_board_pose'] = to_plain(state['scene_board_pose'])
+        store.save()
+        summary = dict(camera=name, mode=self.mode, path=str(Path(path)),
+                       hand_eye=dict(transform=np.asarray(state['extrinsic']).round(8).tolist(),
+                                     rms_px=report.get('pooled_rms_px')),
+                       tag_poses=to_plain(state.get('tag_poses', {})),
+                       scene_board_pose=to_plain(state.get('scene_board_pose')))
+        if apply and self.camera is not None:
+            base = self.base_tcp[-1] if self.base_tcp else None
+            store.apply(self.camera, base_tcp=base, require_extrinsics=True)
+            summary['applied'] = True
+        return summary
+
+    def save(self, path, camera_name: str | None = None, apply: bool = False,
+             cfg=None) -> dict:
         """Solve available data, write ``CalibrationStore`` and optionally apply it."""
         name = camera_name or self.camera_name
+        if self.tag_cluster:
+            return self._save_tag_cluster(path, name, apply, cfg)
         store = CalibrationStore(path)
         summary = {'camera': name, 'mode': self.mode}
         # Hand-eye PnP used these intrinsics. Do not silently replace them with

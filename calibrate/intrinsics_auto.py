@@ -253,7 +253,7 @@ def run_intrinsics_auto(robot, camera, session, cfg, path, need):
                              cfg.intrinsics_offsets, cfg.intrinsics_distances)
         print(f'内参扫描：{len(stations)} 个可达位姿（横向偏心 {cfg.intrinsics_offsets}，'
               f'高度 {cfg.intrinsics_distances}），目标 ≥{need} 组', flush=True)
-        native = bool(cfg.use_native)
+        native = cfg.use_native
         for index, station in enumerate(stations, start=1):
             if len(views) >= need:
                 break

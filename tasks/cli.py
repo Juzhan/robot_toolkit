@@ -88,7 +88,13 @@ def print_plan(task: TaskConfig, mode: str, name: str | None,
         cfg = task.calibrate
         target = Path(cfg.path) if cfg.path else task_dir(task) / 'calibration.json'
         print(f'标定：kind={cfg.kind} eye={cfg.eye} camera={cfg.camera or "(第一个)"}')
-        if cfg.board == 'hybrid':
+        if cfg.board == 'tag_cluster':
+            scene = (f' + 固定场景板 {cfg.scene_board}'
+                     if cfg.scene_board else '')
+            print(f'末端标签：{cfg.tag_dictionary} IDs {cfg.tag_ids}，黑方块 '
+                  f'{cfg.tag_size * 1000:.1f} mm{scene}，'
+                  f'目标 ≥{max(6, cfg.min_samples)} 组')
+        elif cfg.board == 'hybrid':
             from ..calibrate import preset_for_squares
             preset = cfg.board_preset or preset_for_squares(cfg.squares)
             print(f'双图案板 {preset}：ChArUco + AprilGrid，方格 '
@@ -110,6 +116,9 @@ def print_plan(task: TaskConfig, mode: str, name: str | None,
                 print(f'自动内参扫描：横向偏心 {cfg.intrinsics_offsets}，'
                       f'距离 {cfg.intrinsics_distances}，目标 ≥{max(3, cfg.min_samples)} 组'
                       f'（需要 --yes）')
+            elif getattr(cfg, 'drag', False):
+                print(f'拖动采集：手动拖到新姿态停住 {cfg.drag_still_s:g}s 自动采一组，'
+                      f'最长 {cfg.drag_timeout_s:g}s（需要 --yes）')
             else:
                 poses = len(cfg.poses) if cfg.poses else max(3, int(cfg.pose_count))
                 print(f'自动扫描：{poses} 个位姿，速度 {cfg.speed_scale:g}，'

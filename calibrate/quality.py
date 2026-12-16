@@ -18,6 +18,11 @@ from .board_shape import (SHAPES, apply_shape, build_shape, describe_shape, shap
 from .handeye import solve_hand_eye
 
 
+def _is_tag_doc(doc) -> bool:
+    board = doc.get('board') if isinstance(doc, dict) else None
+    return isinstance(board, dict) and board.get('pattern') == 'tag_cluster'
+
+
 def write_json(path, data):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -46,6 +51,86 @@ def normalize(doc):
                 views=[dict(v, object_points=grid[v['point_ids']].tolist(),
                             image_points=v['points'], base_tcp=v['tcp_pose'])
                        for v in doc['views']])
+
+
+_MERGE_IDENTITY = ('schema', 'camera', 'serial', 'mode', 'image_size', 'board', 'scene_board', 'shape')
+
+
+def _identity(doc, key):
+    """Field compared across merged runs; tag runs may each look for a different ID subset."""
+    value = doc.get(key)
+    if key == 'board' and _is_tag_doc(doc):
+        return {name: item for name, item in value.items() if name not in ('tag_ids', 'min_tags')}
+    return value
+
+
+def merge(docs, sources=None, per_run_layout=False):
+    """One views document from several capture runs of the same camera, target and intrinsics.
+
+    Each run may favour different poses, e.g. the end-effector turned so that one face of
+    tags is frontal, then the other face. The target (tag layout, scene board) is solved
+    jointly, so it must not have been touched between runs; identity fields and the frozen
+    intrinsics must match exactly. Views keep their ``train``/``verify`` roles and record
+    their run (``source``) and index there (``source_index``); image paths become absolute
+    when ``sources`` gives each run's directory.
+
+    ``per_run_layout`` (tag clusters only) solves each run's tag poses separately while the
+    camera extrinsic stays shared: tag ``i`` of run ``r`` becomes ``i + 1000 r``. Use it when
+    the held tags may have shifted between runs (re-gripped, slipped); the fixed scene board and
+    the shared camera still tie the runs together.
+    """
+    docs = [normalize(doc) for doc in docs]
+    if len(docs) < 2:
+        raise CalibrationError('merge needs at least two views documents')
+    sources = [None] * len(docs) if sources is None else [None if s is None else Path(s) for s in sources]
+    if len(sources) != len(docs):
+        raise CalibrationError('give one source directory per document')
+    first = docs[0]
+    for index, doc in enumerate(docs[1:], start=1):
+        for key in _MERGE_IDENTITY:
+            if _identity(doc, key) != _identity(first, key):
+                raise CalibrationError(f'run {index} {key} differs from run 0; '
+                                       'only captures of the same camera and target can be merged')
+        K0, K1 = (np.asarray((d.get('intrinsics') or {}).get('K', np.nan), float) for d in (first, doc))
+        d0, d1 = (np.asarray((d.get('intrinsics') or {}).get('dist', np.nan), float).ravel()
+                  for d in (first, doc))
+        if K0.shape != K1.shape or d0.shape != d1.shape or not (
+                np.allclose(K0, K1, atol=1e-6) and np.allclose(d0, d1, atol=1e-9)):
+            raise CalibrationError(f'run {index} intrinsics differ from run 0')
+    merged = {key: value for key, value in first.items() if key != 'views'}
+    if _is_tag_doc(first):
+        merged['board'] = dict(first['board'], tag_ids=sorted({
+            int(tag) for doc in docs for tag in doc['board'].get('tag_ids', [])}), min_tags=min(
+            int(doc['board'].get('min_tags', 1)) for doc in docs))
+    if any('scene_board_required' in doc for doc in docs):
+        merged['scene_board_required'] = any(doc.get('scene_board_required') for doc in docs)
+        merged['scene_min_views'] = max(int(doc.get('scene_min_views', 0) or 0) for doc in docs)
+    if per_run_layout and not _is_tag_doc(first):
+        raise CalibrationError('per_run_layout applies to tag_cluster captures only')
+    views = []
+    for run, (doc, source) in enumerate(zip(docs, sources)):
+        for view in doc['views']:
+            row = dict(view, source=str(source) if source is not None else run,
+                       source_index=view.get('index'), index=len(views))
+            if per_run_layout and view.get('groups') is not None:
+                row['groups'] = [int(value) + 1000 * run for value in view['groups']]
+            if source is not None and isinstance(view.get('image'), str):
+                row['image'] = str(source / view['image'])
+            views.append(row)
+    _distinct(views)
+    merged['views'] = views
+    merged['merged_from'] = [str(source) if source is not None else run
+                             for run, source in enumerate(sources)]
+    if per_run_layout:
+        merged['per_run_layout'] = True
+    return merged
+
+
+def split_roles(doc):
+    """(training, held-out) documents by view role; views without a role train."""
+    views = doc['views']
+    held = [view for view in views if view.get('role') == 'verify']
+    return dict(doc, views=[view for view in views if view.get('role') != 'verify']), dict(doc, views=held)
 
 
 def board_pose(state, base_tcp):
@@ -242,6 +327,9 @@ def _fit(doc, views, source):
 
 def solve(doc, source='auto', min_views=27):
     doc = normalize(doc)
+    if _is_tag_doc(doc):
+        from .tag_cluster import solve_tag_cluster
+        return solve_tag_cluster(doc, source=source, min_views=min_views)
     views = doc['views']
     _distinct(views)
     if len(views) < max(12, min_views):
@@ -298,15 +386,24 @@ def _distinct(views):
 
 def validate_identity(state, doc):
     """Check the camera, board and pose convention before capture or evaluation."""
+    if _is_tag_doc(state) or _is_tag_doc(doc):
+        from .tag_cluster import validate_identity as tag_validate_identity
+        tag_validate_identity(state, doc)
+        return
     for key in ('camera', 'mode', 'board', 'image_size'):
         if state.get(key) != doc.get(key):
             raise CalibrationError(f'verification {key} does not match solution')
+    if state.get('scene_board') != doc.get('scene_board'):
+        raise CalibrationError('verification scene_board does not match solution')
     if state.get('serial') and state['serial'] != doc.get('serial'):
         raise CalibrationError('verification camera serial does not match solution')
 
 
 def verify(state, doc, min_views=8):
     doc = normalize(doc)
+    if _is_tag_doc(doc):
+        from .tag_cluster import verify_tag_cluster
+        return verify_tag_cluster(state, doc, min_views=min_views)
     _distinct(doc['views'])
     validate_identity(state, doc)
     for v in doc['views']:
@@ -344,6 +441,9 @@ def verify(state, doc, min_views=8):
 
 def save_overlays(state, doc, output):
     """Green measured corners, red projected corners and residual segments."""
+    if _is_tag_doc(doc):
+        from .tag_cluster import save_overlays as save_tag_overlays
+        return save_tag_overlays(state, doc, output)
     import cv2
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)

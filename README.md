@@ -98,6 +98,7 @@ rtk nudge ur5e_agent 0 0 3 --yes                   # 让末端向上移动 3 cm�
 
 机械臂自动移动到一组规划好的位姿、采集标定板图像，同时求解相机内参和手眼外参，并输出精度报告和独立验证结果。
 支持棋盘格、ChArUco，以及 ChArUco + AprilGrid 双图案板；纸板不平时，可以把板面弯曲作为优化变量一起求解。
+相机固定在场景里、机械臂末端贴少量稀疏标签时可用 `board: "tag_cluster"`，并可同时观测场景中可能被遮挡的固定标定板（`scene_board`）。
 
 ```powershell
 rtk task ur5e_calibrate calibrate --dry-run   # 先看计划，不动机器人

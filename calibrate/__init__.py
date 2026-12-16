@@ -7,6 +7,9 @@ from .intrinsics import (IntrinsicsResult, calibrate_checkerboard, estimate_intr
 from .capture import (BoardObservation, CalibrationSession, CharucoDetector,
                       ChessboardDetector)
 from .hybrid import HybridDetector, preset_for_squares
+from .tag_cluster import (TagClusterDetector, TagClusterObservation, TagDetection,
+                          locate_tcp)
+from .targets import build_detector, build_scene_detector
 from .board_shape import apply_shape, build_shape, describe_shape, shape_size
 from .store import CalibrationStore, CameraCalibration
 from .options import CalibrateOptions
@@ -35,6 +38,12 @@ __all__ = [
     'CharucoDetector',
     'HybridDetector',
     'preset_for_squares',
+    'TagClusterDetector',
+    'TagClusterObservation',
+    'TagDetection',
+    'locate_tcp',
+    'build_detector',
+    'build_scene_detector',
     'apply_shape',
     'build_shape',
     'describe_shape',

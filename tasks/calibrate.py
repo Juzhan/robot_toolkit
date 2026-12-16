@@ -34,7 +34,7 @@ def _run_calibrate_auto(robot, camera, session, cfg: CalibrateOptions,
 def run_calibrate(task: TaskConfig, mock: bool = False,
                   dataset_override: str = '', yes: bool = False) -> int:
     """Collect board observations from the profile and solve the calibration."""
-    from ..calibrate import CalibrationSession, ChessboardDetector
+    from ..calibrate import CalibrationSession
 
     cfg = task.calibrate
     if cfg.action not in ('solve', 'verify'):
@@ -68,29 +68,14 @@ def run_calibrate(task: TaskConfig, mock: bool = False,
         validate_identity(json.loads(Path(cfg.solution_path).read_text()),
                           calibration_identity(camera, cfg))
 
-    if cfg.board == 'charuco':
-        from ..calibrate import CharucoDetector
-        detector = CharucoDetector(
-            squares=tuple(int(value) for value in cfg.squares),
-            square_size=float(cfg.square_size),
-            marker_size=float(cfg.marker_size),
-            aruco_dict=str(cfg.aruco_dict),
-            min_corners=int(cfg.min_corners),
-        )
-    elif cfg.board == 'hybrid':
-        from ..calibrate import HybridDetector, preset_for_squares
-        preset = cfg.board_preset or preset_for_squares(cfg.squares)
-        detector = HybridDetector(preset=preset, square_size=float(cfg.square_size),
-                                  min_corners=int(cfg.min_corners))
-    else:
-        from ..calibrate import ChessboardDetector
-        pattern = tuple(int(value) for value in cfg.pattern)
-        detector = ChessboardDetector(pattern=pattern, square_size=float(cfg.square_size))
+    from ..calibrate.targets import build_detector, build_scene_detector
+    detector = build_detector(cfg)
+    scene_detector = build_scene_detector(cfg) if cfg.board == 'tag_cluster' else None
     session = CalibrationSession(robot=None if cfg.kind == 'intrinsics' else robot,
                                  camera=camera, detector=detector, mode=cfg.eye,
-                                 camera_name=camera.name)
+                                 camera_name=camera.name, scene_detector=scene_detector)
     path = Path(cfg.path) if cfg.path else task_dir(task) / 'calibration.json'
-    need = max(3, int(cfg.min_samples))
+    need = max(6 if cfg.board == 'tag_cluster' else 3, int(cfg.min_samples))
     if cfg.action == 'verify':
         need = max(8, int(cfg.verify_samples))
     elif cfg.quality_protocol and cfg.verify_after:
@@ -110,7 +95,14 @@ def run_calibrate(task: TaskConfig, mock: bool = False,
         return _run_calibrate_auto(robot, camera, session, cfg, path, need, yes)
 
     print(f'标定：camera={camera.name}  kind={cfg.kind}  eye={cfg.eye}  board={cfg.board}')
-    if cfg.board == 'hybrid':
+    if cfg.board == 'tag_cluster':
+        scene = (f' + 固定场景板 {cfg.scene_board}'
+                 f'（{cfg.scene_board_preset or cfg.scene_squares}，'
+                 f'方格 {cfg.scene_square_size * 1000:.1f} mm，可被遮挡）'
+                 if cfg.scene_board else '')
+        print(f'末端标签：{cfg.tag_dictionary} IDs {cfg.tag_ids}，黑方块 '
+              f'{cfg.tag_size * 1000:.1f} mm{scene}，目标 ≥{need} 组')
+    elif cfg.board == 'hybrid':
         print(f'双图案板 {detector.preset}：ChArUco {detector.squares[0]}x{detector.squares[1]} + '
               f'AprilGrid {detector.grid[0]}x{detector.grid[1]}，方格 '
               f'{detector.square_size * 1000:.1f} mm，目标 ≥{need} 组')
@@ -139,6 +131,10 @@ def run_calibrate(task: TaskConfig, mock: bool = False,
             time.sleep(0.05)
         print('相机就绪' if warmed else '相机 5 秒内没有出图，检查连接/曝光',
               f'  内参 {"有" if camera.intrinsics is not None else "无"}')
+        if (cfg.board == 'tag_cluster' and camera.intrinsics is None
+                and not cfg.intrinsics_path):
+            print('tag_cluster 需要相机内参：请由相机驱动提供，或配置 calibrate.intrinsics_path')
+            return 2
         while True:
             key = keys.get()
             if key == ' ':
@@ -164,19 +160,25 @@ def run_calibrate(task: TaskConfig, mock: bool = False,
                 else:
                     observation = session.capture(image=frame.rgb)
                     if observation is None:
-                        print('没检测到棋盘')
+                        print('没检测到末端标签' if cfg.board == 'tag_cluster' else '没检测到棋盘')
                         continue
-                    print(f'采集 {len(session.base_tcp)}/{need} 组位姿，'
-                          f'视角 {len(session.views)}')
+                    if cfg.board == 'tag_cluster':
+                        view = session.views[-1]
+                        scene_note = ' + 场景板' if 'scene_board' in view else ''
+                        print(f'采集 {len(session.base_tcp)}/{need} 组位姿{scene_note}')
+                    else:
+                        print(f'采集 {len(session.base_tcp)}/{need} 组位姿，'
+                              f'视角 {len(session.views)}')
             elif key == 's':
                 if cfg.quality_protocol:
                     from ..calibrate.protocol import finish
                     return finish(session, cfg, path, quality_views)
                 count = len(session.views) if cfg.kind == 'intrinsics' else len(session.base_tcp)
-                if count < 3:
-                    print(f'样本太少（{count}），至少需要 3 组，建议 ≥{need}')
+                minimum = max(6, int(cfg.min_samples)) if cfg.board == 'tag_cluster' else 3
+                if count < minimum:
+                    print(f'样本太少（{count}），至少需要 {minimum} 组，建议 ≥{need}')
                     continue
-                summary = session.save(path, camera_name=camera.name, apply=bool(cfg.apply))
+                summary = session.save(path, camera_name=camera.name, apply=bool(cfg.apply), cfg=cfg)
                 print(json.dumps(summary, ensure_ascii=False, indent=2, default=str))
                 print(f'已写入 {summary["path"]}')
                 break

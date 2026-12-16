@@ -165,6 +165,39 @@ class HybridDetectorTests(unittest.TestCase):
         expected = np.array([(origin[0] - 410) / 2000.0, (origin[1] - 260) / 2000.0, 1.0])
         np.testing.assert_allclose(posed.T_cam_board[:3, 3], expected, atol=2e-3)
 
+    def test_grid_corners_follow_a_sub_pixel_shift(self):
+        # Integer contour vertices would make the frame-to-frame jitter gate
+        # reject views from a still arm. Render 8x, shift by whole high-res
+        # pixels and area-downsample, so the true shift is exactly (3/8, 5/8) px.
+        import cv2
+        detector = HybridDetector(preset='hybrid_v3')
+        layout = detector.layout()
+        scale = 8
+        side = int(round((4 * layout['tag_size'] + 3 * layout['tag_gap']) * 1600 * scale))
+        grid = detector._grid_board.generateImage((side, side), marginSize=0, borderBits=1)
+
+        def render(dx, dy):
+            canvas = np.full((side + 80 * scale, side + 80 * scale), 255, np.uint8)
+            top, left = 40 * scale + dy, 40 * scale + dx
+            canvas[top:top + side, left:left + side] = grid
+            centre = (canvas.shape[1] / 2, canvas.shape[0] / 2)
+            canvas = cv2.warpAffine(canvas, cv2.getRotationMatrix2D(centre, 7.0, 1.0),
+                                    canvas.shape[::-1], flags=cv2.INTER_AREA,
+                                    borderValue=255)
+            return cv2.resize(canvas, (canvas.shape[1] // scale, canvas.shape[0] // scale),
+                              interpolation=cv2.INTER_AREA)
+
+        def tag_points(image):
+            obs = detector.detect(image)
+            mask = np.asarray(obs.groups) == 1
+            return {tuple(o): p for o, p in zip(np.asarray(obs.object_points)[mask],
+                                                np.asarray(obs.image_points)[mask])}
+        before, after = tag_points(render(0, 0)), tag_points(render(3, 5))
+        common = sorted(set(before) & set(after))
+        self.assertEqual(len(common), 64)
+        offsets = np.array([after[key] - before[key] for key in common])
+        np.testing.assert_allclose(np.median(offsets, axis=0), [3 / 8, 5 / 8], atol=0.1)
+
 
 class HybridCaptureTests(unittest.TestCase):
     def test_station_keeps_sub_board_ids(self):

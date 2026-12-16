@@ -19,6 +19,36 @@ class WorkspaceTests(unittest.TestCase):
             with self.assertRaises(SafetyViolation):
                 guard.check_path([0, 0, 0], target)
 
+    def test_feedback_mismatch_allows_skew_while_moving_only(self):
+        guard = WorkspaceGuard([-1]*3, [1]*3, lambda q: np.r_[q[:3], 0, 0, 0])
+        q = np.array([0.1, 0.0, 0.2])
+        lagging_tcp = np.r_[q + [0.015, 0, 0], 0, 0, 0]        # 15 mm behind the joints
+        state = RobotState(q=q, qd=np.zeros(3), tcp=lagging_tcp, connected=True, protective_stop=False)
+        with self.assertRaisesRegex(SafetyViolation, 'mismatch'):
+            guard.check_feedback(state)                      # still: 10 mm is the limit
+        state.qd = np.array([0.5, 0.0, 0.0])                 # 0.5 m/s: 25 mm in 50 ms of skew
+        guard.check_feedback(state)
+        state.tcp = np.r_[q + [0.05, 0, 0], 0, 0, 0]         # beyond the skew allowance
+        with self.assertRaisesRegex(SafetyViolation, 'mismatch'):
+            guard.check_feedback(state)
+
+    def test_a_start_settled_just_outside_may_move_back_but_not_deeper(self):
+        guard = WorkspaceGuard([-1]*3, [1]*3, lambda q: q, margin_m=0.0)
+        settled = [0.0, 0.0, -1.0004]                       # sagged 0.4 mm below the z bound
+        guard.check_path(settled, [0.0, 0.0, -0.9])          # back inside
+        guard.check_path(settled, [0.3, 0.0, -1.0004])       # along the bound, no deeper
+        with self.assertRaisesRegex(SafetyViolation, 'outside workspace'):
+            guard.check_path(settled, [0.0, 0.0, -1.001])    # deeper than it started
+        with self.assertRaisesRegex(SafetyViolation, 'outside workspace'):
+            guard.check_path([0.0, 0.0, -1.003], [0.0, 0.0, -0.9])   # beyond the start slack
+        with self.assertRaisesRegex(SafetyViolation, 'clearance'):
+            guard.check_path([0.0, 0.0, -0.95], [0.0, 0.0, -0.99], clearance_m=0.02)
+        state = RobotState(q=np.array(settled), qd=np.zeros(3), tcp=np.array(settled),
+                           connected=True, protective_stop=False)
+        guard.check_feedback(state)
+        with self.assertRaisesRegex(SafetyViolation, 'outside workspace'):
+            guard.check_position(settled)                    # a commanded target gets no slack
+
     def test_tool_point_floor_holds_for_any_tool_tilt(self):
         tip = 0.1358
         guard = WorkspaceGuard([-1]*3, [1]*3, lambda q: q, lower_enabled=[False, False, False],

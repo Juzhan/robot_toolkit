@@ -1,0 +1,100 @@
+{
+  "slug": "piper_calibrate_tags_v3",
+  "task": "Piper X external camera calibration, end-effector AprilTags + fixed Hybrid v3 board",
+  "mode": "calibrate",
+  "name": "",
+  "root": "outputs/robot_tasks",
+  "robot": {
+    "kind": "agx_piper",
+    "name": "piper_x",
+    "options": {
+      "model": "piper_x",
+      "interface": "auto",
+      "channel": "auto",
+      "firmware": "default",
+      "enable_on_connect": false,
+      "configure_on_connect": true,
+      "speed_percent": 20,
+      "has_gripper": true
+    },
+    "limits": {
+      "max_velocity": 1.0,
+      "max_step_rad": 0.8,
+      "workspace": {
+        "lower_m": [0.0116, -0.1729, 0.2730],
+        "upper_m": [0.5505, 0.2338, 0.6496],
+        "margin_m": 0.03,
+        "step_rad": 0.01,
+        "lower_enabled": [false, true, true],
+        "upper_enabled": [false, true, false]
+      }
+    },
+    "safety": true
+  },
+  "gripper": {
+    "kind": "none"
+  },
+  "collect": {
+    "repo_id": "local/piper_calibrate_tags_v3",
+    "fps": 30.0,
+    "export": "manifest",
+    "cameras": [
+      {
+        "kind": "realsense",
+        "name": "external_camera",
+        "width": 640,
+        "height": 480,
+        "fps": 30,
+        "depth": true,
+        "serial": "262522071417"
+      }
+    ]
+  },
+  "calibrate": {
+    "kind": "handeye",
+    "eye": "eye_to_hand",
+    "camera": "external_camera",
+    "board": "tag_cluster",
+    "tag_dictionary": "DICT_APRILTAG_36h11",
+    "tag_ids": [20, 21, 22, 23],
+    "tag_size": 0.030,
+    "min_tags": 1,
+    "scene_board": "hybrid",
+    "scene_board_preset": "hybrid_v3",
+    "scene_squares": [5, 6],
+    "scene_square_size": 0.024,
+    "scene_marker_size": 0.018,
+    "scene_aruco_dict": "DICT_5X5_100",
+    "scene_min_corners": 6,
+    "scene_min_views": 1,
+    "require_scene_board": false,
+    "min_samples": 24,
+    "quality_protocol": true,
+    "frames_per_pose": 12,
+    "verify_samples": 8,
+    "verify_after": true,
+    "intrinsics_mode": "factory",
+    "intrinsics_path": "",
+    "path": "",
+    "apply": false,
+    "auto": true,
+    "poses": [],
+    "pose_plan_path": "",
+    "pose_count": 400,
+    "pose_delta_rad": 0.5,
+    "pose_seed": 0,
+    "settle_s": 3.0,
+    "speed_scale": 0.2,
+    "sweep_step_rad": 0.15,
+    "sweep_reanchor": true,
+    "path_clearance_m": 0.0,
+    "board_jitter_px": 0.3,
+    "capture_timeout_s": 12.0,
+    "aim_at_board": false,
+    "aim_grid": false,
+    "board_center_tol_px": 0.0,
+    "safety_path": "outputs/robot_tasks/safety_envelope/safety_envelope.json",
+    "require_safety_envelope": true,
+    "require_initial_board": true
+  }
+}

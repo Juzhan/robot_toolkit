@@ -15,12 +15,15 @@ from .identity import calibration_identity
 
 
 def board_jitter_px(observations):
-    """Largest deviation of any shared corner from its per-corner median (pixels)."""
+    """Largest deviation of any repeatedly seen corner from its median (pixels)."""
     tracks = {}
     for obs in observations:
-        for obj, pixel in zip(obs.object_points, obs.image_points):
-            tracks.setdefault(tuple(obj), []).append(pixel)
-    shared = [np.asarray(v, float) for v in tracks.values() if len(v) == len(observations)]
+        groups = getattr(obs, 'groups', None)
+        for position, (obj, pixel) in enumerate(zip(obs.object_points, obs.image_points)):
+            group = None if groups is None else int(groups[position])
+            tracks.setdefault((group, tuple(obj)), []).append(pixel)
+    minimum = max(2, (len(observations) + 1) // 2)
+    shared = [np.asarray(v, float) for v in tracks.values() if len(v) >= minimum]
     if not shared:
         return float('inf')
     return max(float(np.max(np.linalg.norm(v - np.median(v, axis=0), axis=1))) for v in shared)
@@ -33,12 +36,15 @@ def capture_station(session, frames=6, timeout=5.0, max_jitter_px=None):
     has stopped moving, not only the robot TCP.
     """
     camera, robot, detector = session.camera, session.robot, session.detector
+    scene_detector = getattr(session, 'scene_detector', None)
     deadline = time.monotonic() + timeout
     started = time.perf_counter()
     last = None
     records = []
     joints = []
     jitter = None
+    scene_points = {}
+    scene_hits = 0
     while time.monotonic() < deadline:
         if len(records) >= frames:
             if not max_jitter_px:
@@ -57,6 +63,12 @@ def capture_station(session, frames=6, timeout=5.0, max_jitter_px=None):
         if obs is None:
             time.sleep(.02)
             continue
+        scene = None
+        if scene_detector is not None:
+            try:
+                scene = scene_detector.detect(frame.rgb)
+            except Exception:  # noqa: BLE001 - the fixed scene board is optional
+                scene = None
         state = robot.state()
         tcp = state.tcp
         if tcp is None:
@@ -64,14 +76,23 @@ def capture_station(session, frames=6, timeout=5.0, max_jitter_px=None):
         records.append((frame, obs, np.asarray(tcp)))
         q = getattr(state, 'q', None)
         joints.append(None if q is None else np.asarray(q).copy())
+        if scene is not None:
+            scene_hits += 1
+            scene_groups = getattr(scene, 'groups', None)
+            for position, (obj, pixel) in enumerate(zip(scene.object_points, scene.image_points)):
+                group = (0 if scene_groups is None else int(scene_groups[position]))
+                key = (group, tuple(obj))
+                scene_points.setdefault(key, []).append(np.asarray(pixel, float))
     if len(records) < frames or (max_jitter_px and (jitter is None or jitter > max_jitter_px)):
         return None
     joints = [q for q in joints if q is not None]
     points = {}
     group_of = {}
     for frame, obs, _ in records:
+        groups = getattr(obs, 'groups', None)
         for position, (obj, pixel) in enumerate(zip(obs.object_points, obs.image_points)):
-            key = tuple(obj)
+            group = None if groups is None else int(groups[position])
+            key = (group, tuple(obj))
             depth = None
             if frame.depth is not None:
                 x, y = np.round(pixel).astype(int)
@@ -82,8 +103,8 @@ def capture_station(session, frames=6, timeout=5.0, max_jitter_px=None):
                     if valid.size:
                         depth = float(np.median(valid))
             points.setdefault(key, []).append((pixel, depth))
-            if getattr(obs, 'groups', None) is not None:
-                group_of.setdefault(key, int(obs.groups[position]))
+            if group is not None:
+                group_of.setdefault(key, group)
     keys = [k for k, v in points.items() if len(v) >= max(3, frames//2)]
     if len(keys) < getattr(detector, 'min_corners', 6):
         return None
@@ -99,7 +120,7 @@ def capture_station(session, frames=6, timeout=5.0, max_jitter_px=None):
     for k in keys:
         valid = [d for _, d in points[k] if d is not None]
         depth.append(float(np.median(valid)) if valid else None)
-    view = dict(object_points=np.asarray(keys).tolist(),
+    view = dict(object_points=[list(k[1]) for k in keys],
                 image_points=[np.median([p for p, _ in points[k]], axis=0).tolist() for k in keys],
                 base_tcp=mean_pose.tolist(), frames_used=len(records), pose_spread_mm=spread,
                 pose_spread_deg=angular_spread,
@@ -108,6 +129,15 @@ def capture_station(session, frames=6, timeout=5.0, max_jitter_px=None):
                 point_depth_mm=depth, _rgb=records[-1][0].rgb)
     if group_of:
         view['groups'] = [group_of[k] for k in keys]
+    if scene_points:
+        scene_keys = [k for k, values in scene_points.items() if len(values) >= 1]
+        if len(scene_keys) >= 4:
+            view['scene_board'] = dict(
+                object_points=[list(k[1]) for k in scene_keys],
+                image_points=[np.median(np.asarray(scene_points[k]), axis=0).tolist()
+                              for k in scene_keys],
+                groups=[k[0] for k in scene_keys],
+                frames=scene_hits)
     return view
 
 
@@ -133,11 +163,15 @@ def baseline_intrinsics(camera, cfg):
 
 def document(session, cfg, views):
     K, dist = baseline_intrinsics(session.camera, cfg)
-    return dict(schema='robot_toolkit.calibration.views.v1',
-                **calibration_identity(session.camera, cfg),
-                intrinsics=dict(K=K.tolist(), dist=dist.reshape(-1).tolist()),
-                shape=dict(kind=getattr(cfg, 'shape', 'none')),
-                views=views)
+    doc = dict(schema='robot_toolkit.calibration.views.v1',
+               **calibration_identity(session.camera, cfg),
+               intrinsics=dict(K=K.tolist(), dist=dist.reshape(-1).tolist()),
+               shape=dict(kind=getattr(cfg, 'shape', 'none')),
+               views=views)
+    if getattr(cfg, 'scene_board', ''):
+        doc['scene_board_required'] = bool(getattr(cfg, 'require_scene_board', False))
+        doc['scene_min_views'] = max(0, int(getattr(cfg, 'scene_min_views', 1) or 0))
+    return doc
 
 
 def verify_indices(total, verify):
@@ -199,9 +233,17 @@ def finish(session, cfg, path, views):
         write_json(directory / 'report.json', report)
         store = CalibrationStore(path)
         store.set_intrinsics(session.camera.name, state['K'], state['dist'], doc['image_size'])
-        entry = store.set_hand_eye(session.camera.name, cfg.eye, state['extrinsic'])
+        residual = report.get('pooled_rms_px') if 'tag_poses' in state else None
+        entry = store.set_hand_eye(session.camera.name, cfg.eye, state['extrinsic'],
+                                   residual=residual)
         entry.meta.update(quality_report='report.json', independent_verified=False,
                           serial=doc['serial'], board=doc['board'])
+        if 'tag_poses' in state or 'scene_board_pose' in state:
+            from .tag_cluster import to_plain
+            if 'tag_poses' in state:
+                entry.meta['tag_poses'] = to_plain(state['tag_poses'])
+            if 'scene_board_pose' in state:
+                entry.meta['scene_board_pose'] = to_plain(state['scene_board_pose'])
         if cfg.verify_after:
             heldout = dict(doc, views=heldout_views)
             if heldout['views']:
