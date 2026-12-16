@@ -170,6 +170,7 @@ def parser() -> argparse.ArgumentParser:
     grip = commands.add_parser('gripper', help='open or close in place')
     grip.add_argument('action', choices=('open', 'close'))
     grip.add_argument('--no-wait', action='store_true', help='send and return at once')
+    grip.add_argument('--force', type=float, help='grip force for this command (N on the Piper gripper)')
     grip.add_argument('--yes', action='store_true')
     queue = commands.add_parser('queue', help='queue actions; returns at once (see "reports" on every call)')
     queue.add_argument('actions', help='JSON: an action {"name", "steps": [...]} or a list, or a .json file')
@@ -272,7 +273,7 @@ def run(station, args) -> dict:
     if command == 'joints':
         return _receipt(station.move_joints(np.asarray(args.q, float), gripper=_opening(args.gripper)))
     if command == 'gripper':
-        return _receipt(station.hold(gripper=_opening(args.action), wait=not args.no_wait))
+        return _receipt(station.hold(gripper=_opening(args.action), wait=not args.no_wait, force=args.force))
     if command == 'queue':
         actions = _task(args.actions)
         current = station.read().T_world_control

@@ -237,10 +237,12 @@ class StationClient:
         return self.call('station.nudge', np.asarray(delta_m, float), np.asarray(rotate_rad, float), frame=frame,
                          gripper=gripper, speed=speed, accel=accel)
 
-    def gripper(self, opening: float, *, wait: bool = True) -> dict:
+    def gripper(self, opening: float, *, wait: bool = True, force: float | None = None) -> dict:
         """Open (1.0) or close (0.0) in place; afterwards ``read()['gripper_width']`` is what it holds.
-        ``wait=False`` sends it and returns at once (a fast gripper command)."""
-        return self.call('station.hold', gripper=float(opening), wait=wait)
+        ``wait=False`` sends it and returns at once (a fast gripper command); ``force`` sets the
+        grip force for this command (N on the Piper gripper; default: the station's)."""
+        return self.call('station.hold', gripper=float(opening), wait=wait,
+                         force=None if force is None else float(force))
 
     def home(self, *, speed=None, accel=None) -> dict:
         return self.call('station.home', gripper=1.0, speed=speed, accel=accel)

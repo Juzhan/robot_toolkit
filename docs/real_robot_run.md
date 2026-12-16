@@ -295,9 +295,20 @@ python robot_toolkit/examples/stack_blocks.py --yes --station-url http://127.0.0
   底座坐标为准（未配置 `agent.T_world_base` 时即 Piper 底座：+X 向前、+Y 向左、+Z 向上），
   按“站在底座后方朝前看”标注：平移 ▲/▼ 前进/后退（±X）、◀/▶ 左移/右移（+Y/−Y）；
   旋转方向键绕控制点转动夹爪尖端：▲/▼ 抬头/低头（绕 −Y/+Y）、◀/▶ 左转/右转（绕 +Z/−Z）；
-  旁边是 Z 升降与 Roll 按住键、World/Tool 坐标系切换（Tool 按控制点自身坐标轴）、速度滑杆
+  平移方向键右侧两角为 Z 升降、旋转方向键上方两角为 Roll，下方是 World/Tool 坐标系切换（Tool 按控制点自身坐标轴）、速度滑杆
   （同时调整线/角速度与加速度上限，默认约 0.09 m/s）；关节点动模式提供每关节的
   按住式 `−/+` 按钮与选中关节；
+- 有深度的相机默认彩色 + 深度并排显示（宽屏时相机区在左、控制区在右，四幅画面限制在一屏内）；
+  每路画面右上角可切换 `RGB` / `深度` / `并排` / `叠加`，
+  深度为伪彩（近红远蓝，带量程图例）。深度优先用相机自身的对齐深度；相机没开深度流但列在
+  `agent.stereo_depth` 里时，用工作站的双目网络深度（实测约 0.2 s 一帧，彩色画面不受影响，
+  多个页面共用同一次匹配）。端点：`GET /ui/frame?kind=depth`，`GET /ui/camera_model` 返回
+  画面对应的 K 和 `T_world_optical`（彩色画面已按标定去畸变，与 `capture` 一致）；
+- 主界面只保留相机、末端位置/姿态/夹爪/伺服状态条和运动控制；顶部「高级工具」展开后有
+  感知工具（识别物体：调用 `task.inventory`/SAM3，在画面上标出物体顶面中心；深度并排；清除标注）、
+  末端位姿（详细数值、画面标出末端、复制为 JSON）、步进移动（1/3/5 cm，`station.nudge`
+  规划直线，伺服使能时先解除伺服）和详细数据（关节角、控制点说明）；展开状态保存在本机浏览器；
+- 速度为 rlinf 样式的细轨道滑杆，可拖动、方向键微调，并有精细/常用/快速三个预设；
 - 键盘与方向键面板等价：按住 **Space** 作 Deadman，W/S 前进/后退、A/D 左移/右移、
   R/F 上升/下降，E/Q 控制 Roll，↑/↓ 抬头/低头、←/→ 左转/右转，G 切换夹爪，Esc 停止，1–6 在关节模式选择关节；
   页面不再显示手柄状态，但浏览器接有标准手柄时仍兼容原手柄映射（可选）；
@@ -375,7 +386,10 @@ rtk station-reload --url http://127.0.0.1:8770
 - `video(seconds, camera, path)`：从持续录像导出最近一段为 MP4（每帧标注是几秒前），用于回看运动过程。
 - 运动补充（参照 ENPIRE 的 YAM 工具面）：`move_line`（控制点走直线，用于抓取、插入的最后几厘米）、`move_path`（多段直线一次执行）、
   `nudge(delta_m, rotate_rad, frame='world'|'tool')`（相对当前位姿直线微调）；`move_pose`/`move_joints`/`move_line`/`home` 可带
-  `speed`/`accel` 只作用于本次运动（快动作，上限为 `robot.limits.max_velocity` 及按同比例放大的加速度）；`gripper(opening, wait=False)` 发出即返回。
+  `speed`/`accel` 只作用于本次运动（快动作，上限为 `robot.limits.max_velocity` 及按同比例放大的加速度）；`gripper(opening, wait=False)` 发出即返回；
+  `gripper(0.0, force=N)`（`hold(..., force=)`）按指定夹持力夹紧，开度不变也会重发，用于夹牢手持工具（Piper 默认只有 1 N）。
+- `capture(names, depth=False)`：只取彩色图，跳过深度（配置了 `agent.stereo_depth` 时每台相机要做一次约 0.2 s 的网络双目匹配），
+  实测腕部相机约 5 ms 一帧，可以按 30 Hz 控制频率读图。
 - `reachable(targets, line=False, start=None|'queue'|joints)`：一次检查多个目标（不动），逐个返回 `ok`、`why`（与真正下发时相同的拒绝原因）、
   `joints`、`joint_jump_rad`、`limit_margin_rad`。计算上就是逐个求 IK 和检查；价值在于 Agent 一次调用、一次模型往返看完全部候选，
   `start='queue'` 从排队动作结束的位置检查下一个动作。

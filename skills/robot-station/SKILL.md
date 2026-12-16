@@ -51,7 +51,7 @@ Every command prints one JSON object. Commands that move need `--yes`.
 | `events [--wait S]`, `flush` | Reports of finished actions (waits up to S s for one); drop the waiting actions |
 | `reachable --to X Y Z [--to ...] [--line] [--start queue]` | Checks many targets in one call; nothing moves: `ok`, `why`, `joints`, `limit_margin_rad` |
 | `joints Q1 ... Qn [--gripper ...] --yes` | Absolute joint targets in rad |
-| `gripper open\|close [--no-wait] --yes` | In place; afterwards `gripper_width_m` is the width held (near 0 = nothing); `--no-wait` returns at once |
+| `gripper open\|close [--no-wait] [--force N] --yes` | In place; afterwards `gripper_width_m` is the width held (near 0 = nothing); `--no-wait` returns at once; `--force` sets the grip force for this command (N on the Piper gripper) |
 | `home --yes` | Planned return to the configured home pose with the gripper open |
 | `stop` | Interrupts the motion in progress |
 | `look-back --seconds-ago 0 2 5` / `look-back --sheet 10` | Recorded frames (and arm state) from the last minutes, or one labelled contact sheet per camera |

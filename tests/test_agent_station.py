@@ -94,6 +94,25 @@ def test_capture_applies_world_base_and_keeps_uncalibrated_views_unclaimed():
     station.close()
 
 
+def test_capture_uses_calibrated_intrinsics_and_rectifies_distortion():
+    import cv2
+
+    station = _station()
+    calibration = station.calibrations['scene']
+    calibration.intrinsics = np.array([[30.0, 0.0, 17.0], [0.0, 30.0, 11.0], [0.0, 0.0, 1.0]])
+    plain = station.capture()['scene']
+    np.testing.assert_allclose(plain.K, calibration.intrinsics)
+
+    calibration.distortion = np.array([0.3, 0.0, 0.0, 0.0, 0.0])
+    raw = station.cameras.snapshot(strict=True)['scene']
+    frame = station.capture()['scene']
+    np.testing.assert_allclose(frame.K, calibration.intrinsics)
+    expected = cv2.undistort(np.asarray(raw.rgb, np.uint8), calibration.intrinsics, calibration.distortion)
+    assert frame.rgb.shape == expected.shape and frame.depth_m.shape == frame.rgb.shape[:2]
+    assert np.abs(frame.rgb.astype(int) - expected.astype(int)).max() <= 1
+    station.close()
+
+
 def test_a_stream_stopped_at_a_still_measured_pose_is_partial_and_keeps_the_station_usable(monkeypatch):
     station = _station()
     real = station._stream

@@ -24,22 +24,48 @@
       <span id="chip-deadman" class="chip deadman">DEADMAN</span>
     </div>
     <div class="top-actions">
+      <button id="btn-advanced" class="btn ghost" type="button" aria-expanded="false" aria-controls="advanced">高级工具</button>
       <button id="btn-token" class="btn ghost" type="button">令牌</button>
-      <button id="btn-stop" class="btn danger stop" type="button">■ 停止</button>
+      <button id="btn-stop" class="btn danger stop" type="button">■ 停止<kbd>Esc</kbd></button>
     </div>
   </header>
 
   <div id="banner" class="banner" hidden></div>
 
   <main class="layout">
-    <section id="cameras" class="cameras" aria-label="相机画面"></section>
+    <section class="stage panel flush" aria-label="相机画面与末端状态">
+      <div id="cameras" class="cameras"></div>
+      <div class="strip" aria-label="末端状态">
+        <div class="cell">
+          <span class="label">末端位置 <em>mm</em></span>
+          <b id="readout-pos" class="mono">—</b>
+        </div>
+        <div class="cell">
+          <span class="label">姿态 R / P / Y <em>°</em></span>
+          <b id="readout-rpy" class="mono">—</b>
+        </div>
+        <div class="cell grip">
+          <span class="label">夹爪开度</span>
+          <div class="grip-line">
+            <b id="readout-grip" class="mono">—</b>
+            <div class="gauge" aria-hidden="true"><div id="grip-bar" class="gauge-fill"></div></div>
+            <span id="readout-open" class="muted mono">—</span>
+          </div>
+        </div>
+        <div class="cell">
+          <span class="label">伺服</span>
+          <b id="readout-servo">未启动</b>
+        </div>
+      </div>
+    </section>
 
     <section class="deck">
       <div class="panel movement">
         <div class="panel-head">
-          <div>
+          <div class="head-title">
             <h2>运动控制</h2>
-            <p class="hint">按住 Deadman 才允许运动，松开即停；所有动作都经过工作站限位、工作空间与碰撞检查。</p>
+            <span id="servo-state-text" class="head-note">伺服未启动</span>
+            <span id="tracking-text" class="head-note muted"></span>
           </div>
           <div class="segmented" role="group" aria-label="控制模式">
             <button id="btn-mode-cartesian" class="seg on" type="button">位姿控制</button>
@@ -54,9 +80,11 @@
               <button id="btn-move-left" class="dpad-btn left" type="button" aria-label="左移 +Y" title="左移（+Y）">◀<small>左移</small></button>
               <span class="dpad-center" aria-hidden="true">X/Y</span>
               <button id="btn-move-right" class="dpad-btn right" type="button" aria-label="右移 −Y" title="右移（−Y）">▶<small>右移</small></button>
+              <button id="btn-z-up" class="dpad-btn corner tr" type="button" aria-label="上升 +Z" title="上升（+Z）">Z↑<small>上升</small></button>
+              <button id="btn-z-down" class="dpad-btn corner br" type="button" aria-label="下降 −Z" title="下降（−Z）">Z↓<small>下降</small></button>
               <button id="btn-move-down" class="dpad-btn down" type="button" aria-label="后退 −X" title="后退（−X，靠近底座）">▼<small>后退</small></button>
             </div>
-            <div class="pad-label"><b>平移</b><span>站在底座后方朝前看</span></div>
+            <div class="pad-label"><b>平移</b><span>X/Y 方向键 · 右侧角 Z 升降</span></div>
           </div>
 
           <div class="pad-block">
@@ -65,20 +93,14 @@
               <button id="btn-rot-left" class="dpad-btn left" type="button" aria-label="左转" title="夹爪尖端向左转（绕 +Z）">◀<small>左转</small></button>
               <span class="dpad-center" aria-hidden="true">R/P/Y</span>
               <button id="btn-rot-right" class="dpad-btn right" type="button" aria-label="右转" title="夹爪尖端向右转（绕 −Z）">▶<small>右转</small></button>
+              <button id="btn-roll-ccw" class="dpad-btn corner tl" type="button" aria-label="Roll 正" title="绕夹爪轴 Roll 正向">⟲<small>Roll+</small></button>
+              <button id="btn-roll-cw" class="dpad-btn corner tr" type="button" aria-label="Roll 负" title="绕夹爪轴 Roll 负向">⟳<small>Roll−</small></button>
               <button id="btn-rot-down" class="dpad-btn down" type="button" aria-label="低头" title="夹爪尖端向下压（绕 +Y）">▼<small>低头</small></button>
             </div>
-            <div class="pad-label"><b>旋转</b><span>绕夹爪中心转动尖端</span></div>
+            <div class="pad-label"><b>旋转</b><span>抬头/低头/左右转 · 上角 Roll</span></div>
           </div>
 
           <div class="axis-block">
-            <div class="axis-pair">
-              <button id="btn-z-up" class="btn hold-btn" type="button">Z ↑<small>上升</small></button>
-              <button id="btn-z-down" class="btn hold-btn" type="button">Z ↓<small>下降</small></button>
-            </div>
-            <div class="axis-pair">
-              <button id="btn-roll-ccw" class="btn hold-btn" type="button">⟲<small>Roll</small></button>
-              <button id="btn-roll-cw" class="btn hold-btn" type="button">⟳<small>Roll</small></button>
-            </div>
             <div class="frame-row">
               <span class="mini-label">坐标系</span>
               <div class="segmented small" role="group" aria-label="运动坐标系">
@@ -86,15 +108,6 @@
                 <button id="btn-frame-tool" class="seg" type="button">Tool</button>
               </div>
             </div>
-          </div>
-
-          <div class="speed-block">
-            <label class="slider-label" for="speed">
-              <span>速度</span>
-              <output id="speed-out" for="speed">35% · 0.09 m/s</output>
-            </label>
-            <input id="speed" type="range" min="5" max="100" step="1" value="35">
-            <div class="speed-scale"><span>精细</span><span>快速</span></div>
           </div>
         </div>
 
@@ -107,86 +120,147 @@
           <div id="joint-list" class="joint-list"></div>
         </div>
 
+        <div class="speed-block">
+          <div class="slider-label">
+            <span>速度</span>
+            <output id="speed-out">35% · 0.09 m/s</output>
+          </div>
+          <div class="speed-row">
+            <div id="speed" class="track" role="slider" tabindex="0" aria-label="速度"
+                 aria-valuemin="5" aria-valuemax="100" aria-valuenow="35">
+              <div class="fill"></div>
+              <div class="knob"></div>
+            </div>
+            <div class="segmented small" role="group" aria-label="速度预设">
+              <button class="seg speed-preset" type="button" data-speed="15">精细</button>
+              <button class="seg speed-preset on" type="button" data-speed="35">常用</button>
+              <button class="seg speed-preset" type="button" data-speed="70">快速</button>
+            </div>
+          </div>
+        </div>
+
         <div class="arm-row">
-          <div class="arm-buttons">
-            <button id="btn-arm" class="btn primary big" type="button">使能伺服</button>
-            <button id="btn-disarm" class="btn big" type="button" disabled>解除伺服</button>
-          </div>
-          <div class="arm-state">
-            <span id="servo-state-text">伺服未启动</span>
-            <span id="tracking-text" class="muted"></span>
-          </div>
+          <button id="btn-arm" class="btn primary big" type="button">使能伺服</button>
+          <button id="btn-disarm" class="btn big" type="button" disabled>解除伺服</button>
+          <span class="hint arm-hint">按住方向键即运动，松开平滑减速；速度在使能时生效。</span>
         </div>
       </div>
 
-      <div class="panel side">
-        <div class="panel-head">
-          <h2>机械臂状态</h2>
-          <button id="btn-refresh" class="btn ghost small" type="button">刷新</button>
+      <aside class="side-col">
+        <div class="panel side">
+          <div class="panel-head">
+            <h2>夹爪与回位</h2>
+            <button id="btn-refresh" class="btn ghost small" type="button">刷新</button>
+          </div>
+          <div class="gripper-actions">
+            <button id="btn-gripper-open" class="btn" type="button">张开夹爪</button>
+            <button id="btn-gripper-close" class="btn" type="button">闭合夹爪</button>
+            <button id="btn-home" class="btn" type="button">回 Home</button>
+          </div>
         </div>
-        <div class="readouts">
-          <div class="readout"><span>控制点 X / Y / Z (m)</span><b id="readout-pos">—</b></div>
-          <div class="readout"><span>姿态 R / P / Y (°)</span><b id="readout-rpy">—</b></div>
-          <div class="readout"><span>夹爪实测宽度</span><b id="readout-grip">—</b></div>
-          <div class="readout"><span>夹爪开度</span><b id="readout-open">—</b></div>
-          <div class="readout"><span>伺服状态</span><b id="readout-servo">未启动</b></div>
-        </div>
-        <div class="gripper-actions">
-          <button id="btn-gripper-open" class="btn" type="button">张开夹爪</button>
-          <button id="btn-gripper-close" class="btn" type="button">闭合夹爪</button>
-          <button id="btn-home" class="btn" type="button">回 Home</button>
-        </div>
-        <div class="joints-readout">
-          <div class="mini-label">当前关节角 (rad)</div>
-          <div id="joints-readout" class="joint-values"></div>
-        </div>
-        <div class="control-site">
-          <div class="mini-label">控制点说明</div>
-          <p id="control-site-text" class="hint">—</p>
-        </div>
-      </div>
 
-      <div class="panel help">
-        <h2>操作说明</h2>
-        <div class="help-grid">
-          <div>
-            <h3>方向键面板（按住）</h3>
-            <dl>
-              <dt>平移 ▲ / ▼</dt><dd>前进 / 后退（±X）</dd>
-              <dt>平移 ◀ / ▶</dt><dd>左移 / 右移（±Y）</dd>
-              <dt>旋转 ▲ / ▼</dt><dd>夹爪抬头 / 低头</dd>
-              <dt>旋转 ◀ / ▶</dt><dd>夹爪左转 / 右转</dd>
-              <dt>Z ↑ / Z ↓</dt><dd>Z 上升 / 下降</dd>
-              <dt>⟲ / ⟳</dt><dd>Roll 正 / 负</dd>
-              <dt>按住任意键</dt><dd><b>Deadman</b>，松开平滑减速停止</dd>
+        <div id="advanced" class="advanced" hidden>
+          <section class="panel tool">
+            <div class="panel-head">
+              <h2>感知工具</h2>
+              <span class="tag">SAM3 · 深度</span>
+            </div>
+            <div class="tool-grid three">
+              <button id="btn-detect" class="btn tool-btn" type="button"><span class="ico">◎</span>识别物体</button>
+              <button id="btn-depth" class="btn tool-btn" type="button" aria-pressed="false"><span class="ico">▦</span>深度并排</button>
+              <button id="btn-clear-marks" class="btn tool-btn" type="button"><span class="ico">✕</span>清除标注</button>
+            </div>
+            <input id="detect-query" class="field" type="text" spellcheck="false" autocomplete="off"
+                   placeholder="可选：自定义查询，逗号分隔（默认用工作站物体表）">
+            <div id="detect-result" class="detect-result" aria-live="polite"></div>
+          </section>
+
+          <section class="panel tool">
+            <div class="panel-head">
+              <h2>末端位姿</h2>
+              <div class="head-actions">
+                <button id="btn-ee-marker" class="btn ghost small" type="button" aria-pressed="false">画面标出末端</button>
+                <button id="btn-copy-pose" class="btn ghost small" type="button">复制</button>
+              </div>
+            </div>
+            <dl class="pose-grid">
+              <dt>X / Y / Z (mm)</dt><dd id="ee-xyz" class="mono">—</dd>
+              <dt>R / P / Y (°)</dt><dd id="ee-rpy" class="mono">—</dd>
+              <dt>工具 Z 轴</dt><dd id="ee-axis" class="mono">—</dd>
             </dl>
-          </div>
-          <div>
-            <h3>键盘</h3>
-            <dl>
-              <dt>Space（按住）</dt><dd><b>Deadman</b></dd>
-              <dt>W / S</dt><dd>前进 / 后退</dd>
-              <dt>A / D</dt><dd>左移 / 右移</dd>
-              <dt>R / F</dt><dd>Z 上 / 下</dd>
-              <dt>E / Q</dt><dd>Roll 正 / 负</dd>
-              <dt>↑ / ↓</dt><dd>抬头 / 低头</dd>
-              <dt>← / →</dt><dd>左转 / 右转</dd>
-              <dt>G / Esc</dt><dd>夹爪切换 / 停止</dd>
-              <dt>1–6</dt><dd>关节模式选关节</dd>
-            </dl>
-          </div>
-          <div>
-            <h3>安全与状态</h3>
-            <ul>
-              <li>方向键和按住式按钮在按住期间自动充当 Deadman，松开会按加速度上限减速到 0。</li>
-              <li>停止按钮会调用工作站 <code>stop</code> 并解除伺服；结果未知时工作站会锁定，需要在现场检查后解除。</li>
-              <li>键盘、手柄或网页断开后，工作站会在 hold_timeout 后保持当前目标，不再继续运动。</li>
-              <li>关闭页面或切换标签会松开所有输入；离开页面时请求工作站结束伺服。</li>
-            </ul>
-          </div>
+          </section>
+
+          <section class="panel tool">
+            <div class="panel-head">
+              <h2>步进移动</h2>
+              <div id="step-size" class="segmented small" role="group" aria-label="步长">
+                <button class="seg" type="button" data-step="0.01">1 cm</button>
+                <button class="seg on" type="button" data-step="0.03">3 cm</button>
+                <button class="seg" type="button" data-step="0.05">5 cm</button>
+              </div>
+            </div>
+            <div class="tool-grid three">
+              <button class="btn step-btn" type="button" data-dir="0,1,0">← 左移</button>
+              <button class="btn step-btn" type="button" data-dir="1,0,0">↑ 前移</button>
+              <button class="btn step-btn" type="button" data-dir="0,0,1">⤒ 上升</button>
+              <button class="btn step-btn" type="button" data-dir="0,-1,0">→ 右移</button>
+              <button class="btn step-btn" type="button" data-dir="-1,0,0">↓ 后移</button>
+              <button class="btn step-btn" type="button" data-dir="0,0,-1">⤓ 下降</button>
+            </div>
+            <p class="hint">规划直线运动（station.nudge），按当前坐标系；伺服使能时会先解除伺服。</p>
+          </section>
+
+          <details class="panel tool fold">
+            <summary>详细数据</summary>
+            <div class="mini-label">当前关节角 (rad)</div>
+            <div id="joints-readout" class="joint-values"></div>
+            <div class="mini-label gap">控制点说明</div>
+            <p id="control-site-text" class="hint">—</p>
+          </details>
         </div>
-      </div>
+      </aside>
     </section>
+
+    <details class="panel help fold">
+      <summary>操作说明</summary>
+      <div class="help-grid">
+        <div>
+          <h3>方向键面板（按住）</h3>
+          <dl>
+            <dt>平移 ▲ / ▼</dt><dd>前进 / 后退（±X）</dd>
+            <dt>平移 ◀ / ▶</dt><dd>左移 / 右移（±Y）</dd>
+            <dt>旋转 ▲ / ▼</dt><dd>夹爪抬头 / 低头</dd>
+            <dt>旋转 ◀ / ▶</dt><dd>夹爪左转 / 右转</dd>
+            <dt>平移角 Z↑ / Z↓</dt><dd>Z 上升 / 下降</dd>
+            <dt>旋转角 ⟲ / ⟳</dt><dd>Roll 正 / 负</dd>
+            <dt>按住任意键</dt><dd><b>Deadman</b>，松开平滑减速停止</dd>
+          </dl>
+        </div>
+        <div>
+          <h3>键盘</h3>
+          <dl>
+            <dt>Space（按住）</dt><dd><b>Deadman</b></dd>
+            <dt>W / S</dt><dd>前进 / 后退</dd>
+            <dt>A / D</dt><dd>左移 / 右移</dd>
+            <dt>R / F</dt><dd>Z 上 / 下</dd>
+            <dt>E / Q</dt><dd>Roll 正 / 负</dd>
+            <dt>↑ / ↓</dt><dd>抬头 / 低头</dd>
+            <dt>← / →</dt><dd>左转 / 右转</dd>
+            <dt>G / Esc</dt><dd>夹爪切换 / 停止</dd>
+            <dt>1–6</dt><dd>关节模式选关节</dd>
+          </dl>
+        </div>
+        <div>
+          <h3>安全与状态</h3>
+          <ul>
+            <li>方向键和按住式按钮在按住期间自动充当 Deadman，松开会按加速度上限减速到 0。</li>
+            <li>停止按钮会调用工作站 <code>stop</code> 并解除伺服；结果未知时工作站会锁定，需要在现场检查后解除。</li>
+            <li>键盘、手柄或网页断开后，工作站会在 hold_timeout 后保持当前目标，不再继续运动。</li>
+            <li>每路画面右上角可切换 RGB / 深度 / 并排 / 叠加；深度优先用相机自身的对齐深度，相机没有深度流时用工作站配置的双目深度（约 5 fps）。识别物体需要 SAM3 服务。</li>
+          </ul>
+        </div>
+      </div>
+    </details>
   </main>
 
   <footer class="statusbar">

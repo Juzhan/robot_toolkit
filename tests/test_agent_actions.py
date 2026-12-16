@@ -246,3 +246,30 @@ def test_reads_refuse_ik_mid_stream_on_a_backend_that_would_block():
     assert seen['reachable']['ok'] is False and 'streaming' in seen['reachable']['why']
     assert station.reachable([target])[0]['ok'] is True        # answered again once the move ends
     station.close()
+
+
+def test_hold_can_squeeze_harder_without_reopening():
+    """A held tool is clamped with a chosen force; the same opening is resent when a force is given."""
+    station = make_station()
+    sent = []
+    move = station.gripper.move
+    station.gripper.move = lambda width, **kw: (sent.append((round(width, 4), kw.get('force'))), move(width, **kw))[1]
+    assert station.hold(0.0).accepted
+    assert station.hold(0.0).diagnostics['gripper']['status'] == 'unchanged'
+    receipt = station.hold(0.0, force=3.0)
+    assert receipt.diagnostics['gripper']['force'] == 3.0
+    assert sent[-1][1] == 3.0 and len(sent) == 2
+    with pytest.raises(Rejected, match='positive'):
+        station.hold(0.0, force=-1.0)
+    station.close()
+
+
+def test_colour_only_capture_skips_depth_work():
+    station = make_station()
+    calls = []
+    station._stereo_depth = lambda *args: calls.append(args)
+    station.options.stereo_depth = {name: 'http://127.0.0.1:1' for name in station.cameras.names}
+    frames = station.capture(depth=False)
+    assert frames and all(frame.depth_m is None and frame.rgb is not None for frame in frames.values())
+    assert calls == []
+    station.close()

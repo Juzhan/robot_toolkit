@@ -86,8 +86,8 @@ def build_server(station: Station, token: str) -> RpcServer:
         'image_channels': station.image_channels,
         'camera_extrinsics': station.camera_extrinsics,
         'solve': station.solve, 'check_joint_path': station.check_joint_path,
-        'capture': lambda names=None: {name: _wire_frame(frame)
-                                       for name, frame in station.capture(names).items()},
+        'capture': lambda names=None, depth=True: {name: _wire_frame(frame)
+                                                   for name, frame in station.capture(names, depth=depth).items()},
         'capture_fresh': lambda names=None, timeout_s=3.0, warmup=0: {
             name: _wire_frame(frame) for name, frame in station.capture_fresh(
                 names, timeout_s=timeout_s, warmup=warmup).items()},
@@ -369,8 +369,10 @@ class RemoteStation:
     def tcp_pose(self) -> np.ndarray:
         return np.asarray(self._call('tcp_pose'), float)
 
-    def capture(self, names=None) -> dict[str, StationFrame]:
-        return self._frames(self._call('capture', names=None if names is None else list(names)))
+    def capture(self, names=None, *, depth: bool = True) -> dict[str, StationFrame]:
+        names = None if names is None else list(names)
+        # Only colour-only requests carry the flag, so older stations keep answering the default.
+        return self._frames(self._call('capture', names) if depth else self._call('capture', names, depth=False))
 
     def stereo_pair(self, name: str | None = None) -> dict:
         return self._call('stereo_pair', name)
@@ -511,8 +513,8 @@ class RemoteStation:
         return self._receipt(self._call('move_joints', np.asarray(joints, float), gripper=gripper,
                                         speed=speed, accel=accel))
 
-    def hold(self, gripper: float | None = None, *, wait: bool = True) -> Receipt:
-        return self._receipt(self._call('hold', gripper=gripper, wait=wait))
+    def hold(self, gripper: float | None = None, *, wait: bool = True, force: float | None = None) -> Receipt:
+        return self._receipt(self._call('hold', gripper=gripper, wait=wait, force=force))
 
     def home(self, gripper: float | None = None) -> Receipt:
         return self._receipt(self._call('home', gripper=gripper))

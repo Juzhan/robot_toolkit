@@ -12,6 +12,7 @@ station refuses motion until an operator calls ``clear_block``.
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from dataclasses import dataclass, field
@@ -434,13 +435,17 @@ class Station:
                             effort=(None if getattr(sample, 'effort', None) is None
                                     else np.asarray(sample.effort, float).copy()))
 
-    def capture(self, names=None) -> dict[str, StationFrame]:
+    def capture(self, names=None, *, depth: bool = True) -> dict[str, StationFrame]:
+        """Latest frame per camera. ``depth=False`` returns colour only (``depth_m`` None) and skips
+        the depth work, which with ``agent.stereo_depth`` is a network stereo match per camera
+        (~0.2 s): for a client reading images at its control rate."""
         if self.cameras is None:
             raise RobotUnavailable('this station has no cameras')
         names = list(self.cameras.names) if names is None else list(names)
         unknown = set(names) - set(self.cameras.names)
         if unknown:
             raise Rejected(f'unknown cameras: {sorted(unknown)}')
+        depth_wanted = bool(depth)
         frames = self.cameras.snapshot(strict=True)
         tcp = self.robot.state().tcp
         result = {}
@@ -449,8 +454,16 @@ class Station:
             if frame.rgb is None:
                 raise RobotUnavailable(f'camera {name!r} returned no image')
             calibration = self.calibrations.get(name)
-            K = frame.intrinsics if frame.intrinsics is not None else (
-                None if calibration is None else calibration.intrinsics)
+            rgb = np.asarray(frame.rgb, np.uint8)
+            raw_depth = frame.depth if depth_wanted else None
+            if calibration is not None and calibration.intrinsics is not None:
+                # The hand-eye extrinsic was solved with these intrinsics; pairing it with the
+                # driver's K shifts back-projected points by millimetres. Images are rectified to
+                # the calibrated pinhole K so clients can ignore distortion.
+                K = np.asarray(calibration.intrinsics, float)
+                rgb, raw_depth = self._rectify(name, calibration, rgb, raw_depth)
+            else:
+                K = frame.intrinsics
             base_optical, source = None, 'uncalibrated'
             if calibration is not None:
                 base_optical = calibration.world_transform(tcp)
@@ -460,13 +473,39 @@ class Station:
             T = None if base_optical is None else self.T_world_base @ np.asarray(base_optical, float)
             if T is None:
                 source = 'uncalibrated'
-            depth = _depth_m(frame.depth)
-            if name in self.options.stereo_depth:
-                depth = self._stereo_depth(name, K, np.asarray(frame.rgb).shape)
-            result[name] = StationFrame(rgb=np.asarray(frame.rgb, np.uint8), depth_m=depth,
+            depth = _depth_m(raw_depth) if depth_wanted else None
+            if depth_wanted and name in self.options.stereo_depth:
+                depth = self._stereo_depth(name, K, rgb.shape)
+            result[name] = StationFrame(rgb=rgb, depth_m=depth,
                                         K=None if K is None else np.asarray(K, float), T_world_optical=T,
                                         t=float(frame.t), calibration_source=source)
         return result
+
+    def _rectify(self, name, calibration, rgb: np.ndarray, depth):
+        """Undistort an (H, W, 3) colour image and its aligned depth to the calibrated pinhole K.
+
+        Returns the inputs unchanged when the calibration has no non-zero distortion. Depth uses
+        nearest-neighbour sampling so no depth values are blended across edges.
+        """
+        distortion = calibration.distortion
+        if distortion is None or not np.any(np.asarray(distortion, float)):
+            return rgb, depth
+        import cv2
+
+        K = np.asarray(calibration.intrinsics, float)
+        size = (rgb.shape[1], rgb.shape[0])
+        maps = self.__dict__.setdefault('_rectify_maps', {})
+        key = (name, size)
+        if key not in maps:
+            maps[key] = cv2.initUndistortRectifyMap(K, np.asarray(distortion, float), None, K, size,
+                                                    cv2.CV_32FC1)
+        map_x, map_y = maps[key]
+        rgb = cv2.remap(rgb, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+        if depth is not None:
+            depth = np.asarray(depth)
+            if depth.shape[:2] == rgb.shape[:2]:
+                depth = cv2.remap(depth, map_x, map_y, cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT)
+        return rgb, depth
 
     def _stereo_depth(self, name, K, shape) -> np.ndarray:
         """Network stereo depth from the camera's IR pair, registered into its colour image."""
@@ -764,7 +803,7 @@ class Station:
         return retime(np.vstack([q, waypoints]), _DT, limits)
 
     def _run(self, waypoints, state: StationState, gripper, target_pose=None, *, speed=None, accel=None,
-             straight=False, gripper_wait=True) -> Receipt:
+             straight=False, gripper_wait=True, gripper_force=None) -> Receipt:
         """The one motion path: plan/time with the station profile (or the command's), check, stream."""
         self.last_command_at = time.monotonic()
         waypoints = np.asarray(waypoints, float)
@@ -832,7 +871,8 @@ class Station:
                                      stop=stop, **diagnostics)
         if gripper is not None:
             try:
-                diagnostics['gripper'] = self._command_gripper(float(gripper), wait=gripper_wait)
+                diagnostics['gripper'] = self._command_gripper(float(gripper), wait=gripper_wait,
+                                                               force=gripper_force)
             except Exception as exc:
                 return self._receipt(False, 'unknown', 'gripper_failed', stop=self.stationary(),
                                      gripper_error=f'{type(exc).__name__}: {exc}', **diagnostics)
@@ -1030,21 +1070,26 @@ class Station:
         finally:
             self._streaming = False
 
-    def _command_gripper(self, opening, wait: bool = True) -> dict:
+    def _command_gripper(self, opening, wait: bool = True, force: float | None = None) -> dict:
+        """Move the gripper to ``opening`` (0 closed .. 1 open); ``force`` overrides the backend's
+        grip force (N on the Piper gripper) and always resends, so a held object can be squeezed
+        harder without opening first."""
         if self.gripper is None:
             return {'status': 'no_gripper'}
         previous = self.gripper_command
         self.gripper_command = opening
-        if previous is not None and abs(previous - opening) < self.options.gripper_deadband:
+        if (force is None and previous is not None
+                and abs(previous - opening) < self.options.gripper_deadband):
             return {'status': 'unchanged', 'opening': opening}
         width = self._width(opening)
+        extra = {} if force is None else {'force': float(force)}
         # Closing on an object stops short of the target; the reading reports what happened.
         if not wait:
             # A fast command: sent, not waited for; the next reading shows where it got to.
-            self.gripper.move(width, wait=False)
-            return {'status': 'sent', 'opening': opening, 'target_width_m': width}
-        reached = self.gripper.move(width, wait=True, timeout=self.options.gripper_timeout_s)
-        return {'status': 'commanded', 'opening': opening, 'target_width_m': width,
+            self.gripper.move(width, wait=False, **extra)
+            return {'status': 'sent', 'opening': opening, 'target_width_m': width, **extra}
+        reached = self.gripper.move(width, wait=True, timeout=self.options.gripper_timeout_s, **extra)
+        return {'status': 'commanded', 'opening': opening, 'target_width_m': width, **extra,
                 'target_reached': bool(reached), 'width_m': float(self.gripper.state().width)}
 
     def preview_pose(self, T_world_control) -> dict:
@@ -1259,12 +1304,15 @@ class Station:
         target[:3, :3] = rotvec_to_matrix(axes @ rotate) @ current[:3, :3]
         return self.move_line(target, gripper, speed=speed, accel=accel)
 
-    def hold(self, gripper: float | None = None, *, wait: bool = True) -> Receipt:
-        """Gripper in place; ``wait=False`` sends the command and returns without waiting for it."""
+    def hold(self, gripper: float | None = None, *, wait: bool = True, force: float | None = None) -> Receipt:
+        """Gripper in place; ``wait=False`` sends the command and returns without waiting for it.
+        ``force`` sets the grip force for this command (e.g. to clamp a held tool firmly)."""
+        if force is not None and not (isinstance(force, (int, float)) and math.isfinite(force) and force > 0):
+            raise Rejected('gripper force must be a positive number')
         refusal = self._admit()
         if refusal is not None:
             return refusal
-        return self._run([], self.read(), gripper, gripper_wait=wait)
+        return self._run([], self.read(), gripper, gripper_wait=wait, gripper_force=force)
 
     def reachable(self, targets, *, line: bool = False, start=None) -> list[dict]:
         """Check several control-pose targets at once; nothing moves.

@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 
 from robot_toolkit.agent.remote import build_server
-from robot_toolkit.agent.webui import encode_image
+from robot_toolkit.agent.webui import colorize_depth, encode_image
 from robot_toolkit.agent_rpc import HttpReply, RpcServer
 
 from .station_support import make_station
@@ -102,6 +102,87 @@ def test_frame_endpoint_reports_when_the_station_has_no_cameras(served):
         station.cameras = cameras
 
 
+def test_depth_frames_are_colour_mapped_and_colour_frames_skip_depth(served):
+    station, url = served
+    requested = []
+    scene = station.cameras['scene']
+    snapshot = scene.snapshot
+    scene.snapshot = lambda depth=True: (requested.append(depth), snapshot(depth=depth))[1]
+    status, headers, _ = _get(url + '/ui/frame?camera=scene', token=TOKEN)
+    assert status == 200 and headers['X-Frame-Kind'] == 'rgb' and requested == [False]
+    status, headers, body = _get(url + '/ui/frame?camera=scene&kind=depth&width=16', token=TOKEN)
+    assert status == 200 and headers['X-Frame-Kind'] == 'depth' and requested[-1] is True
+    # The mock scene is 1.0 m everywhere with a 0.5 m block in the middle.
+    assert float(headers['X-Depth-Near-M']) == pytest.approx(0.5)
+    assert float(headers['X-Depth-Far-M']) == pytest.approx(1.0)
+    assert float(headers['X-Depth-Valid']) == pytest.approx(1.0)
+    status, headers, _ = _get(url + '/ui/frame?camera=scene&kind=depth&near=0.2&far=2', token=TOKEN)
+    assert float(headers['X-Depth-Near-M']) == pytest.approx(0.2) and float(headers['X-Depth-Far-M']) == pytest.approx(2.0)
+    status, _, body = _get(url + '/ui/frame?camera=wrist&kind=depth', token=TOKEN)
+    assert status == 404 and b'no depth stream' in body
+    assert _get(url + '/ui/frame?camera=scene&kind=ir', token=TOKEN)[0] == 400
+
+
+def test_cameras_without_depth_fall_back_to_the_stations_stereo_depth(served):
+    import threading
+    import time
+
+    from robot_toolkit.agent.station import StationFrame
+
+    station, url = served
+    calls = []
+
+    def capture(names=None, *, depth=True):
+        calls.append((tuple(names), depth))
+        time.sleep(0.2)
+        depth_m = np.full((24, 32), 0.8, np.float32)
+        depth_m[:4] = 0.4
+        return {names[0]: StationFrame(rgb=np.zeros((24, 32, 3), np.uint8), depth_m=depth_m, K=None,
+                                       T_world_optical=None, t=time.perf_counter(), calibration_source='x')}
+
+    station.capture = capture
+    status, _, _ = _get(url + '/ui/frame?camera=wrist&kind=depth', token=TOKEN)
+    assert status == 404                     # not listed in agent.stereo_depth: no depth at all
+    station.options.stereo_depth = {'wrist': 'http://127.0.0.1:1'}
+    assert json.loads(_get(url + '/ui/camera_model?camera=wrist', token=TOKEN)[2])['depth_source'] == 'stereo'
+    replies = []
+    threads = [threading.Thread(target=lambda: replies.append(
+        _get(url + '/ui/frame?camera=wrist&kind=depth', token=TOKEN))) for _ in range(3)]
+    for thread in threads:
+        thread.start()
+        time.sleep(0.03)
+    for thread in threads:
+        thread.join()
+    assert [reply[0] for reply in replies] == [200, 200, 200]
+    assert {reply[1]['X-Depth-Source'] for reply in replies} == {'stereo'}
+    assert float(replies[0][1]['X-Depth-Near-M']) == pytest.approx(0.4)
+    assert len(calls) <= 2 and calls[0] == (('wrist',), True)   # concurrent pages share a stereo match
+
+
+def test_camera_model_reports_the_calibrated_projection(served):
+    _, url = served
+    assert _get(url + '/ui/camera_model?camera=scene')[0] == 401
+    status, _, body = _get(url + '/ui/camera_model?camera=scene', token=TOKEN)
+    model = json.loads(body)
+    assert status == 200 and model['source'] == 'eye_to_hand' and model['depth'] is True
+    assert (model['width'], model['height']) == (32, 24)
+    assert model['K'][0][0] == pytest.approx(100.0)
+    # T_world_base (1, 2, 0) composed with the scene calibration (0.5, 0, 1.0).
+    assert np.allclose(np.asarray(model['T_world_optical'])[:3, 3], [1.5, 2.0, 1.0])
+    model = json.loads(_get(url + '/ui/camera_model?camera=wrist', token=TOKEN)[2])
+    assert model['source'] == 'uncalibrated' and model['T_world_optical'] is None and model['depth'] is False
+
+
+def test_colorize_depth_marks_missing_pixels_and_orders_near_to_far():
+    depth = np.array([[0, 500, 1000, 2000]], np.uint16)
+    rgb, near, far, valid = colorize_depth(depth, 0.5, 2.0)
+    assert (near, far) == (0.5, 2.0) and valid == pytest.approx(0.75)
+    assert tuple(rgb[0, 0]) == (236, 238, 242)
+    assert rgb[0, 1, 0] > rgb[0, 1, 2] and rgb[0, 3, 2] > rgb[0, 3, 0]   # near red, far blue
+    with pytest.raises(ValueError):
+        colorize_depth(np.zeros((2, 2), np.uint16))
+
+
 def test_encode_image_scales_and_rejects_malformed_frames():
     data, mime, size = encode_image(np.zeros((24, 32, 3), np.uint8), width=16, quality=60)
     assert mime in ('image/jpeg', 'image/png') and size == (16, 12)
@@ -151,6 +232,7 @@ def test_console_assets_keep_dom_ids_in_sync():
     assert 'station.servo_target' in script and 'getGamepads' in script
     assert 'function speedSettings' in script and 'max_accel_rad_s2' in script
     assert 'setupDirectionalPad' in script and 'setupStick' not in script
+    assert 'type="range"' not in html and 'role="slider"' in html
     assert 'id="stick-move"' not in html and 'id="chip-pad"' not in html
     for direction in ('move', 'rot'):
         for arrow in ('up', 'down', 'left', 'right'):

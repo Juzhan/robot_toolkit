@@ -73,6 +73,12 @@ const state = {
   refreshPending: false,
   tokenModalOpen: false,
   lastMotionInput: { deadman: false },
+  speedPct: 35,
+  stepM: 0.03,
+  stepping: false,
+  detecting: false,
+  eeMarker: false,
+  depthAll: false,
 };
 
 const input = {
@@ -327,16 +333,171 @@ function decodeImage(blob) {
   });
 }
 
-function drawFrame(entry, image) {
+const VIEW_MODES = ['rgb', 'depth', 'side', 'blend'];
+const VIEW_LABELS = { rgb: 'RGB', depth: '深度', side: '并排', blend: '叠加' };
+
+function closeImage(image) {
+  if (image && typeof image.close === 'function') image.close();
+}
+
+/* Draw one decoded frame onto a canvas, optionally blending a second (depth) frame on top. */
+function paintCanvas(canvas, context, image, blendImage = null) {
   const width = image.width || image.naturalWidth || 0;
   const height = image.height || image.naturalHeight || 0;
-  if (!width || !height) return;
-  if (entry.canvas.width !== width || entry.canvas.height !== height) {
-    entry.canvas.width = width;
-    entry.canvas.height = height;
+  if (!width || !height) return false;
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = width;
+    canvas.height = height;
   }
-  entry.context.drawImage(image, 0, 0, width, height);
-  if (typeof image.close === 'function') image.close();
+  context.globalAlpha = 1;
+  context.drawImage(image, 0, 0, width, height);
+  if (blendImage) {
+    context.globalAlpha = 0.5;
+    context.drawImage(blendImage, 0, 0, width, height);
+    context.globalAlpha = 1;
+  }
+  return true;
+}
+
+function drawFrames(entry, rgb, depth) {
+  const mode = entry.view;
+  if (mode === 'depth') {
+    if (depth && paintCanvas(entry.canvas, entry.context, depth)) drawOverlay(entry, entry.canvas, entry.context);
+  } else if (mode === 'blend') {
+    if (rgb && paintCanvas(entry.canvas, entry.context, rgb, depth)) drawOverlay(entry, entry.canvas, entry.context);
+  } else {
+    if (rgb && paintCanvas(entry.canvas, entry.context, rgb)) drawOverlay(entry, entry.canvas, entry.context);
+    if (mode === 'side' && depth && paintCanvas(entry.depthCanvas, entry.depthContext, depth)) {
+      drawOverlay(entry, entry.depthCanvas, entry.depthContext);
+    }
+  }
+  closeImage(rgb);
+}
+
+/* Project a world point (m) onto an entry's served frame, in canvas pixels; null if behind/unknown. */
+function projectWorld(entry, point, canvas = entry.canvas) {
+  const model = entry.model;
+  if (!model || !model.K || !model.T_world_optical || !canvas.width) return null;
+  const T = model.T_world_optical;
+  const d = [point[0] - T[0][3], point[1] - T[1][3], point[2] - T[2][3]];
+  // inverse rotation = transpose
+  const x = T[0][0] * d[0] + T[1][0] * d[1] + T[2][0] * d[2];
+  const y = T[0][1] * d[0] + T[1][1] * d[1] + T[2][1] * d[2];
+  const z = T[0][2] * d[0] + T[1][2] * d[1] + T[2][2] * d[2];
+  if (!(z > 0.02)) return null;
+  const K = model.K;
+  const scale = canvas.width / model.width;
+  const u = (K[0][0] * x / z + K[0][2]) * scale;
+  const v = (K[1][1] * y / z + K[1][2]) * scale;
+  if (u < -50 || v < -50 || u > canvas.width + 50 || v > canvas.height + 50) return null;
+  return [u, v];
+}
+
+function drawMarker(context, u, v, label, color, scale) {
+  const r = 7 * scale;
+  context.save();
+  context.lineWidth = 2 * scale;
+  context.strokeStyle = '#ffffff';
+  context.beginPath();
+  context.arc(u, v, r + 1.5 * scale, 0, Math.PI * 2);
+  context.stroke();
+  context.strokeStyle = color;
+  context.beginPath();
+  context.arc(u, v, r, 0, Math.PI * 2);
+  context.moveTo(u - r * 1.8, v); context.lineTo(u - r * 0.5, v);
+  context.moveTo(u + r * 0.5, v); context.lineTo(u + r * 1.8, v);
+  context.moveTo(u, v - r * 1.8); context.lineTo(u, v - r * 0.5);
+  context.moveTo(u, v + r * 0.5); context.lineTo(u, v + r * 1.8);
+  context.stroke();
+  if (label) {
+    context.font = `${Math.round(12 * scale)}px system-ui, sans-serif`;
+    const width = context.measureText(label).width + 10 * scale;
+    const height = 18 * scale;
+    const x = u + r * 1.6;
+    const y = v - r * 1.6 - height;
+    context.fillStyle = 'rgba(255,255,255,0.92)';
+    context.strokeStyle = color;
+    context.lineWidth = 1 * scale;
+    context.beginPath();
+    if (typeof context.roundRect === 'function') context.roundRect(x, y, width, height, 4 * scale);
+    else context.rect(x, y, width, height);
+    context.fill();
+    context.stroke();
+    context.fillStyle = '#1d2127';
+    context.fillText(label, x + 5 * scale, y + height - 5 * scale);
+  }
+  context.restore();
+}
+
+function drawOverlay(entry, canvas, context) {
+  const scale = Math.max(1, canvas.width / 640);
+  for (const mark of entry.marks || []) {
+    const pixel = projectWorld(entry, mark.world, canvas);
+    if (pixel) drawMarker(context, pixel[0], pixel[1], mark.label, mark.color, scale);
+  }
+  if (state.eeMarker && state.pose) {
+    const pixel = projectWorld(entry, [state.pose[3], state.pose[7], state.pose[11]], canvas);
+    if (pixel) drawMarker(context, pixel[0], pixel[1], '末端', '#2e6edc', scale);
+  }
+}
+
+async function fetchCameraModel(entry) {
+  try {
+    const response = await fetch(`/ui/camera_model?camera=${encodeURIComponent(entry.camera.name)}`,
+      { headers: authHeaders(), cache: 'no-store' });
+    if (!response.ok) return null;
+    entry.model = await response.json();
+    entry.modelAt = performance.now();
+    for (const mode of ['depth', 'side', 'blend']) {
+      if (entry.viewButtons[mode]) entry.viewButtons[mode].disabled = !entry.model.depth;
+    }
+    if (!entry.model.depth && entry.view !== 'rgb') setTileView(entry, 'rgb');
+    else if (entry.model.depth && !entry.userView && entry.view === 'rgb') setTileView(entry, 'side');
+    return entry.model;
+  } catch (error) {
+    return null;
+  }
+}
+
+function setTileView(entry, view) {
+  const allowed = VIEW_MODES.includes(view) && (view === 'rgb' || !entry.model || entry.model.depth);
+  entry.view = allowed ? view : 'rgb';
+  for (const [mode, button] of Object.entries(entry.viewButtons)) button.classList.toggle('on', mode === entry.view);
+  entry.legend.hidden = entry.view === 'rgb';
+  entry.depthPane.hidden = entry.view !== 'side';
+  entry.tile.classList.toggle('side-view', entry.view === 'side');
+  const wide = cameraView.entries.some((item) => item.view === 'side');
+  $('cameras')?.classList.toggle('wide', wide);
+  const capable = cameraView.entries.filter((item) => item.model && item.model.depth);
+  state.depthAll = capable.length > 0 && capable.every((item) => item.view === 'side');
+  const button = $('btn-depth');
+  if (button) {
+    button.setAttribute('aria-pressed', state.depthAll ? 'true' : 'false');
+    button.classList.toggle('on', state.depthAll);
+  }
+}
+
+async function fetchFrame(entry, kind, width, signal) {
+  const url = `/ui/frame?camera=${encodeURIComponent(entry.camera.name)}&kind=${kind}&width=${width}&t=${Date.now()}`;
+  const response = await fetch(url, { headers: authHeaders(), cache: 'no-store', signal });
+  if (response.status === 401) throw new AuthFailure('令牌缺失或无效');
+  if (!response.ok) {
+    let message = `HTTP ${response.status}`;
+    try {
+      const payload = await response.json();
+      if (payload && payload.error) message = payload.error;
+    } catch (error) { /* keep the status text */ }
+    throw new Error(message);
+  }
+  if (kind === 'depth') {
+    const near = Number(response.headers.get('X-Depth-Near-M'));
+    const far = Number(response.headers.get('X-Depth-Far-M'));
+    if (Number.isFinite(near) && Number.isFinite(far)) {
+      entry.legendNear.textContent = `${near.toFixed(2)} m`;
+      entry.legendFar.textContent = `${far.toFixed(2)} m`;
+    }
+  }
+  return decodeImage(await response.blob());
 }
 
 async function cameraLoop(entry) {
@@ -356,25 +517,51 @@ async function cameraLoop(entry) {
     const started = performance.now();
     try {
       const dot = Math.min(window.devicePixelRatio || 1, 1.5);
-      const width = clamp(Math.round((entry.tile.clientWidth || 640) * dot), 320, 960);
-      const url = `/ui/frame?camera=${encodeURIComponent(entry.camera.name)}&width=${width}&t=${Date.now()}`;
-      const response = await fetch(url, { headers: authHeaders(), cache: 'no-store', signal: controller.signal });
-      if (response.status === 401) throw new AuthFailure('令牌缺失或无效');
-      if (!response.ok) {
-        let message = `HTTP ${response.status}`;
-        try {
-          const payload = await response.json();
-          if (payload && payload.error) message = payload.error;
-        } catch (error) { /* keep the status text */ }
-        throw new Error(message);
+      const mode = entry.view;
+      const paneWidth = mode === 'side' ? entry.viewport.clientWidth / 2 : entry.viewport.clientWidth;
+      const width = clamp(Math.round((paneWidth || 640) * dot), 320, 960);
+      const wantRgb = mode !== 'depth';
+      const wantDepth = mode !== 'rgb';
+      // Depth (network stereo on some stations, a few fps) refreshes on its own schedule, so a
+      // slow depth source never holds the colour stream back; the newest depth frame is reused.
+      let depthJob = null;
+      if (wantDepth && !entry.depthInflight) {
+        entry.depthInflight = true;
+        depthJob = fetchFrame(entry, 'depth', width, controller.signal).then((image) => {
+          closeImage(entry.lastDepth);
+          entry.lastDepth = image;
+          entry.depthError = '';
+        }, (error) => {
+          if (error instanceof AuthFailure) throw error;
+          entry.depthError = error.message || String(error);
+        }).finally(() => { entry.depthInflight = false; });
       }
-      const blob = await response.blob();
-      const image = await decodeImage(blob);
+      if (!wantDepth && entry.lastDepth) {
+        closeImage(entry.lastDepth);
+        entry.lastDepth = null;
+      }
+      const rgb = wantRgb ? await fetchFrame(entry, 'rgb', width, controller.signal) : null;
+      if (!wantRgb && depthJob) await depthJob;
+      else if (!wantRgb) await sleep(60);
+      if (mode === 'depth' && !entry.lastDepth && entry.depthError) throw new Error(`深度不可用：${entry.depthError}`);
+      entry.depthNote.hidden = !(wantDepth && entry.depthError);
+      entry.depthNote.textContent = entry.depthError ? `深度暂不可用：${entry.depthError}` : '';
+      const depth = wantDepth ? entry.lastDepth : null;
+      if ((!entry.model || !entry.model.depth) && performance.now() - (entry.modelAt || 0) > 5000) {
+        entry.modelAt = performance.now();
+        void fetchCameraModel(entry);
+      }
+      if (entry.model && entry.model.source === 'eye_in_hand'
+          && (state.eeMarker || (entry.marks && entry.marks.length))
+          && performance.now() - (entry.modelAt || 0) > 1000) {
+        void fetchCameraModel(entry);
+      }
       if (controller.signal.aborted) {
+        closeImage(rgb);
         releaseCameraController(entry, controller);
         return;
       }
-      drawFrame(entry, image);
+      drawFrames(entry, rgb, depth);
       entry.placeholder.hidden = true;
       if (lastStarted) {
         const fps = 1000 / Math.max(1, started - lastStarted);
@@ -425,6 +612,7 @@ function ensureCameras(cameras) {
   const key = JSON.stringify(normalized.map((camera) => [camera.name, camera.role]));
   const container = $('cameras');
   if (cameraView.key === key && cameraView.entries.length) {
+    for (const entry of cameraView.entries) void fetchCameraModel(entry);
     startCameraLoops();
     return;
   }
@@ -454,7 +642,22 @@ function ensureCameras(cameras) {
     const placeholder = document.createElement('div');
     placeholder.className = 'cam-placeholder';
     placeholder.textContent = '等待画面…';
-    viewport.append(canvas, placeholder);
+    const mainPane = document.createElement('div');
+    mainPane.className = 'pane';
+    mainPane.append(canvas, placeholder);
+    const depthPane = document.createElement('div');
+    depthPane.className = 'pane depth-pane';
+    depthPane.hidden = true;
+    const depthCanvas = document.createElement('canvas');
+    depthCanvas.setAttribute('aria-label', `${camera.name} 深度画面`);
+    const depthTag = document.createElement('span');
+    depthTag.className = 'pane-tag';
+    depthTag.textContent = 'DEPTH';
+    const depthNote = document.createElement('div');
+    depthNote.className = 'cam-placeholder depth-note';
+    depthNote.hidden = true;
+    depthPane.append(depthCanvas, depthTag, depthNote);
+    viewport.append(mainPane, depthPane);
     const overlay = document.createElement('div');
     overlay.className = 'cam-overlay';
     const roleBadge = document.createElement('span');
@@ -467,6 +670,28 @@ function ensureCameras(cameras) {
     fpsBadge.className = 'cam-fps';
     fpsBadge.textContent = '—';
     overlay.append(roleBadge, nameBadge, fpsBadge);
+    const viewToggle = document.createElement('div');
+    viewToggle.className = 'segmented small cam-view';
+    viewToggle.setAttribute('role', 'group');
+    viewToggle.setAttribute('aria-label', `${camera.name} 画面类型`);
+    const viewButtons = {};
+    for (const mode of VIEW_MODES) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = mode === 'rgb' ? 'seg on' : 'seg';
+      button.textContent = VIEW_LABELS[mode];
+      viewButtons[mode] = button;
+      viewToggle.appendChild(button);
+    }
+    const legend = document.createElement('div');
+    legend.className = 'cam-legend';
+    legend.hidden = true;
+    const legendNear = document.createElement('span');
+    legendNear.textContent = '近';
+    const legendBar = document.createElement('i');
+    const legendFar = document.createElement('span');
+    legendFar.textContent = '远';
+    legend.append(legendNear, legendBar, legendFar);
     const expand = document.createElement('button');
     expand.className = 'cam-expand';
     expand.type = 'button';
@@ -482,12 +707,22 @@ function ensureCameras(cameras) {
     };
     expand.addEventListener('click', toggleFullscreen);
     canvas.addEventListener('dblclick', toggleFullscreen);
-    tile.append(viewport, overlay, expand);
+    depthCanvas.addEventListener('dblclick', toggleFullscreen);
+    tile.append(viewport, overlay, viewToggle, legend, expand);
     container.appendChild(tile);
     const entry = {
       camera, tile, canvas, context: canvas.getContext('2d'), placeholder, fps: fpsBadge, controller: null,
+      viewport, depthPane, depthCanvas, depthContext: depthCanvas.getContext('2d'), depthNote, userView: false,
+      view: 'rgb', model: null, modelAt: 0, marks: [], viewButtons, legend, legendNear, legendFar,
     };
+    for (const [mode, button] of Object.entries(viewButtons)) {
+      button.addEventListener('click', () => {
+        entry.userView = true;
+        setTileView(entry, mode);
+      });
+    }
     cameraView.entries.push(entry);
+    void fetchCameraModel(entry);
   }
   cameraView.key = key;
   startCameraLoops();
@@ -501,8 +736,62 @@ function isTypingTarget(target) {
 }
 
 function speedFraction() {
-  const element = $('speed');
-  return clamp(Number(element ? element.value : 35) / 100, 0.01, 1);
+  return clamp(Number(state.speedPct) / 100, 0.01, 1);
+}
+
+function setSpeedPct(value) {
+  state.speedPct = Math.round(clamp(Number(value) || 0, 5, 100));
+  updateSpeedLabel();
+}
+
+/* rlinf-style track: thin line, accent fill, round knob; pointer drag and arrow keys. */
+function setupSpeedTrack() {
+  const track = $('speed');
+  if (!track) return;
+  const fromPointer = (event) => {
+    const rect = track.getBoundingClientRect();
+    const ratio = clamp((event.clientX - rect.left) / Math.max(1, rect.width), 0, 1);
+    setSpeedPct(5 + ratio * 95);
+  };
+  let pointerId = null;
+  track.addEventListener('pointerdown', (event) => {
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
+    event.preventDefault();
+    pointerId = event.pointerId;
+    try { track.setPointerCapture(pointerId); } catch (error) { /* ignore */ }
+    track.classList.add('dragging');
+    track.focus();
+    fromPointer(event);
+  });
+  track.addEventListener('pointermove', (event) => {
+    if (pointerId === null || event.pointerId !== pointerId) return;
+    fromPointer(event);
+  });
+  const end = (event) => {
+    if (pointerId === null || (event.pointerId !== undefined && event.pointerId !== pointerId)) return;
+    pointerId = null;
+    track.classList.remove('dragging');
+  };
+  track.addEventListener('pointerup', end);
+  track.addEventListener('pointercancel', end);
+  track.addEventListener('lostpointercapture', end);
+  track.addEventListener('keydown', (event) => {
+    const steps = { ArrowLeft: -1, ArrowDown: -1, ArrowRight: 1, ArrowUp: 1, PageDown: -10, PageUp: 10 };
+    if (event.code in steps || event.key in steps) {
+      setSpeedPct(state.speedPct + (steps[event.key] ?? steps[event.code]));
+    } else if (event.key === 'Home') {
+      setSpeedPct(5);
+    } else if (event.key === 'End') {
+      setSpeedPct(100);
+    } else {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+  });
+  for (const button of document.querySelectorAll('.speed-preset')) {
+    button.addEventListener('click', () => setSpeedPct(Number(button.dataset.speed)));
+  }
 }
 
 function speedSettings() {
@@ -522,6 +811,16 @@ function speedSettings() {
 
 function updateSpeedLabel() {
   const settings = speedSettings();
+  const track = $('speed');
+  if (track) {
+    const ratio = (state.speedPct - 5) / 95;
+    track.style.setProperty('--ratio', `${(ratio * 100).toFixed(2)}%`);
+    track.setAttribute('aria-valuenow', String(state.speedPct));
+    track.setAttribute('aria-valuetext', `${state.speedPct}%`);
+  }
+  for (const button of document.querySelectorAll('.speed-preset')) {
+    button.classList.toggle('on', Number(button.dataset.speed) === state.speedPct);
+  }
   const output = $('speed-out');
   if (output) {
     output.textContent = `${Math.round(settings.pct * 100)}% · ${settings.linearSpeed.toFixed(2)} m/s`;
@@ -918,21 +1217,28 @@ function updateModeUi() {
 /* ---------------------------------------------------------- state display */
 function updateReadouts() {
   const pose = state.pose;
+  const setText = (id, text) => { const element = $(id); if (element) element.textContent = text; };
   if (pose) {
-    $('readout-pos').textContent = `${pose[3].toFixed(3)}, ${pose[7].toFixed(3)}, ${pose[11].toFixed(3)}`;
+    const mm = (value) => (value * 1000).toFixed(0);
     const [roll, pitch, yaw] = poseRpyDegrees(pose);
-    $('readout-rpy').textContent = `${roll.toFixed(1)}°, ${pitch.toFixed(1)}°, ${yaw.toFixed(1)}°`;
+    setText('readout-pos', `X ${mm(pose[3])}  Y ${mm(pose[7])}  Z ${mm(pose[11])}`);
+    setText('readout-rpy', `${roll.toFixed(1)}  ${pitch.toFixed(1)}  ${yaw.toFixed(1)}`);
+    setText('ee-xyz', `${(pose[3] * 1000).toFixed(1)}, ${(pose[7] * 1000).toFixed(1)}, ${(pose[11] * 1000).toFixed(1)}`);
+    setText('ee-rpy', `${roll.toFixed(2)}, ${pitch.toFixed(2)}, ${yaw.toFixed(2)}`);
+    setText('ee-axis', `${pose[2].toFixed(3)}, ${pose[6].toFixed(3)}, ${pose[10].toFixed(3)}`);
   } else {
-    $('readout-pos').textContent = '—';
-    $('readout-rpy').textContent = '—';
+    for (const id of ['readout-pos', 'readout-rpy', 'ee-xyz', 'ee-rpy', 'ee-axis']) setText(id, '—');
   }
+  const opening = clamp(state.gripperOpening, 0, 1);
   if (state.gripperWidth !== null && state.gripperWidth !== undefined) {
     const suffix = state.gripperMeasured ? '' : '（命令）';
-    $('readout-grip').textContent = `${(state.gripperWidth * 1000).toFixed(1)} mm${suffix}`;
+    setText('readout-grip', `${(state.gripperWidth * 1000).toFixed(1)} mm${suffix}`);
   } else {
-    $('readout-grip').textContent = '—';
+    setText('readout-grip', '—');
   }
-  $('readout-open').textContent = `${Math.round(clamp(state.gripperOpening, 0, 1) * 100)}%`;
+  setText('readout-open', `${Math.round(opening * 100)}%`);
+  const bar = $('grip-bar');
+  if (bar) bar.style.width = `${(opening * 100).toFixed(1)}%`;
   updateServoReadout();
   for (let index = 0; index < state.jointReadoutValues.length; index += 1) {
     const value = state.q[index];
@@ -993,6 +1299,11 @@ function updateUi() {
     const button = $(id);
     if (button) button.disabled = !state.armed || !execute || state.mode !== 'cartesian';
   }
+  for (const button of document.querySelectorAll('.step-btn')) {
+    button.disabled = !state.connected || !execute || !!blocked || state.homing || state.stepping;
+  }
+  const detect = $('btn-detect');
+  if (detect && !state.detecting) detect.disabled = !state.connected;
   const padControls = [
     'btn-move-up', 'btn-move-down', 'btn-move-left', 'btn-move-right',
     'btn-rot-up', 'btn-rot-down', 'btn-rot-left', 'btn-rot-right',
@@ -1692,6 +2003,233 @@ function releaseArmedOnUnload() {
   } catch (error) { /* best effort */ }
 }
 
+/* -------------------------------------------------------- advanced tools */
+function setAdvancedOpen(open) {
+  const panel = $('advanced');
+  const button = $('btn-advanced');
+  if (panel) panel.hidden = !open;
+  if (button) {
+    button.setAttribute('aria-expanded', open ? 'true' : 'false');
+    button.classList.toggle('on', open);
+  }
+  try { localStorage.setItem('console.advanced', open ? '1' : '0'); } catch (error) { /* private mode */ }
+}
+
+const MARK_COLORS = ['#e8590c', '#2a9d64', '#7c5ce6', '#c92a2a', '#1c7ed6', '#d6336c'];
+
+function clearMarks() {
+  for (const entry of cameraView.entries) entry.marks = [];
+  const result = $('detect-result');
+  if (result) result.replaceChildren();
+}
+
+function detectionObjects() {
+  const text = ($('detect-query')?.value || '').trim();
+  if (!text) return null;
+  const objects = {};
+  for (const part of text.split(/[,，;；]/)) {
+    const query = part.trim();
+    if (query) objects[query] = { query };
+  }
+  return Object.keys(objects).length ? objects : null;
+}
+
+function renderDetections(result) {
+  const container = $('detect-result');
+  if (!container) return;
+  container.replaceChildren();
+  const objects = result?.objects || {};
+  const names = Object.keys(objects);
+  const head = document.createElement('div');
+  head.className = 'detect-head';
+  const seen = names.filter((name) => objects[name].seen).length;
+  head.textContent = `${result.camera} · 识别到 ${seen}/${names.length}`;
+  container.appendChild(head);
+  names.forEach((name, index) => {
+    const item = objects[name];
+    const row = document.createElement('div');
+    row.className = `detect-row ${item.seen ? 'seen' : 'missing'}`;
+    const dot = document.createElement('i');
+    dot.style.background = item.seen ? MARK_COLORS[index % MARK_COLORS.length] : '#c4c9d1';
+    const label = document.createElement('b');
+    label.textContent = name;
+    const value = document.createElement('span');
+    value.className = 'mono';
+    if (item.seen) {
+      const p = item.top_center_world_m;
+      let text = `${(p[0] * 1000).toFixed(0)}, ${(p[1] * 1000).toFixed(0)}, ${(p[2] * 1000).toFixed(0)} mm`;
+      if (item.footprint) {
+        text += ` · ${(item.footprint.short_m * 1000).toFixed(0)}×${(item.footprint.long_m * 1000).toFixed(0)}`;
+      }
+      value.textContent = text;
+    } else {
+      value.textContent = item.reason ? `未识别（${item.reason}）` : '未识别';
+    }
+    row.append(dot, label, value);
+    container.appendChild(row);
+  });
+}
+
+async function runDetection() {
+  if (!state.connected || state.detecting) return;
+  state.detecting = true;
+  const button = $('btn-detect');
+  if (button) {
+    button.disabled = true;
+    button.classList.add('busy');
+  }
+  setMessage('正在识别物体（SAM3）…', '');
+  try {
+    const objects = detectionObjects();
+    const result = await callRpc('task.inventory', [], objects ? { objects } : {}, { timeoutMs: 90000 });
+    renderDetections(result);
+    const entry = cameraView.entries.find((item) => item.camera.name === result.camera);
+    for (const item of cameraView.entries) item.marks = [];
+    if (entry) {
+      await fetchCameraModel(entry);
+      entry.marks = Object.entries(result.objects || {})
+        .map(([name, item], index) => ({ name, item, index }))
+        .filter(({ item }) => item.seen && Array.isArray(item.top_center_world_m))
+        .map(({ name, item, index }) => ({
+          world: item.top_center_world_m, label: name, color: MARK_COLORS[index % MARK_COLORS.length],
+        }));
+      if (entry.marks.length && !(entry.model && entry.model.T_world_optical)) {
+        setMessage(`已识别，但相机 ${entry.camera.name} 未标定外参，无法在画面上标注`, 'warn');
+        return;
+      }
+    }
+    setMessage('识别完成', 'ok');
+  } catch (error) {
+    handleRpcError(error);
+  } finally {
+    state.detecting = false;
+    if (button) {
+      button.disabled = !state.connected;
+      button.classList.remove('busy');
+    }
+  }
+}
+
+function toggleDepthAll() {
+  const target = state.depthAll ? 'rgb' : 'side';
+  const capable = cameraView.entries.filter((entry) => entry.model && entry.model.depth);
+  for (const entry of capable) {
+    entry.userView = true;
+    setTileView(entry, target);
+  }
+  if (target === 'side' && !capable.length) setMessage('没有可用深度的相机', 'warn');
+}
+
+function toggleEeMarker() {
+  state.eeMarker = !state.eeMarker;
+  const button = $('btn-ee-marker');
+  if (button) {
+    button.setAttribute('aria-pressed', state.eeMarker ? 'true' : 'false');
+    button.classList.toggle('on', state.eeMarker);
+  }
+  if (state.eeMarker) {
+    for (const entry of cameraView.entries) void fetchCameraModel(entry);
+    const known = cameraView.entries.some((entry) => entry.model && entry.model.T_world_optical);
+    if (!known) setMessage('相机未标定外参时无法在画面上标出末端', 'warn');
+  }
+}
+
+async function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const area = document.createElement('textarea');
+  area.value = text;
+  area.style.position = 'fixed';
+  area.style.opacity = '0';
+  document.body.appendChild(area);
+  area.select();
+  try { document.execCommand('copy'); } finally { area.remove(); }
+}
+
+async function copyPose() {
+  const pose = state.pose;
+  if (!pose) {
+    setMessage('还没有末端位姿', 'warn');
+    return;
+  }
+  const [roll, pitch, yaw] = poseRpyDegrees(pose);
+  const payload = {
+    position_m: [pose[3], pose[7], pose[11]].map((value) => Number(value.toFixed(5))),
+    rpy_deg: [roll, pitch, yaw].map((value) => Number(value.toFixed(3))),
+    T_world_control: poseToRows(pose).map((row) => row.map((value) => Number(value.toFixed(6)))),
+    q: state.q.map((value) => Number(value.toFixed(5))),
+  };
+  try {
+    await copyText(JSON.stringify(payload));
+    setMessage('末端位姿已复制（JSON）', 'ok');
+  } catch (error) {
+    setMessage(`复制失败：${error.message || error}`, 'bad');
+  }
+}
+
+async function stepMove(direction) {
+  if (!state.connected || state.stepping || state.homing) return;
+  if (!state.status?.execute) {
+    setMessage('工作站为只读模式，不能运动', 'warn');
+    return;
+  }
+  state.stepping = true;
+  updateUi();
+  try {
+    if (state.armed) await disarmServo(true);
+    const delta = direction.map((value) => value * state.stepM);
+    setMessage(`步进 ${(state.stepM * 100).toFixed(0)} cm…`, '');
+    const receipt = await callRpc('station.nudge', [], { delta_m: delta, frame: state.frame }, { timeoutMs: 60000 });
+    if (!receipt || !receipt.accepted) {
+      throw new RpcFailure((receipt && receipt.reason) || '步进被拒绝', 'Rejected');
+    }
+    if (receipt.outcome !== 'completed') {
+      setMessage(`步进结果：${receipt.outcome}${receipt.reason ? `（${receipt.reason}）` : ''}`, 'warn');
+    } else {
+      setMessage('步进完成', 'ok');
+    }
+  } catch (error) {
+    handleRpcError(error);
+  } finally {
+    state.stepping = false;
+    refreshStateSoon();
+    updateUi();
+  }
+}
+
+function bindAdvanced() {
+  let open = false;
+  try { open = localStorage.getItem('console.advanced') === '1'; } catch (error) { open = false; }
+  setAdvancedOpen(open);
+  $('btn-advanced')?.addEventListener('click', () => setAdvancedOpen($('advanced')?.hidden ?? true));
+  $('btn-detect')?.addEventListener('click', () => { void runDetection(); });
+  $('btn-depth')?.addEventListener('click', toggleDepthAll);
+  $('btn-clear-marks')?.addEventListener('click', clearMarks);
+  $('btn-ee-marker')?.addEventListener('click', toggleEeMarker);
+  $('btn-copy-pose')?.addEventListener('click', () => { void copyPose(); });
+  $('detect-query')?.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      void runDetection();
+    }
+  });
+  for (const button of document.querySelectorAll('#step-size [data-step]')) {
+    button.addEventListener('click', () => {
+      state.stepM = Number(button.dataset.step);
+      for (const other of document.querySelectorAll('#step-size [data-step]')) {
+        other.classList.toggle('on', other === button);
+      }
+    });
+  }
+  for (const button of document.querySelectorAll('.step-btn')) {
+    button.addEventListener('click', () => {
+      void stepMove(button.dataset.dir.split(',').map(Number));
+    });
+  }
+}
+
 /* ------------------------------------------------------------- bindings */
 function bindKeyboard() {
   window.addEventListener('keydown', (event) => {
@@ -1738,7 +2276,8 @@ function bindUi() {
   $('btn-mode-joint')?.addEventListener('click', () => { void setMode('joint'); });
   $('btn-frame-world')?.addEventListener('click', () => setFrame('world'));
   $('btn-frame-tool')?.addEventListener('click', () => setFrame('tool'));
-  $('speed')?.addEventListener('input', updateSpeedLabel);
+  setupSpeedTrack();
+  bindAdvanced();
 
   setupDirectionalPad('move', 'move');
   setupDirectionalPad('rot', 'rot');
