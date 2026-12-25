@@ -71,7 +71,7 @@
   "collect": {
     "cameras": [
       {"kind": "realsense", "name": "wrist_camera", "width": 640, "height": 480,
-       "fps": 60, "exposure_ms": 8, "gain": 96,
+       "fps": 60, "exposure_ms": 2.5, "gain": 96,
        "depth": true, "infrared": false, "serial": "846112070112"},
       {"kind": "realsense", "name": "external_camera", "width": 640, "height": 480,
        "fps": 30, "depth": true, "infrared": false, "serial": "342522071753"}
