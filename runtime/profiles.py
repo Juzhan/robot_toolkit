@@ -6,6 +6,8 @@ switching from ``mock`` to ``ur_rtde`` or ``mujoco`` is a configuration change.
 
 from __future__ import annotations
 
+import math
+
 from dataclasses import dataclass, field
 
 from ..camera import Camera, CameraHub, MockCamera, OpenCVCamera, RealSenseCamera
@@ -59,6 +61,9 @@ def build_robot(profile: RobotProfile | dict | str = 'mock', mock: bool | None =
         config = UrRtdeConfig(**{key: value for key, value in profile.options.items()
                                  if key in UrRtdeConfig.__dataclass_fields__})
         robot = UrRtdeRobot(config, spec=profile.spec or RobotSpec.ur5e(), mock=mock)
+        # UR e-series hardware range is +/-360 deg on every joint; the controller's own safety
+        # joint limits (not readable over RTDE) still apply on top of this.
+        default_lower, default_upper = [-2 * math.pi] * robot.dof, [2 * math.pi] * robot.dof
     elif profile.kind == 'agx_piper':
         options = dict(profile.options)
         options.setdefault('model', profile.name if profile.name in piper_kinds else 'piper_x')
