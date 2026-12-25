@@ -121,6 +121,158 @@ rtk red-cube piper_agent --camera external_camera \
 
 `--save-dir` 会另存 `rgb*.png` / `mask*.png` / `depth*.png`，用于肉眼核对阈值。
 
+### 红块上的小螺母（UR5e，实验性）
+
+`python -m robot_toolkit.examples.nut_pick --token-file station.token` 默认只读，使用本机
+Station 或 `ROBOT_STATION_URL`。要求红色平顶上只有一个浅色圆斑状目标，操作者须确认是螺母。
+连续采集 7 对图像，以红色邻域估计支撑面，不用金属表面的深度。未指定尺寸时 XY 是投影到
+各自支撑面的粗估。双相机 XY 或 Z 相差超过 2 mm、单机最大偏差超过 1.5 mm 或邻域高度
+P90−P10 超过 4 mm 时拒绝。重复性不等于绝对精度；先用已知基准检查外参、TCP 和深度对齐。
+
+追加 `--mm BLOCK_TOP_Z NUT_HEIGHT ACROSS_FLATS`（毫米，依次为实测红块顶面世界 Z、
+螺母高度和对边宽）按螺母顶面投影并预检直线路径，仍不运动。仅在确认夹爪闭合全程
+指尖伸出不超过 30 mm、夹持力适合工件、路径和周围净空充足、无人进入工作区且急停可用时，
+由现场人员追加 `--execute`。起始夹爪张开，TCP 在红块上方 180–400 mm、水平偏移不超过
+120 mm。程序在悬停处预收爪并复核目标，垂直下探、夹紧，宽度符合时试提 10 mm 后保持。
+宽度不能证明已抓牢，需目视确认；异常时不自动退回或松爪，须现场接管。
+
+#### 仅外部相机：示教点附近的重复性（不运动）
+
+两颗螺母叠放时不能把总高度当成单颗厚度。腕相机在示教点可能裁掉目标，可用固定外部
+相机完整轮廓的质心做相对测量。Station 的 `capture` 和 `capture_fresh` 只检查所请求的相机；
+未指定名称时仍要求所有相机正常。示教 JSON 需包含 Station 的 `robot_id`、`control_site`、
+`q_rad`、`T_world_control` 和 `gripper_width_m`。保持示教位姿、开度、相机和工件不动：
+
+```powershell
+python -m robot_toolkit.examples.nut_repeatability outputs\taught.json --token-file station.token --top-mm 66 --record outputs\ref.json
+python -m robot_toolkit.examples.nut_repeatability outputs\taught.json --token-file station.token --top-mm 66 --compare outputs\ref.json
+```
+
+`--top-mm` 为估计的叠放顶面世界 Z，仅用于把像素差换算成水平位移，不读取金属深度。
+首次用 7 帧建立基准，另取 10 组各 7 帧的中位数比较。建立基准后，比较和试提仅在
+外轮廓包含示教像素的红色区域内寻找螺母。同一区域有多个候选仍拒绝。偏差超过 2 mm 不做路径预检。
+输出区分静态图像重复性、模型正解与示教 TCP 的差值、逆解回代误差和预测相对位移误差。
+这些都不是实物抓取误差。此工具不发送动作，也不替代双相机抓取程序的准入检查。
+
+#### 红块平移后的双相机复核（只读）
+
+在原试提终点附近、腕相机能看到完整螺母时，保持原叠放高度和朝向，使用原基准：
+
+```powershell
+python -m robot_toolkit.examples.nut_repeatability outputs\nut_taught_20261224_171235.json --top-mm 66 --relocate outputs\nut_ref_171235.json --token-file station.token
+```
+
+21 对图像分别估计外部相机相对平移和腕相机绝对位置，不再要求旧像素落在红块上。
+平移超过 100 mm、最大帧间偏离中位数超过 1 mm，或平移后夹爪轴与腕相机估计相差超过 2 mm 时拒绝。
+通过后仅检查抬高、平移、下探、试提的几何可达性，不检查实物净空，不发送运动或夹爪命令。
+这些筛选阈值不是抓取精度保证；不得将结果用于原位示教放宽模式。
+
+也可在上述命令后追加 `--recording outputs\recording\20261224T1006 --bore-uv 221 234`。
+这是本次成功闭爪前的录像目录及 320×240 图中的孔心种子，不是新位置坐标。
+程序选取 19 张示教关节与张爪开度匹配的同步帧，从孔心估计腕相机相对位移，
+与外部相机相对位移比较，取代绝对夹爪轴比较。仅适用于腕相机安装、内参、
+录像缩放方式和目标高度不变的情况。两路位移一致不能证明绝对落点或叠放高度正确。
+
+**腕相机 XY 闭环离线回放**（仅读取当前闭爪画面，不控制机器人）：
+
+```powershell
+python -m robot_toolkit.examples.nut_visual_replay outputs\nut_taught_20261224_171235.json --reference-px 442.92534 467.48649 --token-file station.token
+```
+
+这里的全分辨率孔心是上面 19 帧录像的实测中位数，录像滚动清理后仍可用于本次示教。
+每步对同一张图作平面透视变换并重新检测孔心，比较当前视角有无固定夹指遮挡框、虚拟升高
+40/80 mm 时能否进入 2 px 范围。遮挡框仅适用于本工装闭爪视角。每组假设的平面与投影模型相同，
+不模拟深度误差、反馈延迟、夹指运动或真实接触，结果不是实机收敛或抓取精度。
+
+第二组张爪对准位姿可用以下命令检查画面边缘裁切。要求实测关节仍在该位姿附近、开度约 84 mm。
+回放在原视角与虚拟升高 40 mm 两种条件下，分别注入世界 X、Y 方向 ±10 mm 初始偏移：
+
+```powershell
+python -m robot_toolkit.examples.nut_visual_replay outputs\nut_aligned_20261224_202000.json --reference-px 441.90268 448.88562 --token-file station.token --open-view
+```
+
+**独立尺度复核**（默认离线；追加 `--live --token-file station.token` 只读重测 63 对图像）：
+
+```powershell
+python -m robot_toolkit.examples.nut_scale_check outputs\nut_contrast_scale.npz outputs\nut_contrast_trial.npz outputs\nut_contrast_reference.json
+```
+
+本次实验数据保存在本机。标定 NPZ 的 `samples` 每行是同一静止螺母在一个停稳姿态的
+`[u, v, TCP_X, TCP_Y, TCP_Z]` 中位数（全分辨率像素、米），另含 `K`、`dist`、
+参考腕相机位姿 `T` 和参考控制点位姿 `tcp`。要求相机安装不变、工具姿态不变、两轴都有平移。
+每次留出一整个姿态检验，其余姿态用去畸变后的射线求静止点的投影平面。
+盲测 NPZ 含双路 `ts`、`uv`（外部在前）、当前腕相机位姿 `wrist` 及外部基准 `external_uv`；
+参考 JSON 含 `aligned` 和 `live_bore_uv`。所有孔心均使用局部亮度分位数提取，
+不要混用旧固定曝光阈值的基准。外部仍按原 66 mm 假设独立比较。分歧超过 2 mm 时退出码为 2。
+**拟合值只用于估算 XY 尺度，不是工件物理高度或下探目标**。留出误差不涵盖重新叠放、跨高度、
+视野外推和不同相机的系统误差。该报告不会修改抓取门限或执行运动。
+
+**单腕相机孔心跟踪（只读）**：无需外部相机或二维码。使用同一组标定和成功样本，
+以参考孔心为目标，按当前观察高度和相机畸变更新目标像素，不追踪旧的世界 XY。
+
+```powershell
+python -m robot_toolkit.examples.nut_track outputs\nut_contrast_scale.npz outputs\nut_contrast_reference.json --token-file station.token --seconds 5 --output outputs\nut_tracking_view.png
+```
+
+绿圈为检测孔心，黄色十字为目标，误差为检测值减目标值。连续 3 帧在 2 px 内才显示
+`aligned`，偏离达到 4 px 后恢复 `tracking`。遮挡或候选不唯一时报告 `lost` 并重新搜索；
+帧间隔超过 0.2 秒重置连续计数。张爪时最后一帧另做虚拟平面回放。单个孔心只能反映
+图像平移，不能验证旋转、夹持高度或净空；跟踪状态不替代双相机抓取复核。
+
+**腕相机分步视觉伺服抓取**（默认只观测并检查第一步路径；`--execute` 才驱动实机）：
+
+```powershell
+python -m robot_toolkit.examples.nut_servo_pick outputs\nut_contrast_scale.npz outputs\nut_contrast_reference.json --token-file station.token --execute
+```
+
+起点须为示教抓取高度上方 15–45 mm、示教姿态、张爪。高位按孔心像素误差分步平移
+（单步 ≤25 mm、总计 ≤150 mm，误差 >6 px 时增益 0.8），≤2 px 后竖直下降到示教高度，
+再以同一像素目标微调（单步 ≤2 mm、总计 ≤4 mm），然后闭爪；开度在 14.5–19.5 mm
+之外则重新张开并停止，否则竖直上提 10 mm 并保持。所有平移都是模型关节空间内的定姿直线，
+并提交 Station 路径检查。示教器上手动点动会停止 UR 外部控制程序，需重启 Station 后再运行。
+2026-12-24 首次实测：红块平移约 52 mm，高位 4 次修正收敛到 0.23 px，低位 0.21 px，
+闭爪 15.33 mm，上提 10.06 mm，横向偏移 0.011 mm。
+
+若腕相机看不到完整螺母（例如被夹指挡住或在画面边缘），高位第一步改用外部相机粗定位
+（参考 JSON 的 `external_uv`，66 mm 平面），最多两次，之后交给腕相机。
+`--release` 将夹着的螺母下降 9 mm、张爪（约 1 mm 落差）、再抬回观察高度。
+第 2 轮实测：外部粗定位后腕相机 4 步收敛到 0.61 px，闭爪 15.33 mm，上提 10.03 mm；
+但贴合原高度张爪时螺母从叠放上滑落，故放回改为高 1 mm 张爪。
+同一红块上出现两个螺母时检测会拒绝，需人工重新叠放。
+若外部相机也看不到（夹爪挡住红块），机械臂在当前高度沿直线退回到原示教点正上方的观察位置，
+再重新搜索。螺母靠近红块边缘或受光面饱和度降到 S≈80 时，先用 S≥115 的严格掩膜，
+找不到才改用 S≥70 的红色掩膜，并在红块腐蚀后的凸包内找非红色紧凑斑块；仍要求唯一。
+第 3、4 轮：红块平移 88 mm、需要退回观察位等情况均收敛，闭爪 15.33 mm，上提约 10 mm。
+
+#### 示教点单次试提（仅适用于已验证闭爪反馈为 16.33 mm 的本次工装）
+
+```powershell
+python -m robot_toolkit.examples.nut_taught_lift outputs\taught.json outputs\ref.json --token-file station.token
+```
+
+默认仅预检。单次采集 21 帧（重复时间戳不计入），中位偏移和首尾各 7 帧的中位位置差
+均不得超过 0.5 mm，任一帧偏移不得超过 1 mm。采集超时、时间戳倒退或持续重复均拒绝。
+若示教位姿已由操作者在现场验证、目标相对基准的偏移仍在有效夹持范围，可追加
+`--trust-taught`：此时 0.5–4 mm 的稳定偏移仅记录为诊断信息，仍拒绝不稳定、超过 4 mm
+或同一红块多个候选的情况。仅在本机独占控制、现场确认工件对齐、夹持力合适、
+工作区无人且急停在手后，由现场人员追加 `--execute` 并在终端输入 `LIFT`。
+不做视觉纠偏或下探。夹爪目标开度 14 mm，连续 3 次反馈为 16 ± 1.5 mm 才会尝试
+竖直上提 10 mm；之后再检查 5 次。
+上提以实测关节为起点，在同一正运动学模型中用雅可比规划 5 段各 2 mm 的相对位移，
+避免把控制器实测 TCP 和模型绝对坐标的差异带入目标。各路点预测位置误差须在 0.2 mm 内，
+由 Station 检查关节路径并计时执行。最终仍以控制器实测位姿验收，位置容差 0.8 mm。
+反馈超限即停止后续指令，不自动松爪、退回或重试。须目视确认上层随动且下层留在原位。
+若出现 `stream_error`，运动结果未知。保留客户端完整报错和 Station 服务端异常堆栈，
+由现场人员检查控制器、工件及实际停止状态。不要自动清锁或重试，路径可达不代表允许执行。
+试提程序需要 `ur` 可选依赖和到 `ur5e_agent` 所配置控制器的只读 RTDE 连接。
+已闭爪时可在上述命令后追加 `--check-held`，只检查锁定、示教位姿、开度和控制器状态，
+不清锁、不发送夹爪或运动命令。正常试提会在闭爪前及上提前检查程序运行位和速度标度。
+
+若在上次上提终点手动张开夹爪，确认两颗螺母已恢复叠放、张爪回程无障碍后可追加
+`--return-to-teach`。默认仅预检回位和上提路径。与 `--execute` 合用时先张爪状态回到示教关节，
+到位后重新检查视觉对齐；超差即停在示教点，不闭爪。若 Station 缓存仍为闭爪指令，
+程序会先同步张爪指令并验证开度，再执行原试提流程。回位不适用于任意初始姿态。
+
 ## 4. agent 服务
 
 `python -m robot_toolkit.agent.uni` 把一个工作站包装成环境服务：
@@ -507,5 +659,6 @@ print(station.read().q)
 
   `program_running=False` 说明 RTDE 控制脚本已经停了（示教器按了停止、切到示教/拖动
   模式，或示教器断开），此时 `servoJ`/`moveJ` 被接受但机器人不动，`getInverseKinematics`
-  也全返回空。重启 station 服务会重新上传脚本；`speed_scaling=0` 时把示教器速度滑块
-  拉起来。
+  也可能返回空。`speed_scaling=0` 不等于速度滑块为零，还要核对 `getTargetSpeedFraction()`
+  和控制器程序状态。现场确认工件已安全处置、人员撤离且控制器允许恢复后，再由操作员
+  按规程恢复控制程序。不要靠调高速度或清除软件锁来代替故障排查。
