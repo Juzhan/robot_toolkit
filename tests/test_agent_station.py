@@ -5,7 +5,7 @@ import pytest
 
 from robot_toolkit.agent import Rejected
 from robot_toolkit.core.mathutils import matrix_to_pose, pose_to_matrix
-from robot_toolkit.errors import ConfigurationError
+from robot_toolkit.errors import ConfigurationError, RobotUnavailable
 
 from .station_support import make_station as _station
 
@@ -14,6 +14,26 @@ def _shifted(T, dx):
     target = T.copy()
     target[0, 3] += dx
     return target
+
+
+def test_capture_checks_freshness_only_for_requested_cameras(monkeypatch):
+    from dataclasses import replace
+
+    station = _station()
+    try:
+        wrist = station.cameras['wrist']
+        stale = replace(wrist.snapshot(), t=time.perf_counter() - 10)
+        monkeypatch.setattr(wrist, 'snapshot', lambda: stale)
+        assert list(station.capture(['scene'])) == ['scene']
+        assert list(station.capture_fresh(['scene'], warmup=1)) == ['scene']
+        with pytest.raises(RobotUnavailable, match='wrist'):
+            station.capture()
+        with pytest.raises(RobotUnavailable, match='wrist'):
+            station.capture_fresh(['wrist'], timeout_s=0)
+        with pytest.raises(Rejected, match='unknown cameras'):
+            station.capture_fresh(['bad'])
+    finally:
+        station.close()
 
 
 def test_state_is_the_control_point_in_world():

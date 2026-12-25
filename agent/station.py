@@ -528,18 +528,22 @@ class Station:
                             effort=(None if getattr(sample, 'effort', None) is None
                                     else np.asarray(sample.effort, float).copy()))
 
-    def capture(self, names=None, *, depth: bool = True) -> dict[str, StationFrame]:
-        """Latest frame per camera. ``depth=False`` returns colour only (``depth_m`` None) and skips
-        the depth work, which with ``agent.stereo_depth`` is a network stereo match per camera
-        (~0.2 s): for a client reading images at its control rate."""
+    def _capture_names(self, names):
         if self.cameras is None:
             raise RobotUnavailable('this station has no cameras')
         names = list(self.cameras.names) if names is None else list(names)
         unknown = set(names) - set(self.cameras.names)
         if unknown:
             raise Rejected(f'unknown cameras: {sorted(unknown)}')
+        return names
+
+    def capture(self, names=None, *, depth: bool = True) -> dict[str, StationFrame]:
+        """Latest frame per camera. ``depth=False`` returns colour only (``depth_m`` None) and skips
+        the depth work, which with ``agent.stereo_depth`` is a network stereo match per camera
+        (~0.2 s): for a client reading images at its control rate."""
+        names = self._capture_names(names)
         depth_wanted = bool(depth)
-        frames = self.cameras.snapshot(strict=True)
+        frames = self.cameras.snapshot(strict=True, names=names)
         tcp = self.robot.state().tcp
         result = {}
         for name in names:
@@ -663,19 +667,19 @@ class Station:
 
     def capture_fresh(self, names=None, *, timeout_s: float = 3.0,
                       warmup: int = 0) -> dict[str, StationFrame]:
-        """Capture only after every camera publishes a new frame.
+        """Capture only after every requested camera publishes a new frame.
 
         A threaded camera keeps the newest buffer, so two immediate captures can
         return the same image; exposure also needs a few frames after the stream
         opens. ``warmup`` frames are discarded before the returned capture.
         """
-        names = list(self.cameras.names) if names is None else list(names)
+        names = self._capture_names(names)
         last = {name: None for name in names}
         for _ in range(max(0, int(warmup)) + 1):
             deadline = time.monotonic() + float(timeout_s)
             while True:
                 try:
-                    frames = self.cameras.snapshot(strict=True)
+                    frames = self.cameras.snapshot(strict=True, names=names)
                 except RobotUnavailable:
                     if time.monotonic() > deadline:
                         raise
@@ -978,6 +982,7 @@ class Station:
                 with self._contact_watch() as contact:
                     result = self._stream(path, float(np.max(np.abs(start - state.q), initial=0.0)), dt)
             except Exception as exc:
+                _log.exception('Station trajectory stream failed; operator inspection required')
                 return self._receipt(False, 'unknown', 'stream_error', stop=self.stationary(),
                                      error=f'{type(exc).__name__}: {exc}', **diagnostics)
             diagnostics['execution'] = result

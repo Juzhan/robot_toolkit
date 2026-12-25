@@ -60,12 +60,14 @@ class CameraHub:
         return False
 
     def snapshot(self, strict: bool = True, stale_s: float | None = None,
-                 depth: bool = True) -> dict[str, CameraFrame]:
+                 depth: bool = True, *, names: list[str] | None = None) -> dict[str, CameraFrame]:
+        """Read and check only the requested cameras, or all cameras if omitted."""
         limit = self.stale_s if stale_s is None else float(stale_s)
         now = time.perf_counter()
         frames = {}
         stale = []
-        for name, camera in self.cameras.items():
+        for name in self.cameras if names is None else dict.fromkeys(names):
+            camera = self.cameras[name]
             frame = camera.snapshot() if depth else camera.snapshot(depth=False)
             if frame.rgb is None:
                 stale.append(f'{name}: no frame')
