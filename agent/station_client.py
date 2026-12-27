@@ -302,9 +302,22 @@ class StationClient:
         return self.call('station.servo_observe', camera, **extra)
 
     def image_channels(self) -> dict:
-        """``{camera: {name, shape, slots, latest_seq}}``; open with ``camera.shm.FrameReader``.
-        Empty unless the station was served with ``--image-channels``. Same computer only."""
+        """Shared-memory frame channels; open with ``camera.shm.FrameReader`` (or ``open_channel``).
+        Empty unless the station was served with ``--image-channels``. Same computer only.
+
+        Each camera has an RGB entry ``{name, shape, slots, dtype, latest_seq}``
+        (uint8, HxWx3). Cameras with depth also expose ``f'{camera}_depth'`` (uint16
+        millimetres aligned to the colour image, shape HxW, ``units='mm'``,
+        ``aligned_to='color'``) and ``f'{camera}_depth_raw'`` (uint16 raw depth on the
+        depth-sensor grid, ``aligned_to='depth'``, with the ``calibration`` dict);
+        both report ``alive`` for the aligner worker process."""
         return self.call('station.image_channels')
+
+    def open_channel(self, name: str):
+        """Open a shared-memory frame channel by name; returns a ``camera.shm.FrameReader``."""
+        from ..camera.shm import FrameReader
+
+        return FrameReader(name)
 
     def servo_velocity(self, velocity, observation: str) -> dict:
         return self.call('station.servo_velocity', np.asarray(velocity, float), observation)

@@ -6,9 +6,10 @@ encoding and without taking the station's GIL. Remote algorithms keep using HTTP
 
 Layout (one ``SharedMemory`` block per camera)::
 
-    header  float64[8]   magic, version, slots, height, width, channels, latest_seq, -
+    header  float64[8]   magic, version, slots, height, width, channels, latest_seq,
+                         dtype code (0 = uint8, 1 = uint16)
     slot i  float64[8]   seq_begin, seq_end, frame_number, capture_t, host_t, -, -, -
-            uint8[h*w*c] image
+            dtype[h*w*c] image
 
 A slot is a seqlock: the writer stamps ``seq_begin``, copies the image and metadata, then
 stamps ``seq_end`` and publishes ``latest_seq``. A reader accepts a slot only if both
@@ -29,13 +30,25 @@ MAGIC = 0x52544B53484D  # "RTKSHM"
 VERSION = 1
 _HEADER = 8
 _META = 8
+_DTYPE_CODES = {0: np.uint8, 1: np.uint16}
+_DTYPE_TO_CODE = {np.dtype(np.uint8): 0, np.dtype(np.uint16): 1}
 
 
-def _layout(height, width, channels):
-    image = int(height) * int(width) * int(channels)
+def _layout(height, width, channels, itemsize=1):
+    image = int(height) * int(width) * int(channels) * int(itemsize)
     slot = _META * 8 + image
     slot += (-slot) % 64
     return image, slot
+
+
+def _shape(header):
+    """Return ``(shape, channels, dtype)`` described by a ring header."""
+    height, width, channels = (int(v) for v in header[3:6])
+    dtype = _DTYPE_CODES.get(int(header[7]))
+    if dtype is None:
+        raise ValueError(f'unknown frame dtype code {int(header[7])}')
+    shape = (height, width) if channels == 1 else (height, width, channels)
+    return shape, channels, np.dtype(dtype)
 
 
 def _open(name, create=False, size=0):
@@ -45,16 +58,42 @@ def _open(name, create=False, size=0):
     try:
         # A reader must not let Python's resource tracker unlink the writer's block.
         return shared_memory.SharedMemory(**kwargs, track=create)
-    except TypeError:  # Python < 3.13 has no ``track``
-        return shared_memory.SharedMemory(**kwargs)
+    except TypeError:  # Python < 3.13 has no ``track``: every open registers with the tracker
+        shm = shared_memory.SharedMemory(**kwargs)
+        if not create:
+            # Without this, the tracker unlinks the station's block when a reader (or an attached
+            # writer such as the depth aligner) exits: later readers then cannot open it.
+            from multiprocessing import resource_tracker
+            try:
+                resource_tracker.unregister(shm._name, 'shared_memory')
+            except Exception:  # noqa: BLE001 - only the tracker bookkeeping, never the mapping
+                pass
+        return shm
 
 
 class FrameRing:
-    """Writer side: ``write(rgb, meta)`` from the camera thread; ``close()`` on shutdown."""
+    """Writer side: ``write(image, meta)`` from the camera thread; ``close()`` on shutdown.
 
-    def __init__(self, name: str, height: int, width: int, channels: int = 3, slots: int = 3):
-        self.name, self.shape, self.slots = name, (int(height), int(width), int(channels)), int(slots)
-        self._image, self._slot = _layout(*self.shape)
+    ``dtype`` is ``np.uint8`` or ``np.uint16``. A ``channels=1`` ring stores a 2-D
+    ``(H, W)`` image; ``write`` also accepts ``(H, W, 1)`` and readers return ``(H, W)``.
+    The dtype code lives in header slot 7 (0 = uint8, the value old uint8 rings have),
+    so the version stays 1 and header slots 0..6 keep their meaning.
+    """
+
+    def __init__(self, name: str, height: int, width: int, channels: int = 3, slots: int = 3,
+                 dtype=np.uint8):
+        dtype = np.dtype(dtype)
+        code = _DTYPE_TO_CODE.get(dtype)
+        if code is None:
+            raise ValueError(f'unsupported frame dtype {dtype}')
+        channels = int(channels)
+        if channels < 1:
+            raise ValueError('channels must be >= 1')
+        height, width, slots = int(height), int(width), int(slots)
+        self.name, self.channels, self.dtype = name, channels, dtype
+        self.shape = (height, width) if channels == 1 else (height, width, channels)
+        self.slots = slots
+        self._image, self._slot = _layout(height, width, channels, dtype.itemsize)
         size = _HEADER * 8 + self._slot * self.slots
         try:
             self._shm = _open(name, create=True, size=size)
@@ -67,27 +106,59 @@ class FrameRing:
             except FileNotFoundError:
                 pass
             self._shm = _open(name, create=True, size=size)
+        self._owns_shm = True
         self._header = np.ndarray((_HEADER,), np.float64, self._shm.buf, 0)
-        self._header[:] = [MAGIC, VERSION, self.slots, *self.shape, 0, 0]
+        self._header[:] = [MAGIC, VERSION, self.slots, height, width, channels, 0, code]
         self._seq = 0
         self.writes = self.skipped = 0
+
+    @classmethod
+    def attach(cls, name: str) -> 'FrameRing':
+        """Open an existing ring as a writer without creating or unlinking it.
+
+        The creating process owns the block and its lifetime; a worker process (e.g.
+        the depth aligner) attaches by name and calls ``close()`` to drop its mapping.
+        """
+        ring = cls.__new__(cls)
+        ring.name = name
+        ring._owns_shm = False
+        ring._shm = _open(name)
+        header = np.ndarray((_HEADER,), np.float64, ring._shm.buf, 0)
+        if int(header[0]) != MAGIC or int(header[1]) != VERSION:
+            ring._shm.close()
+            raise ValueError(f'{name!r} is not a robot_toolkit frame ring')
+        try:
+            shape, channels, dtype = _shape(header)
+        except ValueError:
+            ring._shm.close()
+            raise
+        ring._header = header
+        ring.slots = int(header[2])
+        ring.channels, ring.dtype, ring.shape = channels, dtype, shape
+        height, width = shape[:2]
+        ring._image, ring._slot = _layout(height, width, channels, dtype.itemsize)
+        ring._seq = int(header[6])
+        ring.writes = ring.skipped = 0
+        return ring
 
     def _views(self, index):
         offset = _HEADER * 8 + index * self._slot
         meta = np.ndarray((_META,), np.float64, self._shm.buf, offset)
-        image = np.ndarray(self.shape, np.uint8, self._shm.buf, offset + _META * 8)
+        image = np.ndarray(self.shape, self.dtype, self._shm.buf, offset + _META * 8)
         return meta, image
 
-    def write(self, rgb, meta=None) -> bool:
-        rgb = np.asarray(rgb)
-        if rgb.shape != self.shape or rgb.dtype != np.uint8:
+    def write(self, image, meta=None) -> bool:
+        image = np.asarray(image)
+        if self.channels == 1 and image.shape == (self.shape[0], self.shape[1], 1):
+            image = image.reshape(self.shape)
+        if image.shape != self.shape or image.dtype != self.dtype:
             self.skipped += 1
             return False
         meta = meta or {}
         seq = self._seq + 1
-        slot_meta, image = self._views(seq % self.slots)
+        slot_meta, view = self._views(seq % self.slots)
         slot_meta[0] = seq
-        image[...] = rgb
+        view[...] = image
         capture = meta.get('capture_t')
         slot_meta[2:5] = [float(meta.get('frame_number', -1)),
                           float('nan') if capture is None else float(capture),
@@ -100,7 +171,9 @@ class FrameRing:
 
     def describe(self) -> dict:
         return {'name': self.name, 'shape': list(self.shape), 'slots': self.slots,
-                'latest_seq': self._seq}
+                'dtype': self.dtype.name,
+                # From the header: an attached writer (another process) may be the one publishing.
+                'latest_seq': int(self._header[6]) if self._header is not None else self._seq}
 
     def close(self) -> None:
         shm, self._shm = getattr(self, '_shm', None), None
@@ -108,14 +181,17 @@ class FrameRing:
             return
         self._header = None
         shm.close()
-        try:
-            shm.unlink()
-        except FileNotFoundError:
-            pass
+        if getattr(self, '_owns_shm', True):
+            try:
+                shm.unlink()
+            except FileNotFoundError:
+                pass
 
 
 class FrameReader:
-    """Reader side: ``latest()`` returns ``(rgb, meta)`` of the newest whole frame or ``None``."""
+    """Reader side: ``latest()`` returns ``(image, meta)`` of the newest whole frame or ``None``."""
+
+    # Header slot 7 was written as 0 before dtype support, so old rings read as uint8.
 
     def __init__(self, name: str):
         self._shm = _open(name)
@@ -123,10 +199,15 @@ class FrameReader:
         if int(header[0]) != MAGIC or int(header[1]) != VERSION:
             self._shm.close()
             raise ValueError(f'{name!r} is not a robot_toolkit frame ring')
+        try:
+            self.shape, self.channels, self.dtype = _shape(header)
+        except ValueError:
+            self._shm.close()
+            raise
         self._header = header
         self.slots = int(header[2])
-        self.shape = tuple(int(v) for v in header[3:6])
-        self._image, self._slot = _layout(*self.shape)
+        height, width = self.shape[:2]
+        self._image, self._slot = _layout(height, width, self.channels, self.dtype.itemsize)
 
     @property
     def latest_seq(self) -> int:
@@ -142,7 +223,7 @@ class FrameReader:
             meta = np.ndarray((_META,), np.float64, self._shm.buf, offset)
             if int(meta[1]) != seq:
                 continue
-            image = np.ndarray(self.shape, np.uint8, self._shm.buf, offset + _META * 8).copy()
+            image = np.ndarray(self.shape, self.dtype, self._shm.buf, offset + _META * 8).copy()
             values = meta.copy()
             if int(values[0]) == seq and int(values[1]) == seq:
                 capture = float(values[3])

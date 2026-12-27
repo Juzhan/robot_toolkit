@@ -81,8 +81,8 @@
         "name": "wrist_camera",
         "width": 640,
         "height": 480,
-        "fps": 30,
-        "depth": false,
+        "fps": 60,
+        "depth": true,
         "infrared": true,
         "serial": "263022075825"
       },

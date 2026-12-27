@@ -67,6 +67,12 @@ class RealSenseCamera(ThreadedCamera):
         self._color_number = None
         self.depth_scale = 0.001
         self.distortion = np.zeros(5, dtype=float)
+        # Raw depth (depth-sensor grid, uint16, unaligned) sinks: ``sink(raw, meta)``.
+        self.depth_sinks: list = []
+        self.depth_sink_error = ''
+        # Plain-list calibration (K_depth, K_color, T_color_depth, depth_scale,
+        # depth_size, color_size, distortion_color, distortion_depth) or None.
+        self.depth_calibration = None
 
     # A device released by a process that just exited stays busy for several seconds
     # (EBUSY from VIDIOC_S_FMT); starting retries this long before giving up.
@@ -104,6 +110,7 @@ class RealSenseCamera(ThreadedCamera):
         if self.depth_enabled:
             self._align = rs.align(rs.stream.color)
             self.depth_scale = float(profile.get_device().first_depth_sensor().get_depth_scale())
+            self.depth_calibration = self._depth_calibration(rs, profile, self.depth_scale)
         color = profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
         self.intrinsics = np.array([[color.fx, 0.0, color.ppx],
                                     [0.0, color.fy, color.ppy],
@@ -118,24 +125,43 @@ class RealSenseCamera(ThreadedCamera):
         return self
 
     @staticmethod
-    def _ir_calibration(rs, profile):
+    def _intrinsics_matrix(intr):
+        return np.array([[intr.fx, 0., intr.ppx], [0., intr.fy, intr.ppy], [0., 0., 1.]])
+
+    @staticmethod
+    def _extrinsics_transform(extrinsics):
+        """4x4 transform from pyrealsense2 extrinsics (rotation is column-major)."""
+        T = np.eye(4)
+        T[:3, :3] = np.asarray(extrinsics.rotation, float).reshape(3, 3).T
+        T[:3, 3] = extrinsics.translation
+        return T
+
+    @classmethod
+    def _ir_calibration(cls, rs, profile):
         left = profile.get_stream(rs.stream.infrared, 1).as_video_stream_profile()
         right = profile.get_stream(rs.stream.infrared, 2).as_video_stream_profile()
         color = profile.get_stream(rs.stream.color)
-
-        def matrix(intr):
-            return np.array([[intr.fx, 0., intr.ppx], [0., intr.fy, intr.ppy], [0., 0., 1.]])
-
-        def transform(extrinsics):
-            T = np.eye(4)
-            T[:3, :3] = np.asarray(extrinsics.rotation, float).reshape(3, 3).T  # column-major
-            T[:3, 3] = extrinsics.translation
-            return T
-
-        T_right_left = transform(left.get_extrinsics_to(right))
-        return {'K_left': matrix(left.get_intrinsics()), 'K_right': matrix(right.get_intrinsics()),
+        T_right_left = cls._extrinsics_transform(left.get_extrinsics_to(right))
+        return {'K_left': cls._intrinsics_matrix(left.get_intrinsics()),
+                'K_right': cls._intrinsics_matrix(right.get_intrinsics()),
                 'baseline_m': float(abs(T_right_left[0, 3])),
-                'T_color_left': transform(left.get_extrinsics_to(color))}
+                'T_color_left': cls._extrinsics_transform(left.get_extrinsics_to(color))}
+
+    @classmethod
+    def _depth_calibration(cls, rs, profile, depth_scale):
+        """JSON-serialisable depth->colour calibration (lists), used by depth_align."""
+        color = profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
+        depth = profile.get_stream(rs.stream.depth).as_video_stream_profile()
+        depth_intr = depth.get_intrinsics()
+        T = cls._extrinsics_transform(depth.get_extrinsics_to(profile.get_stream(rs.stream.color)))
+        return {'K_depth': cls._intrinsics_matrix(depth_intr).tolist(),
+                'K_color': cls._intrinsics_matrix(color).tolist(),
+                'T_color_depth': T.tolist(),
+                'depth_scale': float(depth_scale),
+                'depth_size': [int(depth_intr.width), int(depth_intr.height)],
+                'color_size': [int(color.width), int(color.height)],
+                'distortion_color': [float(v) for v in color.coeffs[:5]],
+                'distortion_depth': [float(v) for v in depth_intr.coeffs[:5]]}
 
     def stereo_pair(self):
         """Latest ``(left, right, ir_calibration, meta)`` uint8 IR images, or ``None``.
@@ -201,6 +227,22 @@ class RealSenseCamera(ThreadedCamera):
                                   'hw_time_ms': float(depth_frame.get_timestamp()),
                                   'time_domain': int(depth_frame.get_frame_timestamp_domain()),
                                   'frame_number': int(depth_frame.get_frame_number())}
+                    sinks = list(self.depth_sinks)
+                    if sinks:
+                        # Raw unaligned copy only (a memcpy on the camera thread); alignment
+                        # happens in a separate process over shared memory.
+                        raw_depth = np.asanyarray(depth_frame.get_data()).copy()
+                        sink_meta = {
+                            'frame_number': depth_meta['frame_number'],
+                            'capture_t': capture_time(depth_meta['hw_time_ms'],
+                                                      depth_meta['time_domain']),
+                            'host_time': time.perf_counter(),
+                            'color_frame_number': number}
+                        for sink in sinks:
+                            try:
+                                sink(raw_depth, sink_meta)
+                            except Exception as exc:  # noqa: BLE001 - a sink must not stop the camera
+                                self.depth_sink_error = f'{type(exc).__name__}: {exc}'
             self.error = ''
             self._publish(rgb, depth, color_meta, depth_meta)
 

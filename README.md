@@ -78,6 +78,13 @@ rtk nudge ur5e_agent 0 0 3 --yes                   # 让末端向上移动 3 cm�
 - 客户端：[`agent/station_client.py`](agent/station_client.py) 是一个只依赖标准库和 NumPy
   的单文件，复制到任何程序里都能用。
 - `--image-channels`：把相机帧放进共享内存，同一台电脑上的算法可以直接读最新帧，不用经过 HTTP。
+  开了硬件深度（相机配置 `"depth": true`）的 RealSense 还会多出两路 uint16 深度：
+  `<相机>_depth_raw`（深度传感器像素网格，未对齐，`image_channels()` 附带内外参）和
+  `<相机>_depth`（全分辨率、对齐到彩色图，单位 mm）。对齐由工作站另起的子进程完成，
+  约 12 ms/帧，跟得上 30 Hz，不占工作站的 GIL（不影响 100 Hz 伺服），读一次约 0.1 ms：
+  `FrameReader(station.image_channels()['wrist_camera_depth']['name']).latest()`。HTTP 的
+  `capture(depth=True)` 不变（配置了 `agent.stereo_depth` 时仍是 FoundationStereo，约 0.25 s/次）。
+  D435 硬件深度测不到约 0.17–0.2 m 以内的物体（如腕部相机看球拍），这部分读数为 0。
 - **浏览器控制台（内置 `/ui`）**：工作站直接提供页面，不需要额外前端或构建；启动后打开
   `http://<机器人IP>:8770/ui`。上方是腕部/外部两路实时画面，下方是按住才运动的
   方向键（平移 X/Y、旋转、Z、Roll，支持 World/Tool 坐标系和速度滑杆）、键盘控制，以及

@@ -271,28 +271,113 @@ class Station:
         raise RobotUnavailable('cameras did not deliver frames within 8 s'
                                + (' (after a hardware reset)' if attempt else ''))
 
+    @staticmethod
+    def _plain(value):
+        """Convert numpy containers/scalars in a calibration dict to JSON-safe lists."""
+        if isinstance(value, dict):
+            return {key: Station._plain(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [Station._plain(item) for item in value]
+        if isinstance(value, np.ndarray):
+            return value.tolist()
+        if isinstance(value, np.generic):
+            return value.item()
+        return value
+
     def _open_image_channels(self, prefix: str) -> dict:
         """Mirror every threaded camera's frames into shared memory (``camera.shm``).
 
         Local algorithms then read frames with ``FrameReader(name)`` instead of
-        ``capture`` over HTTP; ``image_channels()`` tells them the names.
+        ``capture`` over HTTP; ``image_channels()`` tells them the names. Cameras with
+        depth and a ``depth_calibration`` also get a raw depth ring (uint16, depth
+        grid) and an aligned depth ring (uint16 mm, colour grid) filled by a spawned
+        aligner process. The station creates and owns both rings; the aligner attaches
+        to the aligned ring by name and stops on ``_close_image_channels``.
         """
+        import multiprocessing
+
+        from ..camera.depth_align import run_aligner
         from ..camera.shm import FrameRing
 
         rings = self.__dict__.setdefault('_image_rings', {})
+        depth_rings = self.__dict__.setdefault('_depth_rings', {})
+        aligners = self.__dict__.setdefault('_depth_aligners', {})
         for camera in (self.cameras or ()):
             if camera.name in rings or not hasattr(camera, 'sinks'):
                 continue
             ring = FrameRing(f'{prefix}_{camera.name}', camera.height, camera.width)
             camera.sinks.append(ring.write)
             rings[camera.name] = ring
+            calibration = getattr(camera, 'depth_calibration', None)
+            if (not getattr(camera, 'depth_enabled', False) or not calibration
+                    or camera.name in depth_rings):
+                continue
+            raw_w, raw_h = (int(v) for v in calibration['depth_size'])
+            color_w, color_h = (int(v) for v in calibration['color_size'])
+            raw_ring = FrameRing(f'{prefix}_{camera.name}_depth_raw', raw_h, raw_w,
+                                 channels=1, dtype=np.uint16)
+            aligned_ring = FrameRing(f'{prefix}_{camera.name}_depth', color_h, color_w,
+                                     channels=1, dtype=np.uint16)
+            context = multiprocessing.get_context('spawn')
+            stop = context.Event()
+            process = context.Process(target=run_aligner,
+                                      args=(raw_ring.name, aligned_ring.name,
+                                            self._plain(calibration), stop),
+                                      name=f'align-{camera.name}', daemon=True)
+            if getattr(camera, 'depth_sinks', None) is None:
+                camera.depth_sinks = []
+            try:
+                camera.depth_sinks.append(raw_ring.write)
+                process.start()
+            except Exception:
+                if raw_ring.write in getattr(camera, 'depth_sinks', []):
+                    camera.depth_sinks.remove(raw_ring.write)
+                raw_ring.close()
+                aligned_ring.close()
+                raise
+            depth_rings[camera.name] = (raw_ring, aligned_ring)
+            aligners[camera.name] = (process, stop)
         return self.image_channels()
 
     def image_channels(self) -> dict:
-        """``{camera: {name, shape, slots, latest_seq}}`` of the shared-memory frame rings."""
-        return {name: ring.describe() for name, ring in self.__dict__.get('_image_rings', {}).items()}
+        """Shared-memory frame rings: per-camera RGB plus depth entries when available.
+
+        RGB entries are ``{name, shape, slots, dtype, latest_seq}``. Depth entries
+        ``f'{camera}_depth'`` (aligned to colour, mm) and ``f'{camera}_depth_raw'``
+        (depth grid, unaligned, with ``calibration``) add ``units``, ``aligned_to``
+        and ``alive`` (whether the aligner process is running).
+        """
+        channels = {name: ring.describe()
+                    for name, ring in self.__dict__.get('_image_rings', {}).items()}
+        aligners = self.__dict__.get('_depth_aligners', {})
+        for name, (raw_ring, aligned_ring) in self.__dict__.get('_depth_rings', {}).items():
+            process, _stop = aligners.get(name, (None, None))
+            alive = bool(process is not None and process.is_alive())
+            aligned = dict(aligned_ring.describe())
+            aligned.update({'units': 'mm', 'aligned_to': 'color', 'alive': alive})
+            raw = dict(raw_ring.describe())
+            raw.update({'units': 'mm', 'aligned_to': 'depth', 'alive': alive})
+            camera = self.cameras[name] if self.cameras is not None else None
+            calibration = getattr(camera, 'depth_calibration', None) if camera is not None else None
+            if calibration:
+                raw['calibration'] = self._plain(calibration)
+            channels[f'{name}_depth'] = aligned
+            channels[f'{name}_depth_raw'] = raw
+        return channels
 
     def _close_image_channels(self) -> None:
+        for _name, (process, stop) in self.__dict__.pop('_depth_aligners', {}).items():
+            stop.set()
+            process.join(timeout=2.0)
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=1.0)
+        for name, (raw_ring, aligned_ring) in self.__dict__.pop('_depth_rings', {}).items():
+            camera = self.cameras[name] if self.cameras is not None else None
+            if camera is not None and raw_ring.write in getattr(camera, 'depth_sinks', []):
+                camera.depth_sinks.remove(raw_ring.write)
+            raw_ring.close()
+            aligned_ring.close()
         for name, ring in self.__dict__.pop('_image_rings', {}).items():
             camera = self.cameras[name] if self.cameras is not None else None
             if camera is not None and ring.write in getattr(camera, 'sinks', []):
