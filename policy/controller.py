@@ -33,7 +33,7 @@ class JointDeltaController:
         self.dt = bundle.decision_dt_s
         self.blade_r = float(self.obs["blade_radius_m"])
         self.velocity_scale = float(self.obs["velocity_scale"])
-        self.fd_alpha = float(self.obs["fd_alpha"])
+        self.fd_alpha = float(self.obs.get("fd_alpha", 0.0))  # the EKF format has no FdVel
         self.joint_scale = float(self.obs["joint_scale"])
         self.joint_velocity_scale = float(self.obs["joint_velocity_scale"])
         self.qd_alpha = float(self.obs["joint_velocity_smoothing"])
@@ -106,14 +106,19 @@ class JointDeltaController:
         self.ball_state = (frame_t, position, velocity)
         return np.concatenate([position, measured[2:3]]), False
 
-    def step(self, state: dict, frame_t: float, detection: dict) -> dict:
-        """One control tick; returns the record (``would_command`` is None when blocked)."""
+    def update_joint_velocity(self, state: dict) -> np.ndarray:
+        """Smoothed finite-difference joint velocity from consecutive ``state["q"]``/``state["t"]``."""
         q = np.asarray(state["q"], float)
-        record = {"q": q.tolist(), "frame_t": frame_t, "ball": detection, "would_command": None}
         t = float(state["t"])
         if self.q_prev is not None and t > self.q_prev[0]:
             self.qd = (1.0 - self.qd_alpha) * self.qd + self.qd_alpha * (q - self.q_prev[1]) / max(t - self.q_prev[0], 1e-3)
         self.q_prev = (t, q)
+        return q
+
+    def step(self, state: dict, frame_t: float, detection: dict, **_) -> dict:
+        """One control tick; returns the record (``would_command`` is None when blocked)."""
+        q = self.update_joint_velocity(state)
+        record = {"q": q.tolist(), "frame_t": frame_t, "ball": detection, "would_command": None}
         if detection["status"] != "seen":
             self.track, self.last_frame_t = [], None
             record["blocked"] = "ball_" + detection["status"]
@@ -134,16 +139,23 @@ class JointDeltaController:
         if self.fd_p is None:
             record["blocked"] = "ball_gated"
             return record
-        if self.target is None:
-            self.target = q - self.shift
         extra = []
         if self.integral_tau > 0:
             k = self.dt / self.integral_tau
             self.integ = (1.0 - k) * self.integ + k * self.fd_p
             extra = [self.integ]
-        history_block = self.hist[::-1].ravel() if self.history_order == "oldest_first" else self.hist.ravel()
         obs = np.concatenate([self.fd_p, self.fd_v, (q - self.shift - self.home) / self.joint_scale,
-                              self.qd * self.joint_velocity_scale, history_block, *extra]).astype(np.float32)
+                              self.qd * self.joint_velocity_scale, self.history_block(), *extra]).astype(np.float32)
+        return self.decide(obs, q, record)
+
+    def history_block(self) -> np.ndarray:
+        """The action history input in the manifest's order (``hist[0]`` is the newest action)."""
+        return self.hist[::-1].ravel() if self.history_order == "oldest_first" else self.hist.ravel()
+
+    def decide(self, obs: np.ndarray, q: np.ndarray, record: dict) -> dict:
+        """Network + action filter + integrated target for one observation vector; fills ``record``."""
+        if self.target is None:
+            self.target = q - self.shift
         raw = np.clip(self.bundle.forward(obs), -1.0, 1.0).astype(np.float32)
         self.filtered = self.action_ema * raw + (1.0 - self.action_ema) * self.filtered
         action = self.filtered.astype(np.float32)

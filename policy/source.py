@@ -5,6 +5,11 @@ weights are used as-is (no key renaming, no column flipping) and the deployment 
 reading the run's frozen training snapshot (``snapshot/source/_experiment_*/``) with ``ast`` and a
 small YAML reader, without importing the training framework. Torch is imported lazily and only when
 a checkpoint/controller file is loaded; loading a bundle cache is pure NumPy.
+
+A snapshot whose ``features()`` reads the shared ball estimator (``policy.py`` ``ESTIMATE_HISTORY``, inputs
+``position, velocity, std, age, joints, joint_velocity, policy.output, integral``) derives a
+``joint_delta_ekf_v1`` spec plus the estimator spec from ``scene.yaml`` ``estimators.<entity>`` (PyYAML);
+the estimator source is the training workspace's ``shared/estimation`` (see ``policy.estimator``).
 """
 
 from __future__ import annotations
@@ -17,11 +22,29 @@ from pathlib import Path
 
 import numpy as np
 
-from .bundle import FORMAT, PolicyBundle, observation_dim, validate_manifest
+from .bundle import FORMAT, FORMAT_EKF, PolicyBundle, observation_dim, validate_manifest
 
 PADDLE_CONSTANTS = ("HOME", "BLADE_RADIUS", "BALL_RADIUS", "DECISION_DT")
 POLICY_CONSTANTS = ("ACTION_STEP", "MAX_OFFSET", "ACTION_HISTORY", "FD_ALPHA", "INTEGRAL_TAU",
                     "INTEGRAL_FROM_START")
+POLICY_CONSTANTS_EKF = ("ACTION_STEP", "MAX_OFFSET", "ACTION_HISTORY", "ESTIMATE_HISTORY", "INTEGRAL_TAU",
+                        "INTEGRAL_FROM_START", "VELOCITY_SCALE", "STD_SCALE", "AGE_SCALE", "AGE_MAX")
+EKF_FEATURES = ["position", "velocity", "std", "age", "joints", "joint_velocity", "policy.output", "integral"]
+# features() statements the EKF controller implements (ast.unparse of each assignment's value).
+EKF_ASSIGNMENTS = {
+    "on_blade": "ball.estimated_on_blade",
+    "position": "on_blade[:, -1, :2] / BLADE_RADIUS",
+    "velocity": "ball.estimated_velocity_blade[:, :2] / VELOCITY_SCALE",
+    "std": "ball.estimated_std[:, :2] / STD_SCALE",
+    "age": "ball.estimated_age.clamp(max=AGE_MAX) / AGE_SCALE",
+    "integral": "leaky_integral(on_blade[:, :, :2] / BLADE_RADIUS, obs.simulation.time)",
+}
+EKF_INTEGRAL_STATEMENTS = ("k = DECISION_DT / INTEGRAL_TAU",
+                           "since = torch.round(elapsed.to(position.dtype) / DECISION_DT)",
+                           "weights = k * (1 - k) ** age[None] * (age[None] <= since)",
+                           "return (position * weights[:, :, None]).sum(1)")
+ESTIMATOR_SPEC_FIELDS = ("frame", "process", "measurement", "noise", "measurement_source", "ekf",
+                         "camera_in_blade", "seed", "measurement_height")
 VELOCITY_SCALE = 0.5
 JOINT_SCALE = 0.2
 JOINT_VELOCITY_SCALE = 0.1
@@ -177,6 +200,7 @@ def _parse_scene_entities(lines: list[str]) -> list[dict]:
     entities: list[dict] = []
     in_entities = False
     current = None
+    base = None
     for line in lines:
         if line and not line[0].isspace() and not line.startswith("-"):
             in_entities = line.split(":", 1)[0].strip() == "entities"
@@ -188,10 +212,11 @@ def _parse_scene_entities(lines: list[str]) -> list[dict]:
         if not stripped or stripped.startswith("#"):
             continue
         indent = len(line) - len(line.lstrip(" "))
-        if indent == 0 and stripped.startswith("- name:"):
+        if stripped.startswith("- name:") and (base is None or indent == base):
+            base = indent  # list items at column 0 or indented under ``entities:``
             current = {"name": _scalar(stripped.split(":", 1)[1])}
             entities.append(current)
-        elif current is not None and indent == 2 and stripped.startswith("kind:"):
+        elif current is not None and indent == base + 2 and stripped.startswith("kind:"):
             current["kind"] = _scalar(stripped.split(":", 1)[1])
     return entities
 
@@ -262,7 +287,7 @@ def _is_policy_output(node: ast.AST) -> bool:
 
 def _identify_arg(node: ast.AST) -> str:
     if isinstance(node, ast.Name):
-        if node.id in ("position", "velocity", "joints", "integral"):
+        if node.id in ("position", "velocity", "std", "age", "joints", "integral"):
             return node.id
     if _is_policy_output(node):
         return "policy.output"
@@ -277,8 +302,8 @@ def _identify_arg(node: ast.AST) -> str:
         return "unknown"
 
 
-def _check_features(policy_path: Path) -> set[str]:
-    """Verify features()'s flat(...) order and scales; returns the ``obs.<name>`` attributes it reads."""
+def _policy_functions(policy_path: Path) -> tuple[dict, ast.Call]:
+    """``({name: FunctionDef}, flat(...) call of features())`` of a snapshot's ``policy.py``."""
     if not policy_path.is_file():
         raise SnapshotError(f"training snapshot is missing {policy_path}")
     try:
@@ -289,13 +314,61 @@ def _check_features(policy_path: Path) -> set[str]:
     features = functions.get("features")
     if features is None:
         raise SnapshotError(f"{policy_path}: no features() function")
-    flat_call = None
     for node in ast.walk(features):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "flat":
-            flat_call = node
-            break
-    if flat_call is None:
-        raise SnapshotError(f"{policy_path}: features() has no flat(...) call")
+            return functions, node
+    raise SnapshotError(f"{policy_path}: features() has no flat(...) call")
+
+
+def _obs_attributes(functions: dict) -> set[str]:
+    obs_attrs = set()
+    for name in ("features", "decode_action"):
+        function = functions.get(name)
+        if function is None:
+            continue
+        for node in ast.walk(function):
+            if isinstance(node, ast.Attribute):
+                attr = _obs_attr(node)
+                if attr:
+                    obs_attrs.add(attr)
+    return obs_attrs
+
+
+def reads_estimator(policy_path: Path) -> bool:
+    """True when features() flat(...) has the shared-estimator layout (std and age inputs)."""
+    _, flat_call = _policy_functions(policy_path)
+    return [_identify_arg(argument) for argument in flat_call.args] == EKF_FEATURES
+
+
+def _check_features_ekf(policy_path: Path) -> set[str]:
+    """Verify the estimator features() statement by statement; returns the ``obs.<name>`` attributes."""
+    functions, flat_call = _policy_functions(policy_path)
+    features = functions["features"]
+    for name, expected in EKF_ASSIGNMENTS.items():
+        value = _assignment(features, name)
+        actual = None if value is None else ast.unparse(value)
+        if actual != expected:
+            raise SnapshotError(f"{policy_path}: features() {name} = {actual!r}, expected {expected!r} "
+                                "(the EKF controller implements exactly that)")
+    joints_expr = _assignment(features, "joints")
+    if joints_expr is None or _divisor(joints_expr) != JOINT_SCALE:
+        raise SnapshotError(f"{policy_path}: features() joint scale is not {JOINT_SCALE}")
+    if _multiplier(flat_call.args[5]) != JOINT_VELOCITY_SCALE:
+        raise SnapshotError(f"{policy_path}: features() joint-velocity scale is not {JOINT_VELOCITY_SCALE}")
+    integral = functions.get("leaky_integral")
+    if integral is None:
+        raise SnapshotError(f"{policy_path}: no leaky_integral() function")
+    statements = {ast.unparse(node) for node in integral.body}
+    missing = [line for line in EKF_INTEGRAL_STATEMENTS if line not in statements]
+    if missing:
+        raise SnapshotError(f"{policy_path}: leaky_integral() differs from the implemented IIR: missing {missing}")
+    return _obs_attributes(functions)
+
+
+def _check_features(policy_path: Path) -> set[str]:
+    """Verify features()'s flat(...) order and scales; returns the ``obs.<name>`` attributes it reads."""
+    functions, flat_call = _policy_functions(policy_path)
+    features = functions["features"]
     expected = ["position", "velocity", "joints", "joint_velocity", "policy.output", "integral"]
     actual = [_identify_arg(argument) for argument in flat_call.args]
     if actual != expected:
@@ -322,17 +395,7 @@ def _check_features(policy_path: Path) -> set[str]:
         raise SnapshotError(f"{policy_path}: features() joint-velocity scale is {scale}, "
                             f"expected {JOINT_VELOCITY_SCALE}")
 
-    obs_attrs = set()
-    for name in ("features", "decode_action"):
-        function = functions.get(name)
-        if function is None:
-            continue
-        for node in ast.walk(function):
-            if isinstance(node, ast.Attribute):
-                attr = _obs_attr(node)
-                if attr:
-                    obs_attrs.add(attr)
-    return obs_attrs
+    return _obs_attributes(functions)
 
 
 # --------------------------------------------------------------------------- spec derivation
@@ -379,7 +442,8 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
     weights_path = resolve_weights(checkpoint)
     _, experiment_dir = find_snapshot(weights_path)
     paddle = _module_constants(experiment_dir / "paddle.py", PADDLE_CONSTANTS)
-    policy = _module_constants(experiment_dir / "policy.py", POLICY_CONSTANTS)
+    ekf = reads_estimator(experiment_dir / "policy.py")
+    policy = _module_constants(experiment_dir / "policy.py", POLICY_CONSTANTS_EKF if ekf else POLICY_CONSTANTS)
     scene, entities = _parse_scene(experiment_dir / "scene.yaml")
 
     home = paddle["HOME"]
@@ -396,9 +460,15 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) \
                 or float(value) <= 0:
             raise SnapshotError(f"{experiment_dir / 'policy.py'}: {key} must be a positive number, got {value!r}")
-    value = policy["FD_ALPHA"]
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0.0 <= float(value) <= 1.0:
-        raise SnapshotError(f"{experiment_dir / 'policy.py'}: FD_ALPHA must be in [0, 1], got {value!r}")
+    for key in (("VELOCITY_SCALE", "STD_SCALE", "AGE_SCALE", "AGE_MAX") if ekf else ()):
+        value = policy[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) \
+                or float(value) <= 0:
+            raise SnapshotError(f"{experiment_dir / 'policy.py'}: {key} must be a positive number, got {value!r}")
+    if not ekf:
+        value = policy["FD_ALPHA"]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0.0 <= float(value) <= 1.0:
+            raise SnapshotError(f"{experiment_dir / 'policy.py'}: FD_ALPHA must be in [0, 1], got {value!r}")
     if isinstance(policy["INTEGRAL_TAU"], bool) or not isinstance(policy["INTEGRAL_TAU"], (int, float)) \
             or float(policy["INTEGRAL_TAU"]) <= 0:
         raise SnapshotError(f"{experiment_dir / 'policy.py'}: INTEGRAL_TAU must be > 0 because features() "
@@ -433,13 +503,21 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
         if int(scene_history["policy"]) != int(history):
             raise SnapshotError(f"{experiment_dir / 'scene.yaml'}: policy history {scene_history['policy']} != "
                                 f"policy.py ACTION_HISTORY {history}")
+    if ekf:
+        estimate_history = policy["ESTIMATE_HISTORY"]
+        if isinstance(estimate_history, bool) or not isinstance(estimate_history, int) or estimate_history < 1:
+            raise SnapshotError(f"{experiment_dir / 'policy.py'}: ESTIMATE_HISTORY must be a positive integer")
+        declared = scene_history.get("ball.estimated_on_blade") if isinstance(scene_history, dict) else None
+        if declared is None or int(declared) != int(estimate_history):
+            raise SnapshotError(f"{experiment_dir / 'scene.yaml'}: policy history of ball.estimated_on_blade is "
+                                f"{declared!r}, policy.py ESTIMATE_HISTORY is {estimate_history}")
     period = layer.get("period")
     if isinstance(period, (int, float)) and not math.isclose(float(period), float(paddle["DECISION_DT"]),
                                                              rel_tol=1e-9, abs_tol=1e-12):
         raise SnapshotError(f"{experiment_dir / 'scene.yaml'}: policy period {period} != "
                             f"paddle.py DECISION_DT {paddle['DECISION_DT']}")
 
-    obs_attrs = _check_features(experiment_dir / "policy.py")
+    obs_attrs = (_check_features_ekf if ekf else _check_features)(experiment_dir / "policy.py")
     robots = [entity["name"] for entity in entities if entity.get("kind") == "robot"]
     if len(robots) != 1:
         raise SnapshotError(f"{experiment_dir / 'scene.yaml'}: expected one robot entity, found {robots}")
@@ -449,14 +527,23 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
                             f"found obs attributes {sorted(obs_attrs)}")
 
     n = len(home)
-    spec = {
-        "format": FORMAT,
-        "robot": robot,
-        "joint_count": n,
-        "home_rad": home,
-        "decision_dt_s": float(paddle["DECISION_DT"]),
-        "history_order": "oldest_first",
-        "observation": {
+    if ekf:
+        observation = {
+            "blade_radius_m": float(paddle["BLADE_RADIUS"]),
+            "ball_radius_m": float(paddle["BALL_RADIUS"]),
+            "velocity_scale": float(policy["VELOCITY_SCALE"]),
+            "std_scale_m": float(policy["STD_SCALE"]),
+            "age_scale_s": float(policy["AGE_SCALE"]),
+            "age_max_s": float(policy["AGE_MAX"]),
+            "joint_scale": JOINT_SCALE,
+            "joint_velocity_scale": JOINT_VELOCITY_SCALE,
+            "joint_velocity_smoothing": JOINT_VELOCITY_SMOOTHING,
+            "action_history": int(history),
+            "integral_tau_s": float(policy["INTEGRAL_TAU"]),
+            "estimate_history": int(policy["ESTIMATE_HISTORY"]),
+        }
+    else:
+        observation = {
             "blade_radius_m": float(paddle["BLADE_RADIUS"]),
             "ball_radius_m": float(paddle["BALL_RADIUS"]),
             "velocity_scale": VELOCITY_SCALE,
@@ -466,7 +553,15 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
             "joint_velocity_smoothing": JOINT_VELOCITY_SMOOTHING,
             "action_history": int(history),
             "integral_tau_s": float(policy["INTEGRAL_TAU"]),
-        },
+        }
+    spec = {
+        "format": FORMAT_EKF if ekf else FORMAT,
+        "robot": robot,
+        "joint_count": n,
+        "home_rad": home,
+        "decision_dt_s": float(paddle["DECISION_DT"]),
+        "history_order": "oldest_first",
+        "observation": observation,
         "action": {
             "step_rad": float(policy["ACTION_STEP"]),
             "ema": float(action_ema),
@@ -474,6 +569,93 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
         },
     }
     return spec, weights_path, experiment_dir
+
+
+# --------------------------------------------------------------------------- estimator (EKF policies)
+def _load_yaml(path: Path) -> dict:
+    try:
+        import yaml
+    except ImportError as error:  # pragma: no cover - depends on the environment
+        raise SnapshotError("reading a ball-estimator snapshot needs PyYAML (pip install pyyaml)") from error
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise SnapshotError(f"{path}: expected a mapping")
+    return data
+
+
+def derive_estimator(experiment_dir: Path, spec: dict, entity: str = "ball") -> dict:
+    """The estimator.json content (without ``code``) from the snapshot's ``scene.yaml`` ``estimators``.
+
+    The same fields ``shared.assembly.estimators.estimator_declarations`` passes to ``BallEstimatorConfig``;
+    ``mount`` records the modelled-frame entity of the scene for reference (the robot uses the deploy mount).
+    """
+    path = experiment_dir / "scene.yaml"
+    scene = _load_yaml(path)
+    declarations = scene.get("estimators") or {}
+    if entity not in declarations or not isinstance(declarations[entity], dict):
+        raise SnapshotError(f"{path}: the policy reads the ball estimator but there is no estimators.{entity}")
+    raw = declarations[entity]
+    unknown = sorted(set(raw) - set(ESTIMATOR_SPEC_FIELDS))
+    if unknown:
+        raise SnapshotError(f"{path}: estimators.{entity} has keys this runner does not know: {unknown}")
+    frame = raw.get("frame")
+    entities = {item.get("name"): item for item in scene.get("entities") or () if isinstance(item, dict)}
+    if frame not in entities:
+        raise SnapshotError(f"{path}: estimators.{entity}.frame {frame!r} is not a scene entity")
+    process = raw.get("process", "contact")
+    if process != "contact":
+        raise SnapshotError(f"{path}: estimators.{entity}.process {process!r}: the runner feeds the contact-plane "
+                            "estimator only (a flight model needs ball heights the wrist detector does not range)")
+    estimator = {
+        "format": "ball_estimator_v1",
+        "entity": entity,
+        "frame": frame,
+        "process": process,
+        "measurement_source": raw.get("measurement_source", "generator"),
+        "measurement_height": raw.get("measurement_height", "free"),
+        "noise": raw.get("noise"),
+        "measurement": raw.get("measurement"),
+        "ekf": dict(raw.get("ekf") or {}),
+        "camera_in_blade": raw.get("camera_in_blade"),
+        "seed": raw.get("seed"),
+        "estimate_history": int(spec["observation"]["estimate_history"]),
+        "decision_dt_s": float(spec["decision_dt_s"]),
+        "mount": {"frame_entity": entities[frame]},
+    }
+    return estimator
+
+
+def locate_estimation(run_dir: Path, experiment_dir: Path) -> Path:
+    """The training workspace's ``shared/estimation`` above the run directory (or the snapshot's project)."""
+    candidates = [ancestor / "shared" / "estimation" for ancestor in (run_dir, *run_dir.parents)]
+    manifest_path = run_dir / "snapshot" / "manifest.json"
+    if manifest_path.is_file():
+        original = json.loads(manifest_path.read_text(encoding="utf-8")).get("original_project")
+        if original:
+            candidates += [ancestor / "shared" / "estimation" for ancestor in Path(original).parents]
+    for candidate in candidates:
+        if (candidate / "ball_adapter.py").is_file():
+            return candidate.resolve()
+    raise SnapshotError(f"cannot find the training workspace's shared/estimation above {run_dir}; "
+                        "pass --estimation-source")
+
+
+def estimator_code(directory: Path, run_dir: Path) -> dict:
+    """``code`` entry of estimator.json: file hashes plus the files modified after the run started."""
+    from datetime import datetime
+
+    from .estimator import code_hashes
+
+    files = code_hashes(directory)
+    modified = []
+    manifest_path = run_dir / "snapshot" / "manifest.json"
+    if manifest_path.is_file():
+        created = json.loads(manifest_path.read_text(encoding="utf-8")).get("created_at")
+        if created:
+            started = datetime.fromisoformat(created).timestamp()
+            modified = sorted(name for name in files if (directory / name).stat().st_mtime > started)
+    return {"directory": "estimation", "files": files, "source": str(directory),
+            "modified_after_training_start": modified}
 
 
 # --------------------------------------------------------------------------- model loading
@@ -532,8 +714,14 @@ def _network(layers: list[tuple[np.ndarray, np.ndarray]], spec: dict, source: st
     return shapes
 
 
-def policy_from_checkpoint(checkpoint: str | Path) -> PolicyBundle:
-    """Load an RLinf checkpoint directly: weights unchanged, spec derived from the run's snapshot."""
+def policy_from_checkpoint(checkpoint: str | Path, estimation_source: str | Path | None = None,
+                           allow_estimation_change: bool = False) -> PolicyBundle:
+    """Load an RLinf checkpoint directly: weights unchanged, spec derived from the run's snapshot.
+
+    An estimator policy also gets its estimator spec and the workspace's ``shared/estimation`` (or
+    ``estimation_source``); estimation files modified after the run started are refused unless
+    ``allow_estimation_change`` (the snapshot does not freeze them).
+    """
     spec, weights_path, experiment_dir = derive_spec(checkpoint)
     state = _load_state_dict(weights_path)
     if not isinstance(state, dict):
@@ -550,7 +738,21 @@ def policy_from_checkpoint(checkpoint: str | Path) -> PolicyBundle:
         "snapshot": str(experiment_dir),
     }
     validate_manifest(spec)
-    return PolicyBundle(spec, layers)
+    if spec["format"] != FORMAT_EKF:
+        return PolicyBundle(spec, layers)
+    from .estimator import validate_estimator_spec
+
+    run_dir, _ = find_snapshot(weights_path)
+    directory = (Path(estimation_source).expanduser().resolve() if estimation_source
+                 else locate_estimation(run_dir, experiment_dir))
+    estimator = derive_estimator(experiment_dir, spec)
+    estimator["code"] = estimator_code(directory, run_dir)
+    if estimator["code"]["modified_after_training_start"] and not allow_estimation_change:
+        raise SnapshotError(f"{directory}: {estimator['code']['modified_after_training_start']} changed after the "
+                            "training run started, so the robot would not run the trained estimator; restore them "
+                            "or pass --allow-estimation-change if the change is known to be behaviour-neutral")
+    validate_estimator_spec(estimator)
+    return PolicyBundle(spec, layers, estimator=estimator, estimation_dir=directory)
 
 
 def policy_from_bundle(directory: str | Path) -> PolicyBundle:
@@ -605,7 +807,8 @@ def policy_from_legacy(controller: str | Path, template: str | Path) -> PolicyBu
     return PolicyBundle(manifest, layers)
 
 
-def load_policy(*, checkpoint=None, bundle=None, legacy_controller=None, template=None) -> PolicyBundle:
+def load_policy(*, checkpoint=None, bundle=None, legacy_controller=None, template=None,
+                estimation_source=None, allow_estimation_change: bool = False) -> PolicyBundle:
     """Load the policy from exactly one source: checkpoint, bundle cache, or legacy controller + template."""
     chosen = [name for name, value in (("--checkpoint", checkpoint), ("--bundle", bundle),
                                        ("--legacy-controller", legacy_controller)) if value]
@@ -614,7 +817,9 @@ def load_policy(*, checkpoint=None, bundle=None, legacy_controller=None, templat
     if checkpoint:
         if template:
             raise ValueError("--template only applies to --legacy-controller")
-        return policy_from_checkpoint(checkpoint)
+        return policy_from_checkpoint(checkpoint, estimation_source, allow_estimation_change)
+    if estimation_source:
+        raise ValueError("--estimation-source only applies to --checkpoint")
     if bundle:
         if template:
             raise ValueError("--template only applies to --legacy-controller")

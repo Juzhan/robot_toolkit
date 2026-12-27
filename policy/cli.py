@@ -25,6 +25,17 @@ def _add_source_arguments(parser, required: bool = True) -> None:
     group.add_argument("--legacy-controller", help="legacy so101-piper controller .pt (needs --template)")
     parser.add_argument("--template", default=None,
                         help="legacy controller template (configs/policy/templates/, e.g. piper_joint_delta)")
+    parser.add_argument("--estimation-source", default=None,
+                        help="ball-estimator checkpoints: the training workspace's shared/estimation directory "
+                             "(default: found above the run directory)")
+    parser.add_argument("--allow-estimation-change", action="store_true",
+                        help="accept shared/estimation files modified after the training run started")
+
+
+def _load(args):
+    return load_policy(checkpoint=args.checkpoint, bundle=args.bundle, legacy_controller=args.legacy_controller,
+                       template=args.template, estimation_source=args.estimation_source,
+                       allow_estimation_change=args.allow_estimation_change)
 
 
 def _run(args) -> int:
@@ -34,8 +45,7 @@ def _run(args) -> int:
     if (not math.isfinite(args.seconds)
             or not 1 <= args.seconds <= (3600 if args.standby else 60)):
         raise ValueError("seconds must be between 1 and 60 (3600 with --standby)")
-    bundle = load_policy(checkpoint=args.checkpoint, bundle=args.bundle,
-                         legacy_controller=args.legacy_controller, template=args.template)
+    bundle = _load(args)
     if args.live and not args.standby:
         print("LIVE: the robot will move (clamp/check, move home, stream servo targets)", flush=True)
     runner.run(bundle, args.deploy, live=args.live, seconds=args.seconds, standby=args.standby,
@@ -47,15 +57,22 @@ def _export(args) -> int:
     if args.checkpoint:
         if args.template:
             raise ValueError("--template only applies to --legacy-controller")
-        bundle = export_checkpoint(args.checkpoint, args.out)
+        bundle = export_checkpoint(args.checkpoint, args.out, args.estimation_source, args.allow_estimation_change)
     elif args.bundle:
         raise ValueError("--bundle is already a cache; export needs --checkpoint or --legacy-controller")
     else:
         if not args.template:
             raise ValueError("--legacy-controller requires --template")
         bundle = export_legacy(args.legacy_controller, args.template, args.out)
-    print(json.dumps({"bundle": str(bundle.path), "layers": bundle.layers, "obs": bundle.describe_obs(),
-                      "history_order": bundle.history_order, "source": bundle.manifest["source"]}, indent=2))
+    report = {"bundle": str(bundle.path), "format": bundle.format, "layers": bundle.layers,
+              "obs": bundle.describe_obs(), "history_order": bundle.history_order,
+              "source": bundle.manifest["source"]}
+    if bundle.estimator is not None:
+        report["estimator"] = {"estimation": str(bundle.estimation_dir),
+                               "files": bundle.estimator["code"]["files"],
+                               "modified_after_training_start":
+                                   bundle.estimator["code"].get("modified_after_training_start")}
+    print(json.dumps(report, indent=2))
     return 0
 
 
@@ -70,8 +87,7 @@ def _source_line(manifest: dict) -> str:
 
 
 def _check(args) -> int:
-    bundle = load_policy(checkpoint=args.checkpoint, bundle=args.bundle,
-                         legacy_controller=args.legacy_controller, template=args.template)
+    bundle = _load(args)
     deploy = DeployConfig.load(args.deploy)
     geometry = load_geometry(deploy, bundle.joint_count)
     angle = view_angle_deg(geometry.T_camera_blade)
@@ -85,10 +101,32 @@ def _check(args) -> int:
     print(f"action: step_rad={bundle.action['step_rad']} ema={bundle.action['ema']} "
           f"max_offset_rad={bundle.action['max_offset_rad']}")
     print(f"home_rad: {np.round(bundle.home_rad, 6).tolist()}  shift: {np.round(geometry.home_shift, 6).tolist()}")
-    print(f"observation: blade_radius_m={bundle.observation['blade_radius_m']} "
-          f"ball_radius_m={bundle.observation['ball_radius_m']} fd_alpha={bundle.observation['fd_alpha']} "
-          f"action_history={bundle.observation['action_history']} "
-          f"integral_tau_s={bundle.observation['integral_tau_s']}")
+    if bundle.estimator is None:
+        print(f"observation: blade_radius_m={bundle.observation['blade_radius_m']} "
+              f"ball_radius_m={bundle.observation['ball_radius_m']} fd_alpha={bundle.observation['fd_alpha']} "
+              f"action_history={bundle.observation['action_history']} "
+              f"integral_tau_s={bundle.observation['integral_tau_s']}")
+    else:
+        print("observation: " + " ".join(f"{key}={value}" for key, value in bundle.observation.items()))
+        spec = bundle.estimator
+        print(f"estimator: {spec['entity']} process={spec['process']} frame={spec['frame']} "
+              f"measurement_height={spec['measurement_height']} estimate_history={spec['estimate_history']} "
+              f"code={bundle.estimation_dir} (sha256 verified)")
+        print(f"estimator ekf: {json.dumps(spec['ekf'], sort_keys=True)}")
+        print(f"estimator noise: {json.dumps(spec['noise'] or spec['measurement'], sort_keys=True)}")
+        if spec["code"].get("modified_after_training_start"):
+            print(f"WARNING: estimation files changed after the run started: "
+                  f"{spec['code']['modified_after_training_start']}")
+        print(f"deploy estimator: max_blind_s={deploy.estimator.max_blind_s} "
+              f"max_image_age_s={deploy.estimator.max_image_age_s} "
+              f"fallback_image_age_s={deploy.estimator.fallback_image_age_s}")
+        if geometry.T_control_blade is None:
+            print("error: the calibration has no tcp_camera; the estimator needs the blade pose", file=sys.stderr)
+            return 2
+        from .estimator import build_estimator
+
+        build_estimator(spec, bundle.estimation_dir)
+        print("estimator: built (torch CPU, one row)")
     print(f"deploy: {deploy.path}  camera: {deploy.camera}  calibration: {deploy.calibration}"
           + (f"  mount: {deploy.mount}" if deploy.mount else "  (T_tcp_blade)"))
     print("T_camera_blade:\n" + "\n".join("  " + " ".join(f"{v:+.6f}" for v in row)
@@ -145,7 +183,9 @@ def main(argv=None) -> int:
     run_parser.add_argument("--url", default=None, help="station URL (overrides the deploy config)")
     run_parser.set_defaults(func=_run)
 
-    export_parser = sub.add_parser("export", help="write a policy.json + actor.npz bundle cache")
+    export_parser = sub.add_parser("export", help="write a policy.json + actor.npz bundle cache (estimator "
+                                   "policies: the full deploy bundle with estimator.json, estimation/, snapshot/, "
+                                   "checkpoint/)")
     _add_source_arguments(export_parser)
     export_parser.add_argument("out", help="bundle output directory")
     export_parser.set_defaults(func=_export)

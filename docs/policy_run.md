@@ -3,7 +3,9 @@
 `rtk policy` runs a trained joint-delta policy on a real arm through the robot station. The primary
 source is the **RLinf training checkpoint itself**: deployment reads the checkpoint's weights and the
 run's frozen training snapshot; there is nothing to convert or export. Inference is pure NumPy (torch
-is only needed to read the checkpoint, not to drive the robot).
+is only needed to read the checkpoint, not to drive the robot). Policies that read the shared ball
+estimator (EKF) are the exception: they run the training estimator with torch on the CPU and are
+deployed as an exported bundle, see [Ball-estimator (EKF) policies](#ball-estimator-ekf-policies).
 
 ## Sources
 
@@ -69,6 +71,60 @@ for legacy so101-piper controllers (`--legacy-controller ... --template ...`). A
 (`policy.json` + `actor.npz`, tanh MLP weights `W0,b0,...` shaped like torch `Linear` `(out, in)`) is
 only the optional cache written by `rtk policy export`, or a saved legacy controller.
 
+## Ball-estimator (EKF) policies
+
+A snapshot whose `features()` reads the shared estimator (`policy.py` `ESTIMATE_HISTORY`; `flat(position,
+velocity, std, age, joints, joint_velocity, policy.output, integral)` with `position`/`velocity`/`std`/`age`
+from `ball.estimated_on_blade`/`estimated_velocity_blade`/`estimated_std`/`estimated_age`, e.g.
+rlinf `projects/my_scene_ur5_joint0_ekf`) derives format `joint_delta_ekf_v1`. Each `features()` statement
+and `leaky_integral()` is compared with the implemented one (`ast`); anything else is refused.
+
+```bash
+# on the training machine (needs torch + PyYAML): one directory with everything the robot needs
+rtk policy export --checkpoint <run>/<experiment>/checkpoints/global_step_N bundles/ur5j0ekf_N
+```
+
+| bundle file | content |
+|---|---|
+| `policy.json`, `actor.npz` | manifest (`format: joint_delta_ekf_v1`, 39 inputs for the UR5) and the actor weights (`model.net.*` unchanged) |
+| `estimator.json` | `scene.yaml` `estimators.ball` (process, measurement height, noise covariance, EKF settings), `estimate_history`, `decision_dt_s`, and `code.files`: sha256 of every `estimation/*.py` |
+| `estimation/` | copy of the training workspace's `shared/estimation` (torch only); the single implementation, loaded from here and refused when a hash differs |
+| `snapshot/`, `checkpoint/full_weights.pt`, `full_weights.sha256`, `SOURCE.txt` | the frozen run snapshot, the checkpoint and its provenance |
+
+The RLinf snapshot does not freeze `shared/estimation`, so export refuses estimation files modified after
+the run started (`snapshot/manifest.json` `created_at`) unless `--allow-estimation-change`;
+`--estimation-source DIR` overrides the workspace lookup. `--checkpoint` works the same way without
+exporting (on a machine with the training workspace).
+
+The robot side (`policy/estimator.py`, `EkfJointDeltaController`) builds the estimator with the
+bundle package's own `ball_estimator_from_scene` (one row, torch CPU float32): the same
+`BallEstimatorConfig` as training's `EstimatorRuntime` (`noise` sets R; no measurement generator). Per tick:
+
+- contact plane = modelled blade pose `T_world_control @ tcp_camera @ T_camera_blade` (station encoders
+  and the deploy mount; the station world frame must have +z up, the EKF's gravity is world -z);
+- a new detection (`on_blade_m`, already in that blade frame) is fused at its capture time
+  `now - image_age`, where `image_age = runner clock - frame t` (same host clock as the station);
+  outside `0..estimator.max_image_age_s` it uses `estimator.fallback_image_age_s`. The estimator advances
+  by the measured tick interval and predicts to now;
+- the features use the same torch operations as training: newest estimated (u, w) / blade radius, EKF
+  velocity / 0.5, std (u, w) / 5 mm, min(age, 0.5) / 0.1, joints, joint velocity (smoothed encoder
+  differences, as for the other format), the 3-action history, and the leaky integral over the
+  estimated-position window since the track start;
+- the policy is withheld (`blocked`) until the track is initialised and visible and while the last
+  accepted detection is older than `estimator.max_blind_s` (default 0.1 s); shorter detector dropouts
+  are bridged by the prediction. Records carry `ekf` (estimate, std, age, fused/accepted/rejected) and
+  `measurement_age_s`.
+
+In training the reading is taken at the decision, so the age input is ~0 except after rejected glitches;
+the real image age (~20-40 ms) makes it ~0.2-0.4. Watch `ekf.age_s` in `run.jsonl` during the shadow
+run. Bundles without `estimator.json` run the original `JointDeltaController` unchanged.
+
+Tests: `tests/test_policy_ekf.py` (needs the rlinf workspace, else skipped) exports a randomly
+initialised actor of the project's architecture and feeds one synthetic measurement/joint sequence
+through the training path (`EstimatorRuntime`, `HistoryWindow`, `features()`, `Policy`,
+`decode_action`, the framework EMA) and through `EkfJointDeltaController`: features, network outputs
+and targets agree within 2e-6 (float32 rounding of the training side's world-frame round trip).
+
 ## Deploy config
 
 `configs/policy/piper_pingpong.json` and `configs/policy/ur5e_pingpong.json`. Relative paths resolve
@@ -93,6 +149,7 @@ against the robot_toolkit repo root; absolute paths are allowed.
 | `max_view_angle_deg` | refuse to start when the blade is more edge-on than this (default 80; the working Piper mount is ~74) |
 | `output_root` | run outputs go to `<output_root>/<timestamp>_<live|dryrun>/` |
 | `wait_ball_s`, `notes` | ball wait before engaging; free-form notes |
+| `estimator` | EKF bundles only: `max_blind_s` (0.1), `max_image_age_s` (0.3), `fallback_image_age_s` (1/30) |
 
 ## Run and check
 
@@ -156,3 +213,51 @@ return raw driver frames; `policy.runner` falls back to `capture` without the kw
 frame to the calibration's pinhole K with its distortion coefficients, so the detector and mount check
 stay consistent with the hand-eye calibration. UR servo is fast (`servoJ`), so `target_lpf_s` is 0 and
 the gripper is only watched (`mode: watch`).
+
+## UR5: running an EKF bundle (my_scene_ur5_joint0_ekf)
+
+On the **training machine**, once a checkpoint exists (the run writes one every 50 epochs):
+
+```bash
+cd /home/jz/ws/robot_toolkit
+RUN=$(ls -d /home/jz/ws/rlinf-workspace/outputs/my_scene_ur5_joint0_ekf/runs/*ur5j0ekf* | tail -1)
+N=550   # pick the checkpoint (compare the eval table in the project README first)
+PYTHONPATH=/home/jz/ws /home/jz/ws/RealSense-Stereo-Trial/.venv-linux/bin/python -m robot_toolkit.policy export \
+  --checkpoint $RUN/my_scene_ur5_joint0_ekf/checkpoints/global_step_$N \
+  /home/jz/ws/StrangeLoop/data/real-robot/pingpong/policies/ur5j0ekf_$N
+```
+
+Copy the bundle directory to the UR5 PC (`scp -r .../policies/ur5j0ekf_$N ur5pc:~/policies/`). It is
+self-contained; the UR5 PC needs no rlinf workspace.
+
+On the **UR5 PC** (station running locally on 127.0.0.1:8770; the token only via `ROBOT_STATION_TOKEN`
+/ `UR5_TOKEN` or `~/.config/robot_toolkit/station.token`, never in a config file):
+
+```bash
+cd robot_toolkit && git pull
+python -c "import torch" || pip install torch --index-url https://download.pytorch.org/whl/cpu   # once
+B=~/policies/ur5j0ekf_550
+
+# 1. offline: spec, estimator (hash check + build), mount geometry; with a wrist frame for the detector
+rtk policy check --bundle $B --deploy ur5e_pingpong [--image wrist.png]
+# 2. read-only dry run (no motion): put the ball on the paddle and move it by hand
+rtk policy run --bundle $B --deploy ur5e_pingpong --seconds 20
+# 3. shadow: dry run in standby (no motion) for a whole session; inspect run.jsonl
+rtk policy run --bundle $B --deploy ur5e_pingpong --standby --seconds 120
+# 4. live (MOVES THE ROBOT; user at the e-stop)
+rtk policy run --bundle $B --deploy ur5e_pingpong --live --standby --seconds 300
+```
+
+What to check before going live (in `check` output and the dry/shadow run's `summary.json`/`run.jsonl`):
+
+- `check`: `format: joint_delta_ekf_v1`, `layers=[39, 256, 256, 6]`, `estimator: ... (sha256 verified)`
+  and `estimator: built`, `view angle ... ok`, `shift` = the deploy `home_shift_rad`;
+- dry run: `ball_seen_ticks` > 0; records have `ekf.fused`/`accepted` true while the ball is seen,
+  `ekf.on_blade_m` follows the raw `ball.on_blade_m` within a few mm, `ekf.std_blade_m` (u, w) ≲ 5 mm,
+  `measurement_age_s` ≈ the runner's `image_age_s` (20-40 ms; constant `fallback_image_age_s` means the
+  frame clock is not the runner's clock) and `estimator_dt_fallback` absent;
+- `would_command` stays within HOME ± 0.35 rad and `max_step_rad_p95` is small; `tick_ms_p95` well under
+  33 ms (the EKF adds ~1-3 ms on a CPU);
+- the paddle is level at HOME (see the UR5 notes above: the mount and `home_shift_rad`).
+
+Swapping weights later is only a new export plus `--bundle <new dir>`; the deploy config is unchanged.

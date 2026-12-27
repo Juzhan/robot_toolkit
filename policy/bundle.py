@@ -4,6 +4,11 @@ Pure NumPy inference so a lightweight machine can run a trained joint-delta poli
 The manifest describes the observation layout the network was trained on. A bundle directory is
 either the optional cache written by ``rtk policy export`` on a machine without torch, or a legacy
 so101-format export; the primary source is the training checkpoint itself (see ``policy.source``).
+
+Two observation formats exist: ``joint_delta_v1`` (ball position + finite-difference velocity) and
+``joint_delta_ekf_v1`` (the shared ball EKF's position, velocity, standard deviation and age). An EKF
+bundle also holds ``estimator.json`` (the training scene's estimator settings) and ``estimation/``
+(the training estimator source, hash-checked); see ``policy.estimator``.
 """
 
 from __future__ import annotations
@@ -16,6 +21,9 @@ from typing import Iterable
 import numpy as np
 
 FORMAT = "joint_delta_v1"
+FORMAT_EKF = "joint_delta_ekf_v1"
+FORMATS = (FORMAT, FORMAT_EKF)
+ESTIMATOR_FILE = "estimator.json"
 HISTORY_ORDERS = ("oldest_first", "newest_first")
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -25,6 +33,10 @@ TEMPLATE_KEYS = ("format", "robot", "joint_count", "home_rad", "decision_dt_s", 
                  "observation", "action")
 OBSERVATION_KEYS = ("blade_radius_m", "ball_radius_m", "velocity_scale", "fd_alpha", "joint_scale",
                     "joint_velocity_scale", "joint_velocity_smoothing", "action_history", "integral_tau_s")
+# EKF layout: no FdVel (fd_alpha); the estimator's std/age inputs and the estimated-position history.
+OBSERVATION_KEYS_EKF = ("blade_radius_m", "ball_radius_m", "velocity_scale", "std_scale_m", "age_scale_s",
+                        "age_max_s", "joint_scale", "joint_velocity_scale", "joint_velocity_smoothing",
+                        "action_history", "integral_tau_s", "estimate_history")
 ACTION_KEYS = ("step_rad", "ema", "max_offset_rad")
 NETWORK_KEYS = ("activation", "layers")
 
@@ -66,12 +78,16 @@ def _integer(value, where: str) -> int:
     return int(value)
 
 
+def is_ekf(manifest: dict) -> bool:
+    return manifest.get("format") == FORMAT_EKF
+
+
 def observation_dim(manifest: dict) -> int:
-    """Length of the observation vector implied by ``joint_count`` and ``observation``."""
+    """Length of the observation vector implied by ``format``, ``joint_count`` and ``observation``."""
     n = manifest["joint_count"]
     obs = manifest["observation"]
     history = obs["action_history"]
-    dim = 4 + 2 * n + history * n
+    dim = (7 if is_ekf(manifest) else 4) + 2 * n + history * n
     if float(obs["integral_tau_s"]) > 0:
         dim += 2
     return dim
@@ -81,8 +97,12 @@ def observation_layout(manifest: dict) -> list[tuple[str, int]]:
     """Ordered ``(name, size)`` blocks of the observation vector."""
     n = manifest["joint_count"]
     obs = manifest["observation"]
-    blocks = [("ball_position/ball_radius", 2), ("ball_velocity/velocity_scale", 2),
-              ("(q-shift-home)/joint_scale", n), ("qd*joint_velocity_scale", n),
+    if is_ekf(manifest):
+        blocks = [("ekf_on_blade[uw]/blade_radius", 2), ("ekf_velocity_blade[uw]/velocity_scale", 2),
+                  ("ekf_std[uw]/std_scale", 2), ("min(ekf_age,age_max)/age_scale", 1)]
+    else:
+        blocks = [("ball_position/ball_radius", 2), ("ball_velocity/velocity_scale", 2)]
+    blocks += [("(q-shift-home)/joint_scale", n), ("qd*joint_velocity_scale", n),
               (f"action_history[{manifest['history_order'].replace('_', ' ')}]x{obs['action_history']}",
                obs["action_history"] * n)]
     if float(obs["integral_tau_s"]) > 0:
@@ -99,8 +119,9 @@ def validate_manifest(manifest, *, require_network: bool = True, require_source:
         required = [key for key in required if key != "source"]
         optional = [key for key in optional if key != "source"]
     _require_keys(manifest, required, "manifest", optional=optional)
-    if manifest["format"] != FORMAT:
-        raise ManifestError(f"manifest.format must be {FORMAT!r}, got {manifest['format']!r}")
+    if manifest["format"] not in FORMATS:
+        raise ManifestError(f"manifest.format must be one of {list(FORMATS)}, got {manifest['format']!r}")
+    ekf = is_ekf(manifest)
     if not isinstance(manifest["robot"], str) or not manifest["robot"]:
         raise ManifestError("manifest.robot must be a non-empty string")
     n = _integer(manifest["joint_count"], "manifest.joint_count")
@@ -119,11 +140,17 @@ def validate_manifest(manifest, *, require_network: bool = True, require_source:
                             f"got {manifest['history_order']!r}")
 
     obs = _require_mapping(manifest["observation"], "manifest.observation")
-    _require_keys(obs, OBSERVATION_KEYS, "manifest.observation")
-    for key in ("blade_radius_m", "ball_radius_m", "velocity_scale", "joint_scale", "joint_velocity_scale"):
+    _require_keys(obs, OBSERVATION_KEYS_EKF if ekf else OBSERVATION_KEYS, "manifest.observation")
+    positive = ["blade_radius_m", "ball_radius_m", "velocity_scale", "joint_scale", "joint_velocity_scale"]
+    if ekf:
+        positive += ["std_scale_m", "age_scale_s", "age_max_s"]
+        estimate_history = _integer(obs["estimate_history"], "manifest.observation.estimate_history")
+        if estimate_history < 1:
+            raise ManifestError(f"manifest.observation.estimate_history must be >= 1, got {estimate_history}")
+    for key in positive:
         if _number(obs[key], f"manifest.observation.{key}") <= 0:
             raise ManifestError(f"manifest.observation.{key} must be > 0, got {obs[key]!r}")
-    for key in ("fd_alpha", "joint_velocity_smoothing"):
+    for key in (("joint_velocity_smoothing",) if ekf else ("fd_alpha", "joint_velocity_smoothing")):
         value = _number(obs[key], f"manifest.observation.{key}")
         if not 0.0 <= value <= 1.0:
             raise ManifestError(f"manifest.observation.{key} must be in [0, 1], got {value}")
@@ -157,7 +184,7 @@ def validate_manifest(manifest, *, require_network: bool = True, require_source:
         layers = [_integer(width, f"manifest.network.layers[{index}]") for index, width in enumerate(layers)]
         if any(width < 1 for width in layers):
             raise ManifestError(f"manifest.network.layers widths must be >= 1, got {layers}")
-        expected_dim = observation_dim({"joint_count": n, "observation": obs})
+        expected_dim = observation_dim({"format": manifest["format"], "joint_count": n, "observation": obs})
         if layers[0] != expected_dim:
             raise ManifestError(f"manifest.network.layers[0] is {layers[0]} but the observation layout has "
                                 f"{expected_dim} values; change observation.action_history/integral_tau_s to match")
@@ -202,10 +229,18 @@ def resolve_repo_path(value: str | Path) -> Path:
 class PolicyBundle:
     """A loaded bundle: validated manifest plus NumPy weights ``W{i}, b{i}`` (shapes like torch Linear)."""
 
-    def __init__(self, manifest: dict, weights: list[tuple[np.ndarray, np.ndarray]], path: Path | None = None):
+    def __init__(self, manifest: dict, weights: list[tuple[np.ndarray, np.ndarray]], path: Path | None = None,
+                 estimator: dict | None = None, estimation_dir: Path | None = None):
         self.manifest = manifest
         self.weights = weights
         self.path = path
+        # EKF policies: the validated estimator.json content and the directory of the training estimator source.
+        self.estimator = estimator
+        self.estimation_dir = estimation_dir
+        if is_ekf(manifest) != (estimator is not None):
+            raise ManifestError(f"format {manifest['format']!r} "
+                                + ("needs an estimator spec (estimator.json)" if is_ekf(manifest)
+                                   else "does not read an estimator, but an estimator spec was given"))
 
     @property
     def format(self) -> str:
@@ -289,6 +324,19 @@ class PolicyBundle:
         validate_manifest(manifest)
         layers = manifest["network"]["layers"]
         count = len(layers) - 1
+        estimator = estimation_dir = None
+        estimator_path = directory / ESTIMATOR_FILE
+        if estimator_path.is_file():
+            from .estimator import load_estimator_spec, verify_code
+
+            estimator = load_estimator_spec(estimator_path)
+            estimation_dir = directory / estimator["code"]["directory"]
+            verify_code(estimation_dir, estimator["code"]["files"])
+        if is_ekf(manifest) and estimator is None:
+            raise ManifestError(f"bundle {directory} has format {FORMAT_EKF!r} but no {ESTIMATOR_FILE}")
+        if estimator is not None and not is_ekf(manifest):
+            raise ManifestError(f"bundle {directory} has {ESTIMATOR_FILE} but format {manifest['format']!r}; "
+                                f"an estimator bundle must use {FORMAT_EKF!r}")
         with np.load(weights_path, allow_pickle=False) as data:
             expected = {f"W{i}" for i in range(count)} | {f"b{i}" for i in range(count)}
             present = set(data.files)
@@ -311,11 +359,11 @@ class PolicyBundle:
                 if not (np.isfinite(weight).all() and np.isfinite(bias).all()):
                     raise ManifestError(f"{weights_path}: W{index}/b{index} contain non-finite values")
                 weights.append((weight, bias))
-        return cls(manifest, weights, directory)
+        return cls(manifest, weights, directory, estimator, estimation_dir)
 
     @classmethod
     def save(cls, directory: str | Path, manifest: dict,
-             weights: list[tuple[np.ndarray, np.ndarray]]) -> "PolicyBundle":
+             weights: list[tuple[np.ndarray, np.ndarray]], estimator: dict | None = None) -> "PolicyBundle":
         directory = Path(directory)
         validate_manifest(manifest)
         layers = manifest["network"]["layers"]
@@ -334,4 +382,8 @@ class PolicyBundle:
         directory.mkdir(parents=True, exist_ok=True)
         (directory / "policy.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         np.savez(directory / "actor.npz", **arrays)
-        return cls(manifest, list(weights), directory)
+        estimation_dir = None
+        if estimator is not None:
+            (directory / ESTIMATOR_FILE).write_text(json.dumps(estimator, indent=2) + "\n", encoding="utf-8")
+            estimation_dir = directory / estimator["code"]["directory"]
+        return cls(manifest, list(weights), directory, estimator, estimation_dir)

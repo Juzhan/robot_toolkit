@@ -4,6 +4,10 @@ Dry run (default) reads the station only and never sends motion; ``live=True`` c
 gripper, moves to the bundle HOME, checks the paddle mount and streams one joint target per tick
 through the station's servo session. Stops on the time limit, ball loss, gripper drift, a station
 fault, refused targets, Ctrl-C or SIGTERM.
+
+A ball-estimator bundle (``estimator.json``) runs ``EkfJointDeltaController``: each new detection is
+fused at its capture time (``now - image age``) with the blade pose from ``T_world_control`` and the
+deploy mount; bundles without an estimator use ``JointDeltaController`` unchanged.
 """
 
 from __future__ import annotations
@@ -74,6 +78,15 @@ class ServoConfig:
 
 
 @dataclass
+class EstimatorDeployConfig:
+    """Robot-side settings of a ball-estimator bundle (``deploy.estimator``)."""
+
+    max_blind_s: float = 0.1             # act on the prediction only this long after the last accepted detection
+    max_image_age_s: float = 0.3         # a larger (or negative) runner-clock image age means another clock
+    fallback_image_age_s: float = 1.0 / 30.0  # image age used then
+
+
+@dataclass
 class DeployConfig:
     station_url: str = "http://127.0.0.1:8770"
     camera: str = "wrist_camera"
@@ -99,6 +112,7 @@ class DeployConfig:
     output_root: Path = Path("outputs/policy_runs")
     max_view_angle_deg: float = 80.0
     wait_ball_s: float = 15.0
+    estimator: EstimatorDeployConfig = field(default_factory=EstimatorDeployConfig)
     notes: str | None = None
     path: Path | None = None
 
@@ -109,7 +123,7 @@ class DeployConfig:
         known = {"station_url", "camera", "calibration", "mount", "T_tcp_blade", "home_shift_rad", "ball", "gripper",
                  "mount_check", "servo", "target_lpf_s", "max_home_move_rad", "home_speed_rad_s",
                  "arm_frames", "max_lost_s", "short_dropout_ticks", "limit_spare_rad", "max_refused",
-                 "output_root", "max_view_angle_deg", "wait_ball_s", "notes"}
+                 "output_root", "max_view_angle_deg", "wait_ball_s", "estimator", "notes"}
         extra = sorted(set(data) - known)
         if extra:
             raise DeployError(f"deploy config: unknown keys {extra}")
@@ -156,6 +170,18 @@ class DeployConfig:
             max_speed_rad_s=_number(servo_raw, "max_speed_rad_s", "deploy.servo", 3.0),
             hold_timeout_s=_number(servo_raw, "hold_timeout_s", "deploy.servo", 0.15),
         )
+        estimator_raw = data.get("estimator") or {}
+        if not isinstance(estimator_raw, dict) or set(estimator_raw) - {"max_blind_s", "max_image_age_s",
+                                                                        "fallback_image_age_s"}:
+            raise DeployError("deploy.estimator must be an object with max_blind_s, max_image_age_s, "
+                              "fallback_image_age_s")
+        estimator = EstimatorDeployConfig(
+            max_blind_s=_number(estimator_raw, "max_blind_s", "deploy.estimator", 0.1),
+            max_image_age_s=_number(estimator_raw, "max_image_age_s", "deploy.estimator", 0.3),
+            fallback_image_age_s=_number(estimator_raw, "fallback_image_age_s", "deploy.estimator", 1.0 / 30.0),
+        )
+        if estimator.max_blind_s < 0 or estimator.max_image_age_s <= 0 or estimator.fallback_image_age_s < 0:
+            raise DeployError("deploy.estimator values must be >= 0 (max_image_age_s > 0)")
         calibration = resolve_repo_path(str(_require(data, "calibration", "deploy")))
         mount = None if data.get("mount") is None else resolve_repo_path(str(data["mount"]))
         tcp_blade = None
@@ -204,6 +230,7 @@ class DeployConfig:
             output_root=resolve_repo_path(str(data.get("output_root", "outputs/policy_runs"))),
             max_view_angle_deg=_number(data, "max_view_angle_deg", "deploy", 80.0),
             wait_ball_s=_number(data, "wait_ball_s", "deploy", 15.0),
+            estimator=estimator,
             notes=data.get("notes"),
             path=path,
         )
@@ -229,6 +256,12 @@ class Geometry:
     K: np.ndarray
     shape: tuple[int, int]
     distortion: np.ndarray = field(default_factory=lambda: np.zeros(5))
+    T_control_camera: np.ndarray | None = None   # calibration tcp_camera (control site -> camera)
+
+    @property
+    def T_control_blade(self) -> np.ndarray | None:
+        """Blade pose in the station's control frame (``tcp_camera @ T_camera_blade``)."""
+        return None if self.T_control_camera is None else self.T_control_camera @ self.T_camera_blade
 
 
 def load_geometry(deploy: DeployConfig, joint_count: int) -> Geometry:
@@ -241,6 +274,7 @@ def load_geometry(deploy: DeployConfig, joint_count: int) -> Geometry:
     K = np.asarray(camera["intrinsics"], float)
     shape = (int(camera.get("height", 480)), int(camera.get("width", 640)))
     distortion = np.asarray(camera.get("distortion", [0.0] * 5), float)
+    tcp_camera = None if camera.get("tcp_camera") is None else np.asarray(camera["tcp_camera"], float)
     if deploy.mount is not None:
         mount = json.loads(deploy.mount.read_text(encoding="utf-8"))
         T = np.asarray(mount["T_camera_blade"], float)
@@ -248,10 +282,9 @@ def load_geometry(deploy: DeployConfig, joint_count: int) -> Geometry:
         face = str(mount.get("face", "red"))
         iou_ref = mount.get("mount_iou_ref")
     else:
-        tcp_camera = camera.get("tcp_camera")
         if tcp_camera is None:
             raise DeployError(f"{deploy.calibration}: camera {deploy.camera!r} has no tcp_camera")
-        T = np.linalg.inv(np.asarray(tcp_camera, float)) @ deploy.T_tcp_blade
+        T = np.linalg.inv(tcp_camera) @ deploy.T_tcp_blade
         shift = (np.zeros(joint_count) if deploy.home_shift_rad is None
                  else np.asarray(deploy.home_shift_rad, float))
         face = "red"
@@ -260,7 +293,21 @@ def load_geometry(deploy: DeployConfig, joint_count: int) -> Geometry:
         raise DeployError("T_camera_blade must be a finite 4x4 matrix")
     if shift.shape != (joint_count,):
         raise DeployError(f"home_shift_rad must have {joint_count} values, got shape {shift.shape}")
-    return Geometry(T, shift, face, iou_ref, K, shape, distortion)
+    return Geometry(T, shift, face, iou_ref, K, shape, distortion, tcp_camera)
+
+
+def make_controller(bundle: PolicyBundle, deploy: DeployConfig, geometry: Geometry, lower, upper):
+    """``EkfJointDeltaController`` for a bundle with an estimator, else ``JointDeltaController``."""
+    if bundle.estimator is None:
+        return JointDeltaController(bundle, lower, upper, geometry.home_shift)
+    from .estimator import EkfJointDeltaController
+
+    if geometry.T_control_blade is None:
+        raise DeployError(f"{deploy.calibration}: camera {deploy.camera!r} has no tcp_camera, needed for the "
+                          "estimator's blade pose (T_world_control @ tcp_camera @ T_camera_blade)")
+    return EkfJointDeltaController(bundle, lower, upper, geometry.home_shift,
+                                   T_control_blade=geometry.T_control_blade,
+                                   max_blind_s=deploy.estimator.max_blind_s)
 
 
 def mount_check_threshold(deploy: DeployConfig, geometry: Geometry) -> tuple[str, float] | None:
@@ -419,6 +466,11 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
                "T_camera_blade": geometry.T_camera_blade.tolist(), "view_angle_deg": angle,
                "home_shift_rad": geometry.home_shift.tolist(), "home_rad": home.tolist(),
                "target_lpf_s": deploy.target_lpf_s}
+    if bundle.estimator is not None:
+        summary["estimator"] = {"spec": bundle.estimator, "estimation_dir": str(bundle.estimation_dir),
+                                "max_blind_s": deploy.estimator.max_blind_s,
+                                "max_image_age_s": deploy.estimator.max_image_age_s,
+                                "fallback_image_age_s": deploy.estimator.fallback_image_age_s}
     records: list[dict] = []
 
     def session(client) -> None:
@@ -441,7 +493,8 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
             print("WARNING: " + message + " (read-only dry run widens the target clip to HOME)", flush=True)
             lower = np.minimum(lower, home) - deploy.limit_spare_rad
             upper = np.maximum(upper, home) + deploy.limit_spare_rad
-        controller = JointDeltaController(bundle, lower, upper, geometry.home_shift)
+        controller = make_controller(bundle, deploy, geometry, lower, upper)
+        estimating = bundle.estimator is not None
         safe_lower = lower + deploy.limit_spare_rad
         safe_upper = upper - deploy.limit_spare_rad
         rgb, frame_t, K = wrist_frame(client, deploy.camera, geometry)
@@ -556,7 +609,14 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
                     summary["stop_reason"] = f"gripper_width_changed {width_now:.4f}"
                     break
                 detection = detector.detect(rgb)
-                record = controller.step(state, frame_t, detection)
+                if estimating:
+                    now = clock()
+                    age = now - frame_t
+                    if not 0.0 <= age <= deploy.estimator.max_image_age_s:
+                        age = deploy.estimator.fallback_image_age_s
+                    record = controller.step(state, frame_t, detection, now=now, image_age_s=age)
+                else:
+                    record = controller.step(state, frame_t, detection)
                 record["observe_ms"] = (observed - began) * 1000
                 record["compute_ms"] = (time.perf_counter() - observed) * 1000
                 record.update({"t_s": clock() - (engaged or started), "image_age_s": clock() - frame_t,
@@ -641,7 +701,7 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
                 record["tick_ms"] = (time.perf_counter() - began) * 1000
                 records.append(record)
                 if tick % 33 == 1:
-                    u, w, _ = record["ball"]["on_blade_m"]
+                    u, w, _ = (record["ekf"] if "ekf" in record else record["ball"])["on_blade_m"]
                     print(f"{record['t_s']:5.2f}s ball u={u:+.3f} w={w:+.3f} "
                           f"offset={np.round(target - home, 3).tolist()}", flush=True)
         except KeyboardInterrupt as stop:

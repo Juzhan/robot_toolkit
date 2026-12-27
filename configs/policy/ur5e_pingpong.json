@@ -71,5 +71,10 @@
   "max_refused": 3,
   "max_view_angle_deg": 80,
   "output_root": "outputs/policy_runs",
+  "estimator": {
+    "max_blind_s": 0.1,
+    "max_image_age_s": 0.3,
+    "fallback_image_age_s": 0.0333
+  },
   "notes": "Measured 2026-12-25 from live wrist RGB-D frames (examples/ur5_pingpong_fit_mount.py; it replaced the sim-mount value [[0,0,-1,-0.007],[0,1,0,0],[1,0,0,0.115],[0,0,0,1]]): T_tcp_blade is relative to the station's control site (Robotiq 2F-85 pinch centre; tcp_camera = T_control_camera), blade face normal toward the wrist camera (~-tool y), handle axis along tool z; 8-frame view angle 78.3 deg (frames 78.1-79.4, max_view_angle_deg 80 has only ~1.7 deg margin), mount IoU 0.97, red-face radius 0.078 m vs BLADE_RADIUS 0.075 (paddle mesh 0.0766). The face centre along the handle was refined ~9 mm by the external camera's dense depth on the same face (eye-to-hand, read-only). This is the sim mount (blade normal -tool x) rolled ~92 deg about the tool axis: the physical paddle is clamped with the jaws across the handle along tool y. The rigid camera-blade geometry is pose-independent, but with this mount the paddle face is up only where tool y points down (the current pose); at the policy HOME joints (tool x down) the face normal would point +y, i.e. the paddle would be vertical. Re-mount the paddle / verify it is level at HOME before a live run. Wrist frames from stations older than the rectified-frame change are undistorted locally to the calibration K and captured without the depth kwarg. HOME (2026-12-25): home_shift_rad moves the bundle HOME to q=[0.7446,-1.4617,1.9991,-3.7053,-1.5893,-0.0412] (pendant pose then, levelled with the station control_pose FK and this T_tcp_blade: blade normal tilt 0.0 deg vs 1.26 deg at the raw pose); the j6 shift -1.612 rad is the measured ~92 deg paddle roll. The controller removes the shift from joint observations."
 }
