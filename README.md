@@ -230,6 +230,7 @@ robot.move_j(robot.state().q + 0.1, speed=0.5)
 | `rtk calib-show <文件>` | 查看标定结果 |
 | `rtk drag-envelope <任务> --yes` | 拖动机械臂记录安全工作范围 |
 | `rtk piper-check` / `rtk piper-scan` | Piper 只读自检 / CAN 总线扫描 |
+| `rtk policy run/check/export` | 策略部署：直接从 RLinf 训练 checkpoint 运行/检查关节策略（可选导出缓存），见 [docs/policy_run.md](docs/policy_run.md) |
 | `rtk --help` | 全部子命令 |
 
 **会让机械臂运动的命令都需要显式加 `--yes` 或 `--execute`**；第一次运行先用 `--dry-run` / `--mock`。

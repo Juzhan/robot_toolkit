@@ -1,0 +1,162 @@
+"""Joint-delta policy controller: pure logic (no I/O, no torch).
+
+Per tick the policy reads ``[ball position / blade_radius (2), filtered ball velocity (2),
+(q - shift - home) / joint_scale (n), smoothed qd * joint_velocity_scale (n),
+action history (H*n, in the manifest's ``history_order``: RLinf training stores oldest first,
+the legacy so101-piper format newest first), leaky integral (2)]`` and outputs a joint step. The action is
+clipped to [-1, 1], low-passed with the manifest EMA and added to the integrated target, which stays
+within ``HOME +/- max_offset_rad`` and the station's limits. Ball glitches are dropped by the
+constant-velocity gate, as missed frames (``filter_ball`` in "gate" mode).
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+from .bundle import PolicyBundle
+
+BALL_GATE_M = 0.02     # a detection this far from the constant-velocity prediction is a glitch
+BALL_GATE_FRAMES = 2   # ... dropped at most this many frames in a row
+TRACK_LENGTH = 6       # on-blade samples kept for the velocity filter
+
+
+class JointDeltaController:
+    """Stateful controller around a ``PolicyBundle``; feed ``step(state, frame_t, detection)`` per tick."""
+
+    def __init__(self, bundle: PolicyBundle, lower, upper, shift=None):
+        self.bundle = bundle
+        self.manifest = bundle.manifest
+        self.obs = bundle.observation
+        self.act = bundle.action
+        self.n = bundle.joint_count
+        self.home = bundle.home_rad
+        self.dt = bundle.decision_dt_s
+        self.blade_r = float(self.obs["blade_radius_m"])
+        self.velocity_scale = float(self.obs["velocity_scale"])
+        self.fd_alpha = float(self.obs["fd_alpha"])
+        self.joint_scale = float(self.obs["joint_scale"])
+        self.joint_velocity_scale = float(self.obs["joint_velocity_scale"])
+        self.qd_alpha = float(self.obs["joint_velocity_smoothing"])
+        self.history = int(self.obs["action_history"])
+        self.history_order = bundle.history_order
+        self.integral_tau = float(self.obs["integral_tau_s"])
+        self.step_rad = float(self.act["step_rad"])
+        self.action_ema = float(self.act["ema"])
+        self.max_offset = float(self.act["max_offset_rad"])
+        self.shift = np.zeros(self.n) if shift is None else np.asarray(shift, float)
+        if self.shift.shape != (self.n,):
+            raise ValueError(f"shift must have {self.n} values, got shape {self.shift.shape}")
+        self.lower = np.asarray(lower, float)
+        self.upper = np.asarray(upper, float)
+        for name, value in (("lower", self.lower), ("upper", self.upper)):
+            if value.shape != (self.n,):
+                raise ValueError(f"{name} must have {self.n} values, got shape {value.shape}")
+        if np.any(self.home < self.lower - self.shift) or np.any(self.home > self.upper - self.shift):
+            raise ValueError("HOME (+ shift) lies outside the station's joint limits")
+        self.reset()
+
+    def reset(self) -> None:
+        """Clear every filter, history and the integrated target (called when the ball is lost)."""
+        self.track: list[tuple[float, np.ndarray]] = []
+        self.last_frame_t = None
+        self.hist = np.zeros((self.history, self.n), np.float32)
+        self.filtered = np.zeros(self.n, np.float32)
+        self.integ = np.zeros(2)
+        self.fd_p: np.ndarray | None = None
+        self.fd_v = np.zeros(2)
+        self.qd = np.zeros(self.n)
+        self.q_prev = None
+        self.target: np.ndarray | None = None
+        self.ball_state = None
+        self.gated = 0
+
+    def disarm(self) -> None:
+        """Reset the action-dependent state while arming (the target restarts from the measured joints)."""
+        self.target = None
+        self.hist[:] = 0
+        self.filtered[:] = 0
+        self.integ[:] = 0
+
+    def filter_ball(self, frame_t: float, measured: np.ndarray):
+        """(position, gated) for a new detection.
+
+        A detection farther than ``BALL_GATE_M`` from the constant-velocity prediction is dropped (as
+        a missed frame), at most ``BALL_GATE_FRAMES`` in a row; then the filter restarts on it.
+        Accepted detections pass through unsmoothed ("gate" mode: the policy filters the velocity).
+        """
+        measured = np.asarray(measured, float)
+        if not self.track or self.ball_state is None:
+            self.ball_state = (frame_t, measured[:2].copy(), np.zeros(2))
+            self.gated = 0
+            return measured, False
+        t0, position, velocity = self.ball_state
+        dt = max(frame_t - t0, 1e-3)
+        predicted = position + velocity * dt
+        residual = measured[:2] - predicted
+        if np.linalg.norm(residual) > BALL_GATE_M and self.gated < BALL_GATE_FRAMES:
+            self.gated += 1
+            return measured, True
+        if self.gated >= BALL_GATE_FRAMES and np.linalg.norm(residual) > BALL_GATE_M:
+            self.ball_state = (frame_t, measured[:2].copy(), np.zeros(2))
+            self.gated = 0
+            self.track = []
+            return measured, False
+        self.gated = 0
+        position, velocity = measured[:2].copy(), (measured[:2] - position) / dt
+        self.ball_state = (frame_t, position, velocity)
+        return np.concatenate([position, measured[2:3]]), False
+
+    def step(self, state: dict, frame_t: float, detection: dict) -> dict:
+        """One control tick; returns the record (``would_command`` is None when blocked)."""
+        q = np.asarray(state["q"], float)
+        record = {"q": q.tolist(), "frame_t": frame_t, "ball": detection, "would_command": None}
+        t = float(state["t"])
+        if self.q_prev is not None and t > self.q_prev[0]:
+            self.qd = (1.0 - self.qd_alpha) * self.qd + self.qd_alpha * (q - self.q_prev[1]) / max(t - self.q_prev[0], 1e-3)
+        self.q_prev = (t, q)
+        if detection["status"] != "seen":
+            self.track, self.last_frame_t = [], None
+            record["blocked"] = "ball_" + detection["status"]
+            return record
+        if frame_t != self.last_frame_t:
+            self.last_frame_t = frame_t
+            position, gated = self.filter_ball(frame_t, np.asarray(detection["on_blade_m"], float))
+            record["ball_filtered_m"] = position.tolist()
+            if gated:
+                record["ball_gated"] = True
+            else:
+                self.track = (self.track + [(frame_t, position)])[-TRACK_LENGTH:]
+                p = position[:2] / self.blade_r
+                if self.fd_p is not None:
+                    self.fd_v = (1.0 - self.fd_alpha) * self.fd_v + self.fd_alpha * (p - self.fd_p) * (
+                        self.blade_r / self.dt / self.velocity_scale)
+                self.fd_p = p
+        if self.fd_p is None:
+            record["blocked"] = "ball_gated"
+            return record
+        if self.target is None:
+            self.target = q - self.shift
+        extra = []
+        if self.integral_tau > 0:
+            k = self.dt / self.integral_tau
+            self.integ = (1.0 - k) * self.integ + k * self.fd_p
+            extra = [self.integ]
+        history_block = self.hist[::-1].ravel() if self.history_order == "oldest_first" else self.hist.ravel()
+        obs = np.concatenate([self.fd_p, self.fd_v, (q - self.shift - self.home) / self.joint_scale,
+                              self.qd * self.joint_velocity_scale, history_block, *extra]).astype(np.float32)
+        raw = np.clip(self.bundle.forward(obs), -1.0, 1.0).astype(np.float32)
+        self.filtered = self.action_ema * raw + (1.0 - self.action_ema) * self.filtered
+        action = self.filtered.astype(np.float32)
+        target = self.target + action * self.step_rad
+        # Training's decode_action keeps the integrated target within HOME +/- max_offset_rad; the
+        # station limits still apply on top of that.
+        target = np.clip(target, self.home - self.max_offset, self.home + self.max_offset)
+        self.target = np.clip(target, self.lower - self.shift, self.upper - self.shift)
+        self.hist = np.roll(self.hist, 1, axis=0)
+        self.hist[0] = action
+        command = self.target + self.shift
+        if not np.isfinite(command).all():
+            raise ValueError("policy produced non-finite values")
+        record.update({"features": obs.tolist(), "action": action.tolist(), "would_command": command.tolist(),
+                       "max_step_rad": float(np.max(np.abs(command - q)))})
+        return record

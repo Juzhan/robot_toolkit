@@ -1,0 +1,33 @@
+{
+  "station_url": "http://127.0.0.1:8770",
+  "camera": "wrist_camera",
+  "calibration": "configs/calibration/piper_x_wrist_d435.json",
+  "mount": "/home/jz/ws/StrangeLoop/data/real-robot/pingpong/mount.json",
+  "ball": {
+    "hsv_lo": [10, 150, 110],
+    "hsv_hi": [32, 255, 255]
+  },
+  "gripper": {
+    "mode": "hold",
+    "force": 3.0,
+    "width_range": [0.015, 0.065],
+    "held_max_width": 0.0345,
+    "max_drift": 0.003
+  },
+  "mount_check": {},
+  "servo": {
+    "rate_hz": 100,
+    "max_speed_rad_s": 3.0,
+    "hold_timeout_s": 0.15
+  },
+  "target_lpf_s": 0.12,
+  "max_home_move_rad": 1.3,
+  "home_speed_rad_s": 0.8,
+  "arm_frames": 3,
+  "max_lost_s": 0.8,
+  "short_dropout_ticks": 2,
+  "limit_spare_rad": 0.02,
+  "max_refused": 3,
+  "max_view_angle_deg": 80,
+  "output_root": "outputs/policy_runs"
+}

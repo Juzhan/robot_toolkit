@@ -1,0 +1,31 @@
+{
+  "format": "joint_delta_v1",
+  "robot": "ur5e",
+  "joint_count": 6,
+  "home_rad": [
+    -0.017011,
+    -1.909317,
+    2.215592,
+    -3.447868,
+    -1.569394,
+    1.570796
+  ],
+  "decision_dt_s": 0.03333333333333333,
+  "history_order": "newest_first",
+  "observation": {
+    "blade_radius_m": 0.075,
+    "ball_radius_m": 0.02,
+    "velocity_scale": 0.5,
+    "fd_alpha": 0.5,
+    "joint_scale": 0.2,
+    "joint_velocity_scale": 0.1,
+    "joint_velocity_smoothing": 0.3,
+    "action_history": 3,
+    "integral_tau_s": 1.5
+  },
+  "action": {
+    "step_rad": 0.04,
+    "ema": 0.5,
+    "max_offset_rad": 0.35
+  }
+}

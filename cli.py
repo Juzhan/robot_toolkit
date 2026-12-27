@@ -1008,6 +1008,7 @@ def build_parser() -> argparse.ArgumentParser:
 _FORWARDED = {
     'task': ('robot_toolkit.tasks.cli', 'main'),
     'serve': ('robot_toolkit.agent.remote', 'serve'),
+    'policy': ('robot_toolkit.policy.cli', 'main'),
 }
 
 

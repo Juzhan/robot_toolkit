@@ -90,6 +90,7 @@ packages = [
     "robot_toolkit.runtime",
     "robot_toolkit.perception",
     "robot_toolkit.safety",
+    "robot_toolkit.policy",
 ]
 
 [tool.setuptools.package-data]
@@ -97,6 +98,7 @@ packages = [
 # so install editable from a clone: pip install -e ".[ur5]".
 robot_toolkit = ["configs/tasks/*.json", "configs/external_tools.json",
                  "configs/scene_tasks/*.json", "configs/scene_objects.json",
+                 "configs/policy/*.json", "configs/policy/templates/*.json",
                  "assets/audio/*.wav",
                  "agent/ui/*.html", "agent/ui/*.js", "agent/ui/*.css",
                  "third_party/joycon-robotics/joyconrobotics/*.py",

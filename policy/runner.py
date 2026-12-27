@@ -1,0 +1,687 @@
+"""Policy deployment runner: runs a joint-delta policy (checkpoint-derived spec) on the real arm.
+
+Dry run (default) reads the station only and never sends motion; ``live=True`` clamps/checks the
+gripper, moves to the bundle HOME, checks the paddle mount and streams one joint target per tick
+through the station's servo session. Stops on the time limit, ball loss, gripper drift, a station
+fault, refused targets, Ctrl-C or SIGTERM.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import signal
+import time
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from .ball import (DEFAULT_HSV_HI, DEFAULT_HSV_LO, WristBallDetector, skin_pixels, view_angle_deg)
+from .bundle import PolicyBundle, resolve_deploy, resolve_repo_path
+from .controller import JointDeltaController
+
+HAND_CLEAR_PX = 8000          # skin px in the whole wrist image: ~1.5k with no hand, ~60k with one
+MIN_FACE_COVERAGE = 0.85      # dark paddle face over the trained blade disc (aligned mount: 0.97)
+
+
+class DeployError(ValueError):
+    """A deploy config is invalid."""
+
+
+def _require(mapping: dict, key: str, where: str):
+    if key not in mapping:
+        raise DeployError(f"{where}: missing key {key!r}")
+    return mapping[key]
+
+
+def _number(mapping: dict, key: str, where: str, default=None) -> float:
+    if key not in mapping or mapping[key] is None:
+        if default is None:
+            raise DeployError(f"{where}: missing number {key!r}")
+        return float(default)
+    value = mapping[key]
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+        raise DeployError(f"{where}.{key} must be a finite number, got {value!r}")
+    return float(value)
+
+
+@dataclass
+class GripperConfig:
+    mode: str = "none"                    # hold | watch | none
+    force: float = 3.0
+    width_range: tuple[float, float] = (0.015, 0.065)
+    held_max_width: float = 0.0345
+    max_drift_m: float = 0.003
+    reclamp: bool = False
+    settle_s: float = 0.5
+
+
+@dataclass
+class MountCheckConfig:
+    face: str | None = None
+    min_iou: float | None = None
+
+
+@dataclass
+class ServoConfig:
+    rate_hz: float = 100.0
+    max_speed_rad_s: float = 3.0
+    hold_timeout_s: float = 0.15
+
+
+@dataclass
+class DeployConfig:
+    station_url: str = "http://127.0.0.1:8770"
+    camera: str = "wrist_camera"
+    calibration: Path = Path()
+    mount: Path | None = None
+    T_tcp_blade: np.ndarray | None = None
+    # Joint offset added to the bundle HOME (and removed from policy observations) for the
+    # T_tcp_blade path; a mount.json carries its own home_shift_rad.
+    home_shift_rad: np.ndarray | None = None
+    hsv_lo: tuple = DEFAULT_HSV_LO
+    hsv_hi: tuple = DEFAULT_HSV_HI
+    gripper: GripperConfig = field(default_factory=GripperConfig)
+    mount_check: MountCheckConfig | None = None
+    servo: ServoConfig = field(default_factory=ServoConfig)
+    target_lpf_s: float = 0.0
+    max_home_move_rad: float = 0.4
+    home_speed_rad_s: float = 0.8
+    arm_frames: int = 3
+    max_lost_s: float = 0.8
+    short_dropout_ticks: int = 2
+    limit_spare_rad: float = 0.02
+    max_refused: int = 3
+    output_root: Path = Path("outputs/policy_runs")
+    max_view_angle_deg: float = 80.0
+    wait_ball_s: float = 15.0
+    notes: str | None = None
+    path: Path | None = None
+
+    @classmethod
+    def from_dict(cls, data: dict, path: Path | None = None) -> "DeployConfig":
+        if not isinstance(data, dict):
+            raise DeployError("deploy config must be a JSON object")
+        known = {"station_url", "camera", "calibration", "mount", "T_tcp_blade", "home_shift_rad", "ball", "gripper",
+                 "mount_check", "servo", "target_lpf_s", "max_home_move_rad", "home_speed_rad_s",
+                 "arm_frames", "max_lost_s", "short_dropout_ticks", "limit_spare_rad", "max_refused",
+                 "output_root", "max_view_angle_deg", "wait_ball_s", "notes"}
+        extra = sorted(set(data) - known)
+        if extra:
+            raise DeployError(f"deploy config: unknown keys {extra}")
+        ball = data.get("ball") or {}
+        if not isinstance(ball, dict):
+            raise DeployError("deploy.ball must be an object")
+        hsv_lo = tuple(ball.get("hsv_lo", DEFAULT_HSV_LO))
+        hsv_hi = tuple(ball.get("hsv_hi", DEFAULT_HSV_HI))
+        if len(hsv_lo) != 3 or len(hsv_hi) != 3:
+            raise DeployError("deploy.ball.hsv_lo/hsv_hi must each have 3 values")
+        gripper_raw = data.get("gripper") or {}
+        if not isinstance(gripper_raw, dict):
+            raise DeployError("deploy.gripper must be an object")
+        mode = gripper_raw.get("mode", "none")
+        if mode not in ("hold", "watch", "none"):
+            raise DeployError(f"deploy.gripper.mode must be hold, watch or none, got {mode!r}")
+        width_range = tuple(gripper_raw.get("width_range", (0.015, 0.065)))
+        if len(width_range) != 2 or not width_range[0] < width_range[1]:
+            raise DeployError(f"deploy.gripper.width_range must be [low, high], got {width_range}")
+        gripper = GripperConfig(
+            mode=mode,
+            force=_number(gripper_raw, "force", "deploy.gripper", 3.0),
+            width_range=(float(width_range[0]), float(width_range[1])),
+            held_max_width=_number(gripper_raw, "held_max_width", "deploy.gripper", 0.0345),
+            max_drift_m=_number(gripper_raw, "max_drift", "deploy.gripper", 0.003),
+            reclamp=bool(gripper_raw.get("reclamp", False)),
+            settle_s=_number(gripper_raw, "settle_s", "deploy.gripper", 0.5),
+        )
+        mount_check_raw = data.get("mount_check", None)
+        mount_check = None
+        if mount_check_raw is not None:
+            if not isinstance(mount_check_raw, dict):
+                raise DeployError("deploy.mount_check must be an object or null")
+            mount_check = MountCheckConfig(
+                face=mount_check_raw.get("face"),
+                min_iou=(None if mount_check_raw.get("min_iou") is None
+                         else _number(mount_check_raw, "min_iou", "deploy.mount_check")),
+            )
+        servo_raw = data.get("servo") or {}
+        if not isinstance(servo_raw, dict):
+            raise DeployError("deploy.servo must be an object")
+        servo = ServoConfig(
+            rate_hz=_number(servo_raw, "rate_hz", "deploy.servo", 100.0),
+            max_speed_rad_s=_number(servo_raw, "max_speed_rad_s", "deploy.servo", 3.0),
+            hold_timeout_s=_number(servo_raw, "hold_timeout_s", "deploy.servo", 0.15),
+        )
+        calibration = resolve_repo_path(str(_require(data, "calibration", "deploy")))
+        mount = None if data.get("mount") is None else resolve_repo_path(str(data["mount"]))
+        tcp_blade = None
+        home_shift = None
+        if data.get("home_shift_rad") is not None:
+            if data.get("mount") is not None:
+                raise DeployError("deploy.home_shift_rad applies to T_tcp_blade; put it in mount.json instead")
+            home_shift = np.asarray(data["home_shift_rad"], float).ravel()
+            if not np.isfinite(home_shift).all():
+                raise DeployError("deploy.home_shift_rad must be finite numbers")
+        if data.get("T_tcp_blade") is not None:
+            tcp_blade = np.asarray(data["T_tcp_blade"], float)
+            if tcp_blade.shape != (4, 4) or not np.isfinite(tcp_blade).all():
+                raise DeployError("deploy.T_tcp_blade must be a finite 4x4 matrix")
+        if (mount is None) == (tcp_blade is None):
+            raise DeployError("deploy needs exactly one of 'mount' (mount.json) or 'T_tcp_blade'")
+        arm_frames = data.get("arm_frames", 3)
+        if isinstance(arm_frames, bool) or not isinstance(arm_frames, int) or arm_frames < 1:
+            raise DeployError(f"deploy.arm_frames must be a positive integer, got {arm_frames!r}")
+        drop = data.get("short_dropout_ticks", 2)
+        if isinstance(drop, bool) or not isinstance(drop, int) or drop < 0:
+            raise DeployError(f"deploy.short_dropout_ticks must be a non-negative integer, got {drop!r}")
+        max_refused = data.get("max_refused", 3)
+        if isinstance(max_refused, bool) or not isinstance(max_refused, int) or max_refused < 1:
+            raise DeployError(f"deploy.max_refused must be a positive integer, got {max_refused!r}")
+        return cls(
+            station_url=str(data.get("station_url", "http://127.0.0.1:8770")),
+            camera=str(data.get("camera", "wrist_camera")),
+            calibration=calibration,
+            mount=mount,
+            T_tcp_blade=tcp_blade,
+            home_shift_rad=home_shift,
+            hsv_lo=hsv_lo,
+            hsv_hi=hsv_hi,
+            gripper=gripper,
+            mount_check=mount_check,
+            servo=servo,
+            target_lpf_s=_number(data, "target_lpf_s", "deploy", 0.0),
+            max_home_move_rad=_number(data, "max_home_move_rad", "deploy", 0.4),
+            home_speed_rad_s=_number(data, "home_speed_rad_s", "deploy", 0.8),
+            arm_frames=arm_frames,
+            max_lost_s=_number(data, "max_lost_s", "deploy", 0.8),
+            short_dropout_ticks=drop,
+            limit_spare_rad=_number(data, "limit_spare_rad", "deploy", 0.02),
+            max_refused=max_refused,
+            output_root=resolve_repo_path(str(data.get("output_root", "outputs/policy_runs"))),
+            max_view_angle_deg=_number(data, "max_view_angle_deg", "deploy", 80.0),
+            wait_ball_s=_number(data, "wait_ball_s", "deploy", 15.0),
+            notes=data.get("notes"),
+            path=path,
+        )
+
+    @classmethod
+    def load(cls, source: str | Path) -> "DeployConfig":
+        path = Path(source)
+        if not path.is_file():
+            path = resolve_deploy(source)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as error:
+            raise DeployError(f"{path}: invalid JSON: {error}") from error
+        return cls.from_dict(data, path)
+
+
+@dataclass
+class Geometry:
+    T_camera_blade: np.ndarray
+    home_shift: np.ndarray
+    face: str
+    mount_iou_ref: float | None
+    K: np.ndarray
+    shape: tuple[int, int]
+    distortion: np.ndarray = field(default_factory=lambda: np.zeros(5))
+
+
+def load_geometry(deploy: DeployConfig, joint_count: int) -> Geometry:
+    """Camera intrinsics, camera->blade transform and mount metadata from the deploy config."""
+    calibration = json.loads(deploy.calibration.read_text(encoding="utf-8"))
+    cameras = calibration.get("cameras", {})
+    if deploy.camera not in cameras:
+        raise DeployError(f"{deploy.calibration}: no camera {deploy.camera!r} (have {sorted(cameras)})")
+    camera = cameras[deploy.camera]
+    K = np.asarray(camera["intrinsics"], float)
+    shape = (int(camera.get("height", 480)), int(camera.get("width", 640)))
+    distortion = np.asarray(camera.get("distortion", [0.0] * 5), float)
+    if deploy.mount is not None:
+        mount = json.loads(deploy.mount.read_text(encoding="utf-8"))
+        T = np.asarray(mount["T_camera_blade"], float)
+        shift = np.asarray(mount.get("home_shift_rad", [0.0] * joint_count), float)
+        face = str(mount.get("face", "red"))
+        iou_ref = mount.get("mount_iou_ref")
+    else:
+        tcp_camera = camera.get("tcp_camera")
+        if tcp_camera is None:
+            raise DeployError(f"{deploy.calibration}: camera {deploy.camera!r} has no tcp_camera")
+        T = np.linalg.inv(np.asarray(tcp_camera, float)) @ deploy.T_tcp_blade
+        shift = (np.zeros(joint_count) if deploy.home_shift_rad is None
+                 else np.asarray(deploy.home_shift_rad, float))
+        face = "red"
+        iou_ref = None
+    if T.shape != (4, 4) or not np.isfinite(T).all():
+        raise DeployError("T_camera_blade must be a finite 4x4 matrix")
+    if shift.shape != (joint_count,):
+        raise DeployError(f"home_shift_rad must have {joint_count} values, got shape {shift.shape}")
+    return Geometry(T, shift, face, iou_ref, K, shape, distortion)
+
+
+def mount_check_threshold(deploy: DeployConfig, geometry: Geometry) -> tuple[str, float] | None:
+    """(face, min_iou) when the mount check is enabled, else None."""
+    if deploy.mount_check is None:
+        return None
+    face = deploy.mount_check.face or geometry.face
+    min_iou = deploy.mount_check.min_iou
+    if min_iou is None:
+        min_iou = (float(geometry.mount_iou_ref) - 0.1) if geometry.mount_iou_ref is not None else 0.8
+    return face, float(min_iou)
+
+
+K_TOLERANCE_PX = 0.5          # a frame K this far from the calibration's means an unrectified frame
+
+
+def _capture_frame(station, camera: str) -> dict:
+    """Colour frame from a station; stations older than the rectified-frame change reject ``depth``."""
+    try:
+        return station.call("station.capture", [camera], depth=False)[camera]
+    except Exception as error:  # noqa: BLE001 - retry only the old capture signature
+        text = str(error)
+        if "depth" not in text and "unexpected keyword" not in text:
+            raise
+        return station.call("station.capture", [camera])[camera]
+
+
+def rectify_to_calibrated(rgb, geometry: Geometry):
+    """Undistort a raw station frame to the calibration's pinhole K (as current stations do).
+
+    Calibrations are solved with ``intrinsics`` + ``distortion``; a station that predates frame
+    rectification returns the driver image and driver K, which would bias the detector and the
+    mount check near the image edges.
+    """
+    height, width = rgb.shape[:2]
+    map_x, map_y = cv2.initUndistortRectifyMap(geometry.K, geometry.distortion, None, geometry.K,
+                                               (width, height), cv2.CV_32FC1)
+    return cv2.remap(rgb, map_x, map_y, cv2.INTER_LINEAR)
+
+
+def wrist_frame(station, camera: str, geometry: Geometry | None = None):
+    frame = _capture_frame(station, camera)
+    rgb = np.asarray(frame["rgb"], np.uint8)
+    K = frame.get("K")
+    if geometry is not None and K is not None:
+        K_frame = np.asarray(K, float)
+        if (rgb.shape[:2] == geometry.shape
+                and np.abs(K_frame - geometry.K).max() > K_TOLERANCE_PX):
+            rgb = rectify_to_calibrated(rgb, geometry)
+            K = geometry.K
+    return rgb, float(frame["t"]), K
+
+
+class HomeRamp:
+    """Targets that move toward HOME at no more than ``speed_rad_s`` per joint, from the last target
+    sent (or the measured joints), so a return after a lost ball does not trip the station's servo
+    tracking-error limit."""
+
+    def __init__(self, speed_rad_s: float = 0.8, dt: float = 1.0 / 30.0, clock=time.monotonic):
+        self.speed, self.dt, self.clock = float(speed_rad_s), float(dt), clock
+        self.last, self.t = None, None
+
+    def sent(self, target):
+        self.last, self.t = np.asarray(target, float).copy(), self.clock()
+
+    def toward(self, home, q):
+        now = self.clock()
+        start = np.asarray(q, float) if self.last is None else self.last
+        dt = self.dt if self.t is None else min(max(now - self.t, 1e-3), 0.1)
+        step = np.clip(np.asarray(home, float) - start, -self.speed * dt, self.speed * dt)
+        self.sent(start + step)
+        return self.last.tolist()
+
+
+def clamp_paddle(station, force: float, summary: dict, width_range, held_max_width: float, reclamp: bool,
+                 settle_s: float = 0.5) -> float:
+    """Check the paddle is held; close the jaws with ``force`` only when they are not already on the
+    handle (or ``reclamp``)."""
+    width = station.read()["gripper_width"]
+    held = width is not None and width_range[0] <= width <= held_max_width
+    if held and not reclamp:
+        summary["grip"] = {"force_n": None, "outcome": "already_held", "width_m": width}
+        print(f"paddle already held: jaw width {width:.4f} m (not re-clamped; reclamp to close again)", flush=True)
+        return float(width)
+    receipt = station.call("station.hold", gripper=0.0, wait=True, force=float(force))
+    time.sleep(settle_s)
+    width = station.read()["gripper_width"]
+    diagnostics = receipt.get("diagnostics", {}) if isinstance(receipt, dict) else {}
+    summary["grip"] = {"force_n": force, "outcome": receipt.get("outcome") if isinstance(receipt, dict) else None,
+                       "width_m": width, "diagnostics": (diagnostics or {}).get("gripper")}
+    print(f"gripper closed with {force} N: width {width:.4f} m", flush=True)
+    if width is None or not width_range[0] <= width <= width_range[1]:
+        raise RuntimeError(f"jaw width {width} m is not a held paddle handle {tuple(width_range)}; refusing")
+    return float(width)
+
+
+def setup_gripper(station, gripper: GripperConfig, summary: dict) -> float | None:
+    """Prepare the gripper per deploy.gripper.mode; returns the width to monitor for drift (or None)."""
+    if gripper.mode == "hold":
+        width = clamp_paddle(station, gripper.force, summary, gripper.width_range, gripper.held_max_width,
+                             gripper.reclamp, gripper.settle_s)
+        return width
+    width = station.read()["gripper_width"]
+    summary["gripper_width_m"] = width
+    if gripper.mode == "watch":
+        summary["grip"] = {"mode": "watch", "width_m": width}
+        if width is None:
+            print("gripper width unavailable: drift monitoring skipped", flush=True)
+        return None if width is None else float(width)
+    summary["grip"] = {"mode": "none"}
+    return None
+
+
+def _terminate(signum, frame):
+    raise KeyboardInterrupt(f"signal {signum}")
+
+
+def install_sigterm() -> None:
+    try:
+        signal.signal(signal.SIGTERM, _terminate)
+    except ValueError:  # not the main thread
+        pass
+
+
+def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bool = False,
+        station=None, url: str | None = None, wait_ball_s: float | None = None,
+        clock=time.monotonic, sleep=time.sleep) -> dict:
+    """Run one policy session; returns the summary dict (also written to the output directory).
+
+    ``bundle``: ``PolicyBundle`` (from a checkpoint, legacy controller or cache); ``deploy``: ``DeployConfig`` or
+    config name/path.
+    ``station``: an optional station-like object (``read``/``call``/``servo_*``) to use instead of
+    connecting to ``url`` (tests pass a fake client).
+    """
+    bundle = bundle if isinstance(bundle, PolicyBundle) else PolicyBundle.load(bundle)
+    deploy = deploy if isinstance(deploy, DeployConfig) else DeployConfig.load(deploy)
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError(f"seconds must be > 0, got {seconds}")
+    wait = deploy.wait_ball_s if wait_ball_s is None else float(wait_ball_s)
+    geometry = load_geometry(deploy, bundle.joint_count)
+    angle = view_angle_deg(geometry.T_camera_blade)
+    if angle > deploy.max_view_angle_deg:
+        raise RuntimeError(f"blade is edge-on to the wrist camera (view angle {angle:.1f} deg > "
+                           f"{deploy.max_view_angle_deg:.1f} deg): the ball cannot be located; fix the "
+                           "camera/paddle mount or verify the calibration first")
+    directory = deploy.output_root / (datetime.now().strftime("%Y%m%d_%H%M%S_%f") + ("_live" if live else "_dryrun"))
+    directory.mkdir(parents=True, exist_ok=True)
+    manifest = bundle.manifest
+    home = bundle.home_rad + geometry.home_shift
+    summary = {"directory": str(directory), "live": bool(live), "standby": bool(standby), "stop_reason": None,
+               "targets_sent": 0, "bundle": str(bundle.path) if bundle.path else None,
+               "spec": manifest,
+               "deploy": str(deploy.path) if deploy.path else None, "robot": bundle.robot,
+               "layers": bundle.layers, "history_order": bundle.history_order,
+               "max_offset_rad": float(bundle.action["max_offset_rad"]),
+               "T_camera_blade": geometry.T_camera_blade.tolist(), "view_angle_deg": angle,
+               "home_shift_rad": geometry.home_shift.tolist(), "home_rad": home.tolist(),
+               "target_lpf_s": deploy.target_lpf_s}
+    records: list[dict] = []
+
+    def session(client) -> None:
+        status = client.call("station.status")
+        limits = client.call("station.joint_limits")
+        margin = float(limits["margin_rad"])
+        lower = np.asarray(limits["lower"], float) + margin
+        upper = np.asarray(limits["upper"], float) - margin
+        # A home outside the station's configured limits blocks a live run (the station would refuse the
+        # move and the servo targets); a read-only dry run notes it and widens its target clip to home.
+        outside = [int(index) for index in np.nonzero((home < lower) | (home > upper))[0]]
+        if outside:
+            message = (f"policy HOME is outside the station's joint limits on joints {outside} "
+                       f"(HOME {np.round(home[outside], 3).tolist()} vs limits "
+                       f"{np.round(lower[outside], 3).tolist()}..{np.round(upper[outside], 3).tolist()}); "
+                       "set the station's robot.limits to the arm's real joint limits")
+            summary["home_outside_station_limits"] = {"joints": outside, "message": message}
+            if live:
+                raise RuntimeError(message)
+            print("WARNING: " + message + " (read-only dry run widens the target clip to HOME)", flush=True)
+            lower = np.minimum(lower, home) - deploy.limit_spare_rad
+            upper = np.maximum(upper, home) + deploy.limit_spare_rad
+        controller = JointDeltaController(bundle, lower, upper, geometry.home_shift)
+        safe_lower = lower + deploy.limit_spare_rad
+        safe_upper = upper - deploy.limit_spare_rad
+        rgb, frame_t, K = wrist_frame(client, deploy.camera, geometry)
+        detector = WristBallDetector(K if K is not None else geometry.K, geometry.T_camera_blade, rgb.shape[:2],
+                                     bundle.observation["blade_radius_m"], bundle.observation["ball_radius_m"],
+                                     deploy.hsv_lo, deploy.hsv_hi)
+        first = detector.detect(rgb)
+        cv2.imwrite(str(directory / "wrist_start_overlay.png"), detector.overlay(rgb, first))
+        q_now = np.asarray(client.read()["q"], float)
+        home_move = float(np.max(np.abs(home - q_now)))
+        summary.update({"status": status, "q_start_rad": q_now.tolist(), "first_detection": first,
+                        "home_minus_now_rad": (home - q_now).tolist(), "home_move_rad": home_move,
+                        "max_home_move_rad": deploy.max_home_move_rad,
+                        "home_move_within_limit": bool(home_move <= deploy.max_home_move_rad)})
+        print(f"{'LIVE' if live else 'READ ONLY'}; first detection {first}; "
+              f"HOME - now {np.round(home - q_now, 3).tolist()}", flush=True)
+        grip_width = None
+        if live:
+            if not status.get("execute") or status.get("blocked") is not None:
+                raise RuntimeError(f"station not ready: {status}")
+            q_now = np.asarray(client.read()["q"], float)
+            move = float(np.max(np.abs(home - q_now)))
+            if move > deploy.max_home_move_rad:
+                raise RuntimeError(f"HOME is {move:.3f} rad away (limit {deploy.max_home_move_rad}); refusing")
+            grip_width = setup_gripper(client, deploy.gripper, summary)
+            receipt = client.call("station.move_joints", list(home))
+            summary["home_outcome"] = receipt.get("outcome")
+            if receipt.get("outcome") != "completed":
+                raise RuntimeError(f"move to HOME did not complete: {receipt.get('outcome')} {receipt.get('reason')}")
+            sleep(0.3)
+            deadline = clock() + 10.0
+            home_rgb = wrist_frame(client, deploy.camera, geometry)[0]
+            while True:  # a hand (and its shadow) over the face would read as a moved paddle: wait
+                hand = skin_pixels(home_rgb, deploy.hsv_lo, deploy.hsv_hi)
+                if hand < HAND_CLEAR_PX or clock() > deadline:
+                    break
+                sleep(0.1)
+                home_rgb = wrist_frame(client, deploy.camera, geometry)[0]
+            threshold = mount_check_threshold(deploy, geometry)
+            if threshold is not None:
+                face, min_iou = threshold
+                iou = detector.face_iou(home_rgb, face)
+                summary["mount_iou"], summary["mount_check_hand_px"] = iou, hand
+                summary["mount_check"] = {"face": face, "min_iou": min_iou}
+                print(f"paddle face vs calibration: IoU {iou:.2f} (min {min_iou:.2f}"
+                      f"{', hand still in view' if hand >= HAND_CLEAR_PX else ''})", flush=True)
+                if iou < min_iou:
+                    cv2.imwrite(str(directory / "wrist_home_overlay.png"), detector.overlay(home_rgb))
+                    raise RuntimeError(f"the paddle has moved in the gripper since calibration (IoU {iou:.2f}): "
+                                       "fix it and recalibrate, or lower mount_check.min_iou")
+            coverage = detector.face_coverage(home_rgb, threshold[0] if threshold is not None else "anything")
+            summary["face_coverage"] = coverage
+            cv2.imwrite(str(directory / "wrist_home_overlay.png"), detector.overlay(home_rgb))
+            if coverage < MIN_FACE_COVERAGE:
+                print(f"WARNING: dark face covers only {coverage:.2f} of the trained blade disc; check that the "
+                      "paddle edge lies on the green ring in wrist_home_overlay.png", flush=True)
+            print("at HOME; waiting for the ball on the blade", flush=True)
+        else:
+            summary["gripper_width_m"] = client.read()["gripper_width"]
+
+        def observe():
+            state = client.read()
+            frame_rgb, t_frame, _ = wrist_frame(client, deploy.camera, geometry)
+            return state, frame_rgb, t_frame
+
+        started = None
+        try:
+            controller.reset()
+            if live:
+                summary["servo"] = client.servo_start(rate_hz=deploy.servo.rate_hz,
+                                                      max_speed_rad_s=deploy.servo.max_speed_rad_s,
+                                                      hold_timeout_s=deploy.servo.hold_timeout_s)
+                print(f"SERVO ACTIVE {summary['servo']}", flush=True)
+            started, tick, lost, refused, lost_since = clock(), 0, 0, 0, None
+            lpf_state, lpf_t = None, None
+            ramp = HomeRamp(deploy.home_speed_rad_s, bundle.decision_dt_s, clock)
+            engaged = None
+            seen_run, episodes = 0, []
+            summary["episodes"] = episodes
+            saved = 0
+            if standby:
+                print(f"STANDBY: servo holding HOME; put the ball on the paddle any time (session {seconds:.0f} s, "
+                      "Ctrl+C to stop). A lost ball sends the arm home and it waits for the next one.", flush=True)
+            elif live:
+                print(f"servo holding HOME; throw or drop the ball on the paddle (within {wait:.0f} s)", flush=True)
+            while True:
+                now = clock()
+                if standby:
+                    if now - started >= seconds:
+                        summary["stop_reason"] = "session_time_limit"
+                        break
+                else:
+                    if engaged is None and now - started >= wait:
+                        summary["stop_reason"] = "ball_never_arrived"
+                        break
+                    if engaged is not None and now - engaged >= seconds:
+                        summary["stop_reason"] = "time_limit"
+                        break
+                delay = started + tick * bundle.decision_dt_s - now
+                if delay > 0:
+                    sleep(delay)
+                tick += 1
+                began = time.perf_counter()
+                state, rgb, frame_t = observe()
+                observed = time.perf_counter()
+                if state.get("protective_stop") or state.get("fault"):
+                    summary["stop_reason"] = "station_fault"
+                    break
+                width_now = state.get("gripper_width")
+                if (grip_width is not None and width_now is not None
+                        and abs(width_now - grip_width) > deploy.gripper.max_drift_m):
+                    summary["stop_reason"] = f"gripper_width_changed {width_now:.4f}"
+                    break
+                detection = detector.detect(rgb)
+                record = controller.step(state, frame_t, detection)
+                record["observe_ms"] = (observed - began) * 1000
+                record["compute_ms"] = (time.perf_counter() - observed) * 1000
+                record.update({"t_s": clock() - (engaged or started), "image_age_s": clock() - frame_t,
+                               "gripper_width_m": width_now})
+                if saved < 6 and tick % 30 == 1:
+                    cv2.imwrite(str(directory / f"wrist_{tick:04d}.png"), detector.overlay(rgb, detection))
+                    saved += 1
+                if engaged is None:
+                    seen_run = seen_run + 1 if detection["status"] == "seen" else 0
+                    if standby and 0 < seen_run < deploy.arm_frames:
+                        # Armed but not yet sure: the ball filter warms up, no action is taken and nothing integrates.
+                        controller.disarm()
+                        if live:
+                            client.servo_target(joints=ramp.toward(home, record["q"]))
+                        continue
+                    if detection["status"] != "seen":
+                        controller.reset()
+                        if live:
+                            client.servo_target(joints=ramp.toward(home, record["q"]))
+                        continue
+                    engaged = clock()
+                    summary["engaged_after_s"] = engaged - started
+                    print(f"ball seen at {np.round(detection['on_blade_m'], 3).tolist()}: reacting", flush=True)
+                if record["would_command"] is None:
+                    lost += 1
+                    lost_since = lost_since or clock()
+                    records.append(record)
+                    if live:
+                        if clock() - lost_since >= deploy.max_lost_s:
+                            if not standby:
+                                summary["stop_reason"] = record["blocked"]
+                                break
+                            episodes.append({"start_s": engaged - started, "held_s": lost_since - engaged,
+                                             "end": record["blocked"]})
+                            print(f"ball lost after {lost_since - engaged:.1f} s ({record['blocked']}): back home, "
+                                  "waiting for the next ball", flush=True)
+                            client.servo_target(joints=ramp.toward(home, record["q"]))
+                            controller.reset()
+                            engaged, lost, lost_since, lpf_state, seen_run = None, 0, None, None, 0
+                            continue
+                        # A bounce or a glitch hides the ball for a few frames: after a short dropout
+                        # level the paddle at home until the ball is seen again.
+                        if lost > deploy.short_dropout_ticks:
+                            client.servo_target(joints=ramp.toward(home, record["q"]))
+                            record["sent_home"] = True
+                            lpf_state = None
+                            controller.target = None  # restart the integrated target from the measured joints
+                    continue
+                lost, lost_since = 0, None
+                target = np.asarray(record["would_command"])
+                target = np.clip(target, home - float(bundle.action["max_offset_rad"]),
+                                 home + float(bundle.action["max_offset_rad"]))
+                target = np.clip(target, safe_lower, safe_upper)
+                record["clipped"] = bool(np.any(target != np.asarray(record["would_command"])))
+                if deploy.target_lpf_s:
+                    now_lpf = clock()
+                    if lpf_state is None:
+                        lpf_state, lpf_t = np.asarray(record["q"], float), now_lpf
+                    gain = 1.0 - math.exp(-max(now_lpf - lpf_t, 1e-3) / deploy.target_lpf_s)
+                    lpf_state = lpf_state + gain * (target - lpf_state)
+                    lpf_t = now_lpf
+                    record["target_unfiltered"] = target.tolist()
+                    target = np.clip(lpf_state, safe_lower, safe_upper)
+                if live:
+                    try:
+                        reply = client.servo_target(joints=target)
+                        ramp.sent(target)
+                    except Exception as error:  # noqa: BLE001 - a refused target keeps the previous one
+                        refused += 1
+                        record.update({"sent": target.tolist(), "refused": f"{type(error).__name__}: {error}"})
+                        records.append(record)
+                        if refused >= deploy.max_refused:
+                            summary["stop_reason"] = "targets_refused: " + record["refused"][:200]
+                            break
+                        continue
+                    refused = 0
+                    summary["targets_sent"] += 1
+                    record.update({"sent": target.tolist(), "tracking_rad": reply.get("tracking_rad")})
+                    if not reply.get("active", True):
+                        summary["stop_reason"] = "servo_inactive"
+                        break
+                record["tick_ms"] = (time.perf_counter() - began) * 1000
+                records.append(record)
+                if tick % 33 == 1:
+                    u, w, _ = record["ball"]["on_blade_m"]
+                    print(f"{record['t_s']:5.2f}s ball u={u:+.3f} w={w:+.3f} "
+                          f"offset={np.round(target - home, 3).tolist()}", flush=True)
+        except KeyboardInterrupt as stop:
+            summary["stop_reason"] = f"interrupted ({stop})"
+        except Exception as error:
+            summary["stop_reason"] = f"error {type(error).__name__}: {error}"
+            raise
+        finally:
+            if live and "servo" in summary:
+                try:
+                    summary["servo_stop"] = client.servo_stop()
+                except Exception as error:  # noqa: BLE001 - keep the original failure visible
+                    summary["servo_stop_error"] = f"{type(error).__name__}: {error}"
+            summary["ran_s"] = None if started is None else clock() - started
+            seen = [r for r in records if r["ball"].get("status") == "seen"]
+            summary["ticks"], summary["ball_seen_ticks"] = len(records), len(seen)
+            if seen:
+                positions = np.array([r["ball"]["on_blade_m"] for r in seen])
+                summary["ball_on_blade_median_m"] = np.median(positions, axis=0).tolist()
+                summary["image_age_ms_p50"] = float(np.median([r["image_age_s"] for r in seen]) * 1000)
+            produced = [r for r in records if r["would_command"] is not None]
+            if produced:
+                summary["max_step_rad_p95"] = float(np.percentile([r["max_step_rad"] for r in produced], 95))
+                summary["tick_ms_p95"] = float(np.percentile(
+                    [r["tick_ms"] for r in produced if "tick_ms" in r] or [0.0], 95))
+            with (directory / "run.jsonl").open("x", encoding="utf-8") as output:
+                for record in records:
+                    output.write(json.dumps(record, allow_nan=False, default=float) + "\n")
+            (directory / "summary.json").write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
+            print(json.dumps({k: v for k, v in summary.items() if k != "T_camera_blade"}, indent=2, default=str),
+                  flush=True)
+
+    if station is not None:
+        session(station)
+    else:
+        from ..agent.station_client import StationClient
+
+        address = url or os.environ.get("ROBOT_STATION_URL") or deploy.station_url
+        token = (os.environ.get("ROBOT_STATION_TOKEN", "").strip()
+                 or os.environ.get("UR5_TOKEN", "").strip() or None)
+        with StationClient(address, token=token, timeout_s=10) as client:
+            session(client)
+    return summary
