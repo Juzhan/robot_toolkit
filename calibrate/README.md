@@ -59,6 +59,22 @@ ChArUco 板坐标系，一幅图从 42 个角点变成 186 个（v2），PnP 位
 `board_preset` 留空时按 `squares` 自动匹配。两种板都在 PDF 上印了 100 mm 校验尺，
 打印后先量校验尺。
 
+### 纯 AprilGrid 场景板（Tag6-150）
+
+`assets/AprilGrid_Tag6_150mm_16.5mm_A4.pdf`（A4 100%，带 100 mm 校验尺与说明）和
+`assets/AprilGrid_Tag6_150mm_16.5mm_150mm.pdf`（150 × 150 mm 精确页面）由
+`assets/make_board_aprilgrid_tag6.py` 用代码生成（OpenCV 生成位图矩阵 + ReportLab
+矢量绘制）：6 × 6 枚 `DICT_APRILTAG_36h11`（ID 0–35，左下为 0，x 向右、y 向上），
+标签黑方块 16.5 mm，间距 4.95 mm，7 × 7 网格顶点有 4.95 mm 黑色角点块，中心距
+21.45 mm，板面 150 × 150 mm（四周白边 8.175 mm）。检测器预设 `tag6_150` 在
+`calibrate/aprilgrid.py`，通过 `scene_board: "aprilgrid"` 作为 `tag_cluster` 的固定
+场景板使用；`scene_square_size` 填实测标签黑方块边长（0 使用名义 16.5 mm）。
+
+注意：这块板占用了 `DICT_APRILTAG_36h11` 的 **ID 0–35**。和末端稀疏标签同时使用时，
+末端标签必须选 36 及以上的 ID；`assets/EndEffector_AprilTag36h11_tag6.pdf` 提供了
+30 mm（ID 36–39）和 20 mm（ID 40–43）两页，示例任务
+`configs/tasks/piper_calibrate_tags_tag6.json` 使用 ID 36–39（30 mm）+ 该场景板。
+
 ### 眼在手外稀疏标签 + 可选固定场景板（`board: "tag_cluster"`）
 
 相机固定、机械臂末端贴少量 AprilTag/ArUco 时，不需要把大标定板夹在手上：
@@ -72,6 +88,7 @@ ChArUco 板坐标系，一幅图从 42 个角点变成 186 个（v2），PnP 位
 
 - `assets/EndEffector_AprilTag36h11_hybrid_v3.pdf`：50 mm（ID 16–19）+ 30 mm（ID 20–23）
 - `assets/EndEffector_AprilTag36h11_hybrid_v3_small.pdf`：30 mm（ID 24–27）+ 20 mm（ID 28–31）
+- `assets/EndEffector_AprilTag36h11_tag6.pdf`：30 mm（ID 36–39）+ 20 mm（ID 40–43），适配 Tag6-150 场景板
 - 生成脚本：`assets/make_end_effector_tags.py`
 
 使用 100% 缩放打印，量黑方块边长和 100 mm 校验尺；`tag_size` 填**黑方块边长**
@@ -79,7 +96,7 @@ ChArUco 板坐标系，一幅图从 42 个角点变成 186 个（v2），PnP 位
 和 `DICT_5X5_100` ID 0–14，上面的 ID 段都不冲突；标签之间不要重复 ID。
 标签要哑光、平整贴在刚性底板上；不要贴在会开合的手指上（除非单独建模）。
 
-`scene_board` 是一个**场景中固定不动**的标定板（通常就是 `hybrid_v3`）。它可以在
+`scene_board` 是一个**场景中固定不动**的标定板（`hybrid_v3` 或 AprilGrid `tag6_150`）。它可以在
 部分甚至大部分帧被机械臂挡住：只有检测到板的帧才参与，缺失帧直接跳过，不会导致
 采集失败。若配置了 `require_scene_board: true`，则整次采集至少要有 `scene_min_views`
 帧看到板。求解后会把固定板位姿写进标定结果：`meta.scene_board_pose` 同时给出

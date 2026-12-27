@@ -28,6 +28,9 @@ def _scene_board_identity(cfg):
     elif kind == 'chessboard':
         spec.update(chessboard=list(_get(cfg, 'scene_pattern', [9, 6])),
                     square_size=_get(cfg, 'scene_square_size'))
+    elif kind == 'aprilgrid':
+        spec.update(preset=_get(cfg, 'scene_board_preset', '') or 'tag6_150',
+                    tag_size=_get(cfg, 'scene_square_size'))
     return spec
 
 
@@ -45,6 +48,8 @@ def calibration_identity(camera, cfg):
                      aruco_dict=_get(cfg, 'aruco_dict'))
         if board['pattern'] == 'hybrid':
             board['preset'] = _get(cfg, 'board_preset', '')
+        elif board['pattern'] == 'aprilgrid':
+            board['preset'] = _get(cfg, 'board_preset', '') or 'tag6_150'
     return dict(
         camera=_get(camera, 'name'), serial=_get(camera, 'serial', ''),
         mode=_get(cfg, 'eye'),

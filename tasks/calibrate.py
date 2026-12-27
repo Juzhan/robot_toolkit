@@ -96,10 +96,14 @@ def run_calibrate(task: TaskConfig, mock: bool = False,
 
     print(f'标定：camera={camera.name}  kind={cfg.kind}  eye={cfg.eye}  board={cfg.board}')
     if cfg.board == 'tag_cluster':
-        scene = (f' + 固定场景板 {cfg.scene_board}'
-                 f'（{cfg.scene_board_preset or cfg.scene_squares}，'
-                 f'方格 {cfg.scene_square_size * 1000:.1f} mm，可被遮挡）'
-                 if cfg.scene_board else '')
+        if cfg.scene_board == 'aprilgrid':
+            scene = (f' + 固定场景板 AprilGrid {cfg.scene_board_preset or "tag6_150"}'
+                     f'（标签 {cfg.scene_square_size * 1000:.1f} mm，可被遮挡）')
+        else:
+            scene = (f' + 固定场景板 {cfg.scene_board}'
+                     f'（{cfg.scene_board_preset or cfg.scene_squares}，'
+                     f'方格 {cfg.scene_square_size * 1000:.1f} mm，可被遮挡）'
+                     if cfg.scene_board else '')
         print(f'末端标签：{cfg.tag_dictionary} IDs {cfg.tag_ids}，黑方块 '
               f'{cfg.tag_size * 1000:.1f} mm{scene}，目标 ≥{need} 组')
     elif cfg.board == 'hybrid':

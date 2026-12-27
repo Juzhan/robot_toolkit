@@ -119,8 +119,11 @@ def load_task_config(name_or_path: str) -> TaskConfig:
         raise ValueError(f'{path}: calibrate.kind 只能是 handeye / intrinsics / both')
     if str(task.calibrate.eye).lower() not in ('eye_in_hand', 'eye_to_hand'):
         raise ValueError(f'{path}: calibrate.eye 只能是 eye_in_hand 或 eye_to_hand')
-    if str(task.calibrate.board).lower() not in ('chessboard', 'charuco', 'hybrid', 'tag_cluster'):
-        raise ValueError(f'{path}: calibrate.board 只能是 chessboard / charuco / hybrid / tag_cluster')
+    if str(task.calibrate.board).lower() not in ('chessboard', 'charuco', 'hybrid', 'aprilgrid', 'tag_cluster'):
+        raise ValueError(f'{path}: calibrate.board 只能是 chessboard / charuco / hybrid / aprilgrid / tag_cluster')
+    if str(task.calibrate.board).strip().lower() == 'aprilgrid':
+        if str(task.calibrate.board_preset or 'tag6_150') not in ('tag6_150', 'tag6_150_kalibr'):
+            raise ValueError(f'{path}: aprilgrid board_preset 只能是 tag6_150 / tag6_150_kalibr')
     if str(task.calibrate.shape).lower() not in ('none', 'quadratic', 'fold'):
         raise ValueError(f'{path}: calibrate.shape 只能是 none / quadratic / fold')
     task.calibrate.kind = str(task.calibrate.kind).strip().lower()
@@ -128,8 +131,8 @@ def load_task_config(name_or_path: str) -> TaskConfig:
     task.calibrate.board = str(task.calibrate.board).strip().lower()
     task.calibrate.shape = str(task.calibrate.shape).strip().lower()
     task.calibrate.scene_board = str(task.calibrate.scene_board or '').strip().lower()
-    if task.calibrate.scene_board not in ('', 'chessboard', 'charuco', 'hybrid'):
-        raise ValueError(f'{path}: calibrate.scene_board 只能是空 / chessboard / charuco / hybrid')
+    if task.calibrate.scene_board not in ('', 'chessboard', 'charuco', 'hybrid', 'aprilgrid'):
+        raise ValueError(f'{path}: calibrate.scene_board 只能是空 / chessboard / charuco / hybrid / aprilgrid')
     if len(task.calibrate.pattern) != 2 or float(task.calibrate.square_size) <= 0:
         raise ValueError(f'{path}: calibrate.pattern 需要 [cols, rows]，square_size > 0')
     if task.calibrate.board == 'tag_cluster':
@@ -149,7 +152,13 @@ def load_task_config(name_or_path: str) -> TaskConfig:
     if task.calibrate.scene_board:
         if task.calibrate.board != 'tag_cluster':
             raise ValueError(f'{path}: scene_board 只用于 board=tag_cluster')
-        if float(task.calibrate.scene_square_size) <= 0:
+        if task.calibrate.scene_board == 'aprilgrid':
+            if float(task.calibrate.scene_square_size) < 0:
+                raise ValueError(f'{path}: scene_square_size 不能为负（0 使用预设标签边长，m）')
+            preset = str(task.calibrate.scene_board_preset or 'tag6_150')
+            if preset not in ('tag6_150', 'tag6_150_kalibr'):
+                raise ValueError(f'{path}: aprilgrid scene_board_preset 只能是 tag6_150 / tag6_150_kalibr')
+        elif float(task.calibrate.scene_square_size) <= 0:
             raise ValueError(f'{path}: scene_square_size 必须大于 0（实测方格边长，m）')
         if int(task.calibrate.scene_min_corners) < 4:
             raise ValueError(f'{path}: scene_min_corners 至少为 4')

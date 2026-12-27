@@ -205,8 +205,8 @@ def board_centre_xy(detector):
         return None
     points = np.asarray(detector.object_grid(), float)[:, :2]
     layout = getattr(detector, 'layout', None)
-    if callable(layout):
-        spec = layout()
+    spec = layout() if callable(layout) else None
+    if spec is not None and all(key in spec for key in ('grid', 'tag_size', 'tag_gap', 'offset')):
         columns, rows = spec['grid']
         size, gap = spec['tag_size'], spec['tag_gap']
         ox, oy = spec['offset']

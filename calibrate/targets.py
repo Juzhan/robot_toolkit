@@ -46,6 +46,15 @@ def build_detector(cfg):
             pattern=tuple(int(value) for value in cfg.pattern),
             square_size=float(cfg.square_size),
         )
+    if kind == 'aprilgrid':
+        from .aprilgrid import AprilGridDetector
+        # square_size is the measured tag black-square edge (0 keeps the preset's nominal size).
+        return AprilGridDetector(
+            preset=str(getattr(cfg, 'board_preset', '') or 'tag6_150'),
+            tag_size=float(getattr(cfg, 'square_size', 0.0) or 0.0),
+            min_corners=int(cfg.min_corners),
+            corner_refine=str(getattr(cfg, 'tag_corner_refine', 'apriltag')),
+        )
     raise CalibrationError(f'unknown calibration board {kind!r}')
 
 
@@ -77,5 +86,15 @@ def build_scene_detector(cfg):
         return ChessboardDetector(
             pattern=tuple(int(value) for value in getattr(cfg, 'scene_pattern')),
             square_size=square_size,
+        )
+    if kind == 'aprilgrid':
+        from .aprilgrid import AprilGridDetector
+        preset = getattr(cfg, 'scene_board_preset', '') or 'tag6_150'
+        # scene_square_size is the measured tag square edge (0 uses the preset's 16.5 mm).
+        return AprilGridDetector(
+            preset=preset,
+            tag_size=square_size,
+            min_corners=minimum,
+            corner_refine=str(getattr(cfg, 'tag_corner_refine', 'apriltag')),
         )
     raise CalibrationError(f'unknown scene_board {kind!r}')

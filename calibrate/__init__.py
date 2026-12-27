@@ -7,6 +7,7 @@ from .intrinsics import (IntrinsicsResult, calibrate_checkerboard, estimate_intr
 from .capture import (BoardObservation, CalibrationSession, CharucoDetector,
                       ChessboardDetector)
 from .hybrid import HybridDetector, preset_for_squares
+from .aprilgrid import AprilGridDetector, preset_for_grid
 from .tag_cluster import (TagClusterDetector, TagClusterObservation, TagDetection,
                           locate_tcp)
 from .targets import build_detector, build_scene_detector
@@ -38,6 +39,8 @@ __all__ = [
     'CharucoDetector',
     'HybridDetector',
     'preset_for_squares',
+    'AprilGridDetector',
+    'preset_for_grid',
     'TagClusterDetector',
     'TagClusterObservation',
     'TagDetection',

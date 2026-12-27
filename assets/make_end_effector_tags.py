@@ -2,16 +2,19 @@
 """Printable sparse AprilTag sheets for the robot end-effector.
 
 The sheets target the same ``DICT_APRILTAG_36h11`` family as the AprilGrid
-half of the fixed Hybrid v3 board, but use IDs above 15 so they do not collide
-with the board's AprilGrid IDs 0-15 (or the ChArUco DICT_5X5_100 IDs 0-14).
+half of the fixed Hybrid v3 board or the standalone AprilGrid Tag6-150 board.
 
-``small`` preset (default):
+``small`` preset (default, Hybrid v3):
   Page 1: IDs 24-27, 30 mm black square.
   Page 2: IDs 28-31, 20 mm black square.
 
-``large`` preset:
+``large`` preset (Hybrid v3):
   Page 1: IDs 16-19, 50 mm black square.
   Page 2: IDs 20-23, 30 mm black square.
+
+``tag6`` preset (Tag6-150 AprilGrid, which occupies IDs 0-35):
+  Page 1: IDs 36-39, 30 mm black square.
+  Page 2: IDs 40-43, 20 mm black square.
 
 Sizes are the black marker square edge (the ArUco ``markerLength`` /
 AprilTag tag size), not the outer white quiet zone. Solid vector geometry
@@ -76,17 +79,24 @@ PRESETS = {
         TagSet("末端 AprilTag 标签 · 紧凑 30 mm（适配固定板 V3）", 30.0, 8.0,
                (20, 21, 22, 23), "50 mm 页 16–19，30 mm 页 20–23"),
     ),
+    "tag6": (
+        TagSet("末端 AprilTag 标签 · 30 mm（适配固定板 Tag6-150）", 30.0, 7.0,
+               (36, 37, 38, 39), "30 mm 页 36–39，20 mm 页 40–43"),
+        TagSet("末端 AprilTag 标签 · 紧凑 20 mm（适配固定板 Tag6-150）", 20.0, 5.0,
+               (40, 41, 42, 43), "30 mm 页 36–39，20 mm 页 40–43"),
+    ),
 }
 
 
 class Sheet:
     def __init__(self, path, preset):
         self.c = canvas.Canvas(path, pagesize=(PAGE_W * mm, PAGE_H * mm))
+        self.preset = preset
         pages = " and ".join(
             f"{int(tag.marker_side)} mm IDs {tag.ids[0]}-{tag.ids[-1]}"
             for tag in PRESETS[preset]
         )
-        self.c.setTitle("End-effector AprilTag 36h11 tags for Hybrid v3")
+        self.c.setTitle(f"End-effector AprilTag 36h11 tags ({preset})")
         self.c.setAuthor("DSH")
         self.c.setSubject(f"Sparse AprilTag tags: {pages}, A4 portrait")
 
@@ -154,10 +164,11 @@ class Sheet:
             8.8, 174,
         )
         ids = f"{tagset.ids[0]}–{tagset.ids[-1]}"
+        board = "Tag6-150 的 ID 0–35" if self.preset == "tag6" else "V3 的 ID 0–15"
         self.fit_text(
             18, 270.4,
             f"DICT_APRILTAG_36h11 · ID {ids} · 黑方块边长 {tagset.marker_side:.1f} mm"
-            " · 与固定板 V3 的 ID 0–15 不冲突",
+            f" · 与固定板 {board} 不冲突",
             8.0, 174,
         )
 
@@ -206,11 +217,18 @@ class Sheet:
             self.fit_text(x, 63.5 - i * 5.2, line, size, 60)
 
         ids = f"{tagset.ids[0]}–{tagset.ids[-1]}"
+        if self.preset == "tag6":
+            board_note = ("固定板 Tag6-150（AprilGrid 6×6）：标签 16.5 mm / 间距 4.95 mm / "
+                          "DICT_APRILTAG_36h11 ID 0–35。")
+            overlap_note = "与 Tag6-150 板 ID 不重叠，可混用。"
+        else:
+            board_note = ("固定板 V3（hybrid_v3）：ChArUco 5×6 / 方格 24 mm / DICT_5X5_100 ID 0–14；"
+                          "AprilGrid 4×4 / 标签 24 mm / DICT_APRILTAG_36h11 ID 0–15。")
+            overlap_note = "与 V3 板 ID 不重叠，可混用。"
         notes = (
-            "固定板 V3（hybrid_v3）：ChArUco 5×6 / 方格 24 mm / DICT_5X5_100 ID 0–14；"
-            "AprilGrid 4×4 / 标签 24 mm / DICT_APRILTAG_36h11 ID 0–15。",
+            board_note,
             f"末端标签：DICT_APRILTAG_36h11；本页 ID {ids}（{tagset.marker_side:.0f} mm 黑方块）；"
-            f"{tagset.note}，与 V3 板 ID 不重叠，可混用。",
+            f"{tagset.note}，{overlap_note}",
             "OpenCV/AprilTag 的 marker length 取黑方块边长，不含白边；若实测 100 mm 尺为 M mm，"
             "全部尺寸 × M/100，最好修正打印设置重打。",
             "贴在法兰/夹爪底座等刚体上，建议 3–4 个非共面分布；不要贴在会开合的手指上。",
@@ -237,6 +255,7 @@ if __name__ == "__main__":
     ap.add_argument("--preset", choices=sorted(PRESETS), default="small")
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
-    out = args.out or f"EndEffector_AprilTag36h11_hybrid_v3_{args.preset}.pdf"
+    family = "tag6" if args.preset == "tag6" else "hybrid_v3"
+    out = args.out or f"EndEffector_AprilTag36h11_{family}_{args.preset}.pdf"
     Sheet(out, args.preset).build(args.preset)
     print("wrote", out)

@@ -42,8 +42,10 @@ class CalibrateOptions:
     # Corner refinement: 'apriltag' (most precise, needs a white quiet zone on all
     # four sides), 'subpix' (tolerates a tag that touches an edge or a finger) or 'none'.
     tag_corner_refine: str = 'apriltag'
-    # Optional fixed scene board (often the Hybrid v3 sheet).  It may be hidden
+    # Optional fixed scene board ('hybrid' or 'aprilgrid').  It may be hidden
     # behind the arm in some frames; missing detections are skipped, not fatal.
+    # 'aprilgrid' uses scene_board_preset='tag6_150' and scene_square_size as the
+    # measured tag black-square edge (0 keeps the nominal 16.5 mm).
     scene_board: str = ''
     scene_board_preset: str = ''
     scene_squares: list = field(default_factory=lambda: [5, 6])

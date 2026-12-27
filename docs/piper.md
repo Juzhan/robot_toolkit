@@ -233,7 +233,7 @@ rtk task piper_calibrate      # 空格=采集一帧，s=求解并保存，q=退�
 - `handeye` 需要 `robot.options.tcp_offset` 正确（否则外参偏一个固定量）；
 - `intrinsics` 只采棋盘视角、不读机器人位姿；
 - 输出为 `CalibrationStore` JSON，`rtk calib-show <path>` 可查看摘要；
-- 标定板可用 `assets/board_charuco_300dpi.pdf`（ChArUco）或任意 9×6 棋盘，按实际内角点改 `pattern`。
+- 标定板可用 `assets/board_charuco_300dpi.pdf`（ChArUco）或任意 9×6 棋盘，按实际内角点改 `pattern`；固定场景板也可用 `assets/AprilGrid_Tag6_150mm_16.5mm_A4.pdf`（`scene_board: "aprilgrid"`, `scene_board_preset: "tag6_150"`，末端标签用 `assets/EndEffector_AprilTag36h11_tag6.pdf` 的 ID 36–43）。
 
 需要**全自动扫描**时用 `configs/tasks/piper_calibrate_auto.json`（单臂、主机可控，会移动机械臂）：
 
