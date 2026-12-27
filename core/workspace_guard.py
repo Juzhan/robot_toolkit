@@ -98,14 +98,18 @@ class WorkspaceGuard:
         first = np.asarray(self.fk(start), float)
         self.check_position(first, tolerance_m=self.START_TOLERANCE_M)
         hard_box, hard_floor = (max(0.0, value) for value in self.excess(first))
-        soft_box, soft_floor = (max(0.0, value) for value in self.excess(first, clearance_m))
+        soft_box, soft_floor = ((hard_box, hard_floor) if clearance_m == 0 else
+                                tuple(max(0.0, value) for value in self.excess(first, clearance_m)))
         eps = 1e-9
-        for i in range(steps+1):
-            tcp = first if i == 0 else np.asarray(self.fk(start+(target-start)*i/steps), float)
+        # The start was checked above and defines both reference bounds.
+        for i in range(1, steps+1):
+            tcp = np.asarray(self.fk(start+(target-start)*i/steps), float)
             box, floor = self.excess(tcp)
             if box > hard_box + eps or floor > hard_floor + eps:
                 self.check_position(tcp)
                 raise SafetyViolation('path goes further outside the workspace than it started')
+            if clearance_m == 0:
+                continue
             box, floor = self.excess(tcp, clearance_m)
             if box > soft_box + eps:
                 raise SafetyViolation('path lacks reserved TCP tracking clearance')

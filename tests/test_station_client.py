@@ -54,3 +54,92 @@ def test_standalone_client_observes_moves_and_reuses_one_connection(client):
     assert set(sample) >= {'q', 'position_m', 'tracking_rad', 'holding', 'active'} and sample['active']
     assert remote.servo_stop()['reason'] == 'stopped'
     assert 'predicates' in remote.task('catalogue')
+
+
+def test_precomputed_path_timing_is_per_call(client):
+    module, remote, station = client
+    q = remote.read()['q']
+    path = np.stack([q + .01, q + .02])
+    with pytest.raises(module.StationError, match='length'):
+        remote.move_joints(path, segment_lengths=[.01])
+    np.testing.assert_allclose(station.read().q, q)
+    assert remote.move_joints(path, segment_lengths=[.01, .01])['accepted']
+    assert remote.move_joints(q)['accepted']
+
+
+def test_axis_sync_is_opt_in_and_rechecks_adjusted_path(client, monkeypatch):
+    from robot_toolkit.errors import SafetyViolation
+    module, remote, station = client
+    q = remote.read()['q']
+    target = q + .02
+    with pytest.raises(module.StationError, match='unavailable'):
+        remote.move_joints(target, axis_sync=True)
+    calls = []
+    def adjust(path, dt, speed, accel):
+        calls.append(path.copy())
+        altered = path.copy()
+        altered[1, 0] = 1000.
+        return altered
+
+    def guard(start, end):
+        if end[0] > 1.:
+            raise SafetyViolation('workspace limit')
+
+    monkeypatch.setattr(station.robot, 'check_workspace_path', guard, raising=False)
+    monkeypatch.setattr(station.robot, 'synchronize_joint_path', adjust, raising=False)
+    with pytest.raises(module.StationError, match='limit'):
+        remote.move_joints(target, axis_sync=True)
+    np.testing.assert_allclose(station.read().q, q)
+    assert remote.move_joints(target)['accepted'] and len(calls) == 1
+
+
+def test_axis_sync_receipt_is_scoped_to_one_motion(client, monkeypatch):
+    from robot_toolkit.robot.agx_piper import piper_axis_sync
+    _, remote, station = client
+    monkeypatch.setattr(station.robot, 'synchronize_joint_path', piper_axis_sync, raising=False)
+    start = remote.read()['q']
+    goal = start + np.array([0., .15, .075, .01, -.02, .005])
+    result = remote.move_joints(goal, speed=.25, accel=.5, axis_sync=True)
+    assert result['outcome'] == 'completed'
+    assert max(result['diagnostics']['axis_sync_max_offset_rad']) > 0
+    result = remote.move_joints(start, speed=.25, accel=.5)
+    assert 'axis_sync_max_offset_rad' not in result['diagnostics']
+
+
+def test_axis_sync_automatic_and_explicit_opt_out(client, monkeypatch):
+    _, remote, station = client
+    robot = station.robot
+    monkeypatch.setattr(robot, 'prefers_axis_sync', True, raising=False)
+    monkeypatch.setattr(robot, 'station_axis_sync', True, raising=False)
+    monkeypatch.setattr(robot, 'collision', object(), raising=False)
+    monkeypatch.setattr(robot, 'synchronize_joint_path', lambda q, *args: q + .002 * np.sin(np.linspace(0, np.pi, len(q)))[:, None], raising=False)
+    start = remote.read()['q']
+    target = start + [.02, .05, 0, 0, 0, 0]
+    def move(goal, **kw):
+        here = remote.read()['q']
+        return remote.move_joints([(goal + here) / 2, goal], **kw)['diagnostics']
+
+    assert move(target)['axis_sync_period_s'] == .01
+    assert 'axis_sync_period_s' not in move(start, axis_sync=False)
+    assert 'axis_sync_period_s' not in move(start + [.02, 0, 0, 0, 0, 0])
+
+    def unavailable(*args):
+        raise ValueError('outside calibration')
+
+    monkeypatch.setattr(robot, 'synchronize_joint_path', unavailable)
+    assert move(target + [.01, 0, 0, 0, 0, 0])['axis_sync_skipped'] == 'outside calibration'
+
+
+def test_scaled_path_uses_existing_checks_and_never_speeds_up(client):
+    module, remote, station = client
+    start = remote.read()['q']
+    path = [start + .01, start]
+    for value in (0, -1, 17, .5, True):
+        with pytest.raises(module.StationError, match='slowdown'):
+            remote.move_joints(path, slowdown=value)
+    with pytest.raises(module.StationError, match='multi-waypoint'):
+        remote.move_joints(start, slowdown=3)
+    normal = remote.move_joints(path)['diagnostics']
+    scaled = remote.move_joints(path, slowdown=3)['diagnostics']
+    assert scaled['slowdown'] == 3
+    assert scaled['execution']['samples'] == 3 * (normal['execution']['samples'] - 1) + 1

@@ -187,6 +187,23 @@ def test_mock_backend_contract():
     robot.disconnect()
 
 
+@pytest.mark.parametrize('interface,flag,expected', [
+    ('socketcan', None, None),
+    ('socketcan', '0', None),
+    ('socketcan', '1', True),
+    ('agx_cando', '1', None),
+])
+def test_can_monitor_is_opt_in_and_socketcan_only(monkeypatch, interface, flag, expected):
+    monkeypatch.setitem(sys.modules, 'pyAgxArm', _fake_sdk())
+    if flag is None:
+        monkeypatch.delenv('RTK_PIPER_CAN_LOOPBACK', raising=False)
+    else:
+        monkeypatch.setenv('RTK_PIPER_CAN_LOOPBACK', flag)
+    robot = AgxPiperRobot(AgxPiperConfig(interface=interface), mock=False)
+    robot._open_sdk('default')
+    assert robot._sdk_config.get('local_loopback') is expected
+
+
 def test_real_backend_with_fake_sdk(monkeypatch):
     monkeypatch.setitem(sys.modules, 'pyAgxArm', _fake_sdk())
     _FakeFactory.arm = _FakeArm()
@@ -653,3 +670,147 @@ def test_robokit_ik_round_trip():
     unreachable = pose.copy()
     unreachable[:3] = [2.0, 0.0, 0.5]
     assert len(ik.solve(unreachable)) == 0
+
+
+@pytest.mark.parametrize('response', ['planned', 'direct'])
+def test_servo_paces_early_ticks_without_losing_targets(monkeypatch, response):
+    from robot_toolkit.robot import agx_piper
+
+    clock = [1.]
+    calls = []
+    arm = _FakeArm()
+    robot = AgxPiperRobot(AgxPiperConfig(ik_backend='none'))
+    robot._robot = arm
+    robot._connected = robot._enabled = True
+    robot.set_servo_response(response)
+
+    def record(q):
+        calls.append((clock[0], q[0]))
+
+    setattr(arm, 'move_js' if response == 'direct' else 'move_j', record)
+    monkeypatch.setattr(agx_piper, 'time', types.SimpleNamespace(
+        monotonic=lambda: clock[0], perf_counter=lambda: clock[0],
+        sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds)))
+    monkeypatch.setattr('robot_toolkit.control.stream.wait_until',
+                        lambda at: agx_piper.time.sleep(at - agx_piper.time.perf_counter()))
+    # Alternating 9.9/10.1 ms, then a pause and a burst. Include the last point.
+    for i, at in enumerate([1., 1.0099, 1.020, 1.0299, 1.040, 2., 2.001]):
+        clock[0] = max(clock[0], at)
+        assert robot.servo_j([i / 1000] * 6, .01)
+    assert [q for _, q in calls] == [i / 1000 for i in range(7)]
+    np.testing.assert_allclose([t for t, _ in calls], [1., 1.01, 1.02, 1.03, 1.04, 2., 2.01])
+
+
+def test_stop_cancels_piper_sample_waiting_for_dispatch(monkeypatch):
+    from robot_toolkit.robot import agx_piper
+
+    robot = AgxPiperRobot(AgxPiperConfig(ik_backend='none'))
+    robot._robot = arm = _FakeArm()
+    robot._connected = robot._enabled = True
+    robot.last_servo_dispatch_at = 1.
+    monkeypatch.setattr(agx_piper, 'time', types.SimpleNamespace(
+        monotonic=time.monotonic, perf_counter=lambda: 1.009, sleep=lambda seconds: robot.stop_motion()))
+    monkeypatch.setattr('robot_toolkit.control.stream.wait_until',
+                        lambda at: agx_piper.time.sleep(at - agx_piper.time.perf_counter()))
+    hold = arm.q.copy()
+    assert not robot.servo_j([.3] * 6, .01)
+    assert arm.commands == [hold]
+    assert robot.last_servo_dispatch_at == 1.
+
+
+def test_pacing_does_not_send_after_long_scheduler_stall(monkeypatch):
+    from robot_toolkit.robot import agx_piper
+    from robot_toolkit.errors import RobotUnavailable
+
+    robot = AgxPiperRobot(AgxPiperConfig(ik_backend='none'))
+    robot._robot = arm = _FakeArm()
+    robot._connected = robot._enabled = True
+    robot.last_servo_dispatch_at = 1.
+    clock = [1.009]
+    monkeypatch.setattr(agx_piper, 'time', types.SimpleNamespace(
+        perf_counter=lambda: clock[0], sleep=lambda seconds: clock.__setitem__(0, 2.)))
+    monkeypatch.setattr('robot_toolkit.control.stream.wait_until',
+                        lambda at: agx_piper.time.sleep(at - agx_piper.time.perf_counter()))
+    with pytest.raises(RobotUnavailable, match='deadline'):
+        robot.servo_j([.3] * 6, .01)
+    assert arm.commands == []
+
+
+def test_passive_scan_reports_joint_frame_gaps(monkeypatch):
+    bus = _FakeBus([_frame(i, t) for t in (0., .01, .02, .04) for i in (0x155, 0x156, 0x157)])
+    _fake_can(monkeypatch, bus)
+    report = scan_piper_can(seconds=.2)
+    for node in report['nodes']:
+        assert node['gap_ms_p50_p95_p99_max'] == pytest.approx([10, 19, 19.8, 20])
+
+
+def test_piper_axis_sync_preserves_clock_range_endpoints_and_limits():
+    from robot_toolkit.control.trajectory import min_jerk, check_trajectory, TrajectoryLimits
+    from robot_toolkit.robot.agx_piper import piper_axis_sync
+    q = min_jerk(np.zeros(6), [0, 1, -.8, .5, .2, -.1], .01, 1., 2.)
+    out = piper_axis_sync(q, .01, 1., 2.)
+    assert out.shape == q.shape
+    np.testing.assert_array_equal(out[[0, -1]], q[[0, -1]])
+    np.testing.assert_array_equal(out[:, :2], q[:, :2])
+    assert np.max(abs(out-q)) <= .03
+    assert np.all(out.min(axis=0) >= q.min(axis=0))
+    assert np.all(out.max(axis=0) <= q.max(axis=0))
+    assert np.all(np.abs(out[len(q)//2, 2:]) < np.abs(q[len(q)//2, 2:]))
+    check_trajectory(out, .01, TrajectoryLimits(1., 2.))
+    with pytest.raises(ValueError, match='speed range'):
+        piper_axis_sync(q*1.5, .01, 3., 6.)
+    with pytest.raises(ValueError, match='100 Hz'):
+        piper_axis_sync(q, .005, 1., 2.)
+
+
+def test_axis_sync_reduces_cross_track_error_in_speed_dependent_lag_model():
+    from robot_toolkit.control.trajectory import min_jerk
+    from robot_toolkit.robot.agx_piper import piper_axis_sync
+
+    goal = np.array([0., 1., -.8, .5, -.2, .08])
+    path = min_jerk(np.zeros(6), goal, .01, 1., 2.)
+    t = np.arange(len(path)) * .01
+
+    def deviation(q):
+        lag = .025 + .08 * np.abs(np.gradient(q, .01, axis=0))
+        tracked = np.stack([np.interp(t, t + delay, col)
+                            for col, delay in zip(q.T, lag.T)], axis=1)
+        progress = tracked @ goal / (goal @ goal)
+        return np.linalg.norm(tracked - progress[:, None] * goal)
+
+    assert deviation(piper_axis_sync(path, .01, 1., 2.)) < .4 * deviation(path)
+
+
+def test_piper_axis_sync_period_is_scoped_and_preserves_motion_limits():
+    from robot_toolkit.control.trajectory import check_trajectory, retime, TrajectoryLimits
+    robot = AgxPiperRobot(AgxPiperConfig(ik_backend='none'), mock=True)
+    assert robot.axis_sync_period == .01
+    goal = np.array([0., 1.2, -1., .6, -.2, .08])
+    limits = TrajectoryLimits(3., 2., prefer_cruise=True)
+    motions = []
+    for dt in (.01, .007):
+        robot.config.command_hz = 1 / dt
+        assert robot.axis_sync_period == dt
+        q = retime([np.zeros(6), goal], dt, limits)
+        cmd = robot.synchronize_joint_path(q, dt, 3., 2.)
+        check_trajectory(cmd, dt, limits)
+        assert np.max(abs(cmd - q)) <= .03
+        np.testing.assert_allclose(cmd[[0,-1]], q[[0,-1]])
+        motions.append(cmd)
+    assert abs((len(motions[0])-1)*.01 - (len(motions[1])-1)*.007) < .01
+    with pytest.raises(ValueError, match='matching rate'):
+        robot.synchronize_joint_path(motions[0], .01, 3., 2.)
+
+
+def test_station_rate_applies_only_to_calibrated_ticks():
+    robot = AgxPiperRobot(AgxPiperConfig(ik_backend='none'), mock=False)
+    assert robot.axis_sync_period == .01
+    robot.station_axis_sync = True
+    assert robot.axis_sync_period == .007
+    assert robot.servo_dispatch_hz(.01) == 100.
+    assert robot.servo_dispatch_hz(.007) == 1 / .007
+    robot.set_servo_response('direct')
+    assert robot.axis_sync_period == .01
+    robot.set_servo_response('planned')
+    robot.config.command_hz = 80
+    assert robot.servo_dispatch_hz(.007) == 80

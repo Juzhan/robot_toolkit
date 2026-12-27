@@ -428,6 +428,23 @@ class DrakeCollisionGuard(JointPathGuard):
                     counts[key] = counts.get(key, 0) + 1
         return midpoint | {key for key, count in counts.items() if count >= 0.95 * samples}
 
+    def check_path(self, start, target, clearance_m=0.):
+        """Test the same samples as clearances(), querying only relevant pairs."""
+        if not np.isfinite(clearance_m) or clearance_m < 0:
+            raise SafetyViolation('invalid path clearance')
+        path, _ = self._path(start, target)
+        required = self.margin_m + clearance_m
+        # _effective adds the buffer to self distances, so their physical
+        # threshold is the self margin, even with a large obstacle buffer.
+        radius = max(required, self._self_margin or 0.) + 1e-9
+        with self._lock:
+            for q in path:
+                for pair in self._pairs(q, radius):
+                    distance, link, obstacle = self._effective(pair, clearance_m)
+                    if distance < required:
+                        raise SafetyViolation(self.describe_clearance(
+                            distance, link, obstacle, clearance_m))
+
     def clearances(self, qs, buffer_m=0.):
         """Closest link/obstacle or link/link distance (against ``margin_m``) per joint vector.
 

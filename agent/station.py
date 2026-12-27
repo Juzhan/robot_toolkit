@@ -183,6 +183,13 @@ class Station:
         task = load_task_config(task) if isinstance(task, str) else task
         options = options or task.agent
         robot = build_robot(task.robot, mock=mock)
+        # Only a guarded station with no explicit transport limit uses the
+        # calibrated high-rate stream. Leave the task and device profile intact.
+        inner = getattr(robot, 'inner', robot)
+        if (not mock and getattr(robot, 'collision', None) is not None
+                and getattr(inner, 'prefers_axis_sync', False)
+                and isinstance(task.robot, dict) and 'command_hz' not in task.robot.get('options', {})):
+            inner.station_axis_sync = True
         gripper = None
         kind = str((task.gripper or {}).get('kind', '')).lower()
         if kind not in ('', 'none', 'disabled'):
@@ -452,6 +459,7 @@ class Station:
             'joint_names': list(getattr(spec, 'joint_names', []) or []),
             'physical': self.physical, 'execute': self.execute,
             'control_site': self.options.control_site,
+            'joint_path_slowdown_max': 16,
             'rotation_radius_m': self.options.rotation_radius_m,
             'gripper': None if self.gripper is None else {
                 'min_width_m': self.gripper.min_width, 'max_width_m': self.gripper.max_width},
@@ -814,7 +822,8 @@ class Station:
             diagnostics['stillness'] = self.last_stillness
         return Receipt(accepted, outcome, stop, operator, reason, state, diagnostics)
 
-    def _line(self, T_world_control, state: StationState, start=None, seed=None) -> np.ndarray:
+    def _line(self, T_world_control, state: StationState, start=None, seed=None,
+              segment_lengths=None) -> np.ndarray:
         """IK samples along the straight line, so the goal stays on the current IK branch.
 
         The line starts at ``start``/``seed`` (a control pose and its joints) when given, else at
@@ -824,6 +833,9 @@ class Station:
         start = state.T_world_control if start is None else _matrix(start, 'start')
         dp, angle = pose_error(matrix_to_pose(start), matrix_to_pose(T))
         samples = max(1, int(np.ceil(max(dp / _LINE_SAMPLE_M, angle / _LINE_SAMPLE_RAD))))
+        if segment_lengths is not None:
+            travel = np.hypot(dp, self.options.rotation_radius_m * angle)
+            segment_lengths.extend([travel / samples] * samples)
         turn = matrix_to_rotvec(T[:3, :3] @ start[:3, :3].T)
         joints = np.asarray(state.q if seed is None else seed, float)
         waypoints = []
@@ -863,8 +875,8 @@ class Station:
             values.append(value)
         return values[0], values[1]
 
-    def _plan(self, q, waypoints, profile=None, straight=False) -> np.ndarray:
-        """Samples every ``_DT`` from ``q`` through ``waypoints`` at ``profile`` (speed, accel).
+    def _plan(self, q, waypoints, profile=None, straight=False, segment_lengths=None, dt=_DT, slowdown=1) -> np.ndarray:
+        """Samples every ``dt`` from ``q`` through ``waypoints`` at ``profile`` (speed, accel).
 
         One target with obstacles configured is planned around them (Drake trajectory
         optimization for a Drake collision guard, else RRT-Connect); a given path, or a
@@ -875,20 +887,23 @@ class Station:
         from ..control.trajectory import TrajectoryLimits, retime
 
         speed, accel = profile or (self.speed, self.accel)
-        limits = TrajectoryLimits(velocity=speed, acceleration=accel)
+        limits = TrajectoryLimits(velocity=speed, acceleration=accel,
+                                  prefer_cruise=getattr(self.robot, 'prefers_cruise', False))
         collision = getattr(self.robot, 'collision', None)
         if collision is not None and len(waypoints) == 1 and not straight:
             bounds = self.joint_limits()
             planner = make_joint_planner(collision, bounds['lower'], bounds['upper'],
-                                         limits=limits, dt=_DT)
+                                         limits=limits, dt=dt)
             try:
                 return planner.plan(q, waypoints[0])
             except PlanningFailed as exc:
                 raise Rejected(f'no collision-free path: {exc}') from exc
-        return retime(np.vstack([q, waypoints]), _DT, limits)
+        return retime(np.vstack([q, waypoints]), dt, limits, segment_lengths=segment_lengths,
+                      slowdown=slowdown)
 
     def _run(self, waypoints, state: StationState, gripper, target_pose=None, *, speed=None, accel=None,
-             straight=False, gripper_wait=True, gripper_force=None) -> Receipt:
+             straight=False, gripper_wait=True, gripper_force=None, segment_lengths=None,
+             axis_sync: bool | None = None, slowdown: int = 1) -> Receipt:
         """The one motion path: plan/time with the station profile (or the command's), check, stream."""
         self.last_command_at = time.monotonic()
         waypoints = np.asarray(waypoints, float)
@@ -913,17 +928,55 @@ class Station:
                 self._check_contact_block(here, goal)
         profile = self._profile(speed, accel)
         start = self._limited_start(state.q)
-        path = self._plan(start, waypoints, profile, straight) if len(waypoints) else start[None]
+        if type(slowdown) is not int or not 1 <= slowdown <= 16:
+            raise Rejected('slowdown must be an integer between 1 and 16')
+        if slowdown != 1 and len(waypoints) < 2:
+            raise Rejected('slowdown needs a multi-waypoint path')
+        if axis_sync is not None and not isinstance(axis_sync, bool):
+            raise Rejected('axis_sync must be boolean')
+        automatic = (axis_sync is None and len(waypoints)
+                     and getattr(self.robot, 'station_axis_sync', False)
+                     and getattr(self.robot, 'prefers_axis_sync', False)
+                     and getattr(self.robot, 'collision', None) is not None
+                     and np.count_nonzero(np.max(abs(waypoints - start), axis=0) > 1e-5) >= 2)
+        dt = getattr(self.robot, 'axis_sync_period', _DT) if axis_sync or automatic else _DT
+        path = (self._plan(start, waypoints, profile, straight, segment_lengths, dt, slowdown)
+                if len(waypoints) else start[None])
+        diagnostics = {}
+        if slowdown != 1:
+            diagnostics['slowdown'] = slowdown
         if len(path) > 1:
             self.check_joint_path(path)
+            if axis_sync or automatic:
+                sync = getattr(self.robot, 'synchronize_joint_path', None)
+                if not callable(sync):
+                    raise Rejected('axis sync unavailable for this robot')
+                try:
+                    adjusted = sync(path, dt, profile[0] / slowdown, profile[1] / slowdown**2)
+                except ValueError as exc:
+                    if not automatic:
+                        raise Rejected(str(exc)) from exc
+                    diagnostics['axis_sync_skipped'] = str(exc)
+                else:
+                    offset = np.max(abs(adjusted - path), axis=0)
+                    if automatic and offset.max() < .001:
+                        diagnostics['axis_sync_skipped'] = 'correction below 1 mrad'
+                    else:
+                        self.check_joint_path(adjusted, dense=True)
+                        diagnostics['axis_sync_period_s'] = dt
+                        diagnostics['axis_sync_max_offset_rad'] = offset.tolist()
+                        path = adjusted
+                if 'axis_sync_skipped' in diagnostics and dt != _DT:
+                    dt = _DT
+                    path = self._plan(start, waypoints, profile, straight, segment_lengths, dt, slowdown)
+                    self.check_joint_path(path)
         self._prepare()
-        diagnostics = {}
         if len(path) > 1:
             diagnostics['joint_jump_rad'] = float(np.max(np.abs(path[-1] - state.q)))
             contact = None
             try:
                 with self._contact_watch() as contact:
-                    result = self._stream(path, float(np.max(np.abs(start - state.q), initial=0.0)))
+                    result = self._stream(path, float(np.max(np.abs(start - state.q), initial=0.0)), dt)
             except Exception as exc:
                 return self._receipt(False, 'unknown', 'stream_error', stop=self.stationary(),
                                      error=f'{type(exc).__name__}: {exc}', **diagnostics)
@@ -1140,17 +1193,17 @@ class Station:
                               memory=getattr(self, '_contact_memory', None),
                               **getattr(self, '_contact_monitor', {}))
 
-    def _stream(self, path, start_offset: float = 0.0) -> dict:
+    def _stream(self, path, start_offset: float = 0.0, dt: float = _DT) -> dict:
         """Stream ``path``; ``start_offset`` is how far ``_limited_start`` moved its first sample."""
         from ..control.trajectory import run_trajectory
 
         self._abort.clear()
         self._streaming = True
         try:
-            return run_trajectory(self.robot, path, _DT, wait=True, abort_event=self._abort,
+            return run_trajectory(self.robot, path, dt, wait=True, abort_event=self._abort,
                                   start_tolerance=0.02 + start_offset,
                                   tolerance=self.options.joint_tolerance_rad,
-                                  timeout=len(path) * _DT + self.options.move_timeout_s,
+                                  timeout=len(path) * dt + self.options.move_timeout_s,
                                   stream_limits=getattr(self.robot, 'stream_limits', None)).as_dict()
         finally:
             self._streaming = False
@@ -1288,7 +1341,7 @@ class Station:
                            f'beyond agent.start_limit_tolerance_rad {tolerance}; move it back by hand')
         return inside
 
-    def check_joint_path(self, path) -> dict:
+    def check_joint_path(self, path, *, dense=False) -> dict:
         """Refuse a joint path that breaks the joint limits or the workspace box."""
         path = [np.asarray(joints, float).ravel() for joints in path]
         if path:
@@ -1310,27 +1363,34 @@ class Station:
                     joint = int(np.argmax(depth - allowed))
                     raise Rejected(f'path comes within {margin} rad of joint {joint + 1} limit')
         if hasattr(self.robot, 'check_workspace_path'):
+            stride = 1 if dense else 10
             for index in range(1, len(path)):
-                if index % 10 == 0 or index == len(path) - 1:
+                if index % stride == 0 or index == len(path) - 1:
                     # Checked before dispatch, so nothing moved: a refusal, not an unknown outcome.
                     try:
-                        self.robot.check_workspace_path(path[max(0, index - 10)], path[index])
+                        self.robot.check_workspace_path(path[max(0, index - stride)], path[index])
                     except SafetyViolation as exc:
                         raise Rejected(str(exc)) from exc
         return {'samples': len(path)}
 
     def move_joints(self, joints, gripper: float | None = None, *, speed: float | None = None,
-                    accel: float | None = None) -> Receipt:
+                    accel: float | None = None, segment_lengths=None, axis_sync: bool | None = None,
+                    slowdown: int = 1) -> Receipt:
         """Move through one joint target or a sequence of them, timed by the station profile.
 
         A planned path (any constraints, e.g. a straight tool line) arrives here as joints.
         ``speed``/``accel`` (rad/s, rad/s^2) time this command instead of the profile (see
-        ``_profile``); every other check is the same.
+        ``_profile``); every other check is the same. For precomputed IK, supply one
+        travel length per target, including the first step from the current pose.
+        On a guarded Piper X, intermediate samples may be delay compensated.
+        Pass axis_sync=False to preserve the nominal joint path.
+        slowdown stretches a multi-waypoint profile before lag compensation.
         """
         refusal = self._admit()
         if refusal is not None:
             return refusal
-        return self._run(joints, self.read(), gripper, speed=speed, accel=accel)
+        return self._run(joints, self.read(), gripper, speed=speed, accel=accel,
+                         segment_lengths=segment_lengths, axis_sync=axis_sync, slowdown=slowdown)
 
     def move_pose(self, T_world_control, gripper: float | None = None, *, speed: float | None = None,
                   accel: float | None = None) -> Receipt:
@@ -1363,12 +1423,13 @@ class Station:
             raise Rejected('a path needs at least one pose')
         state = self.read()
         waypoints, start, seed = [], state.T_world_control, state.q
+        lengths = []
         for pose in poses:
-            segment = self._line(pose, state, start=start, seed=seed)
+            segment = self._line(pose, state, start=start, seed=seed, segment_lengths=lengths)
             waypoints.extend(segment)
             start, seed = pose, segment[-1]
         return self._run(np.stack(waypoints), state, gripper, target_pose=poses[-1], speed=speed,
-                         accel=accel, straight=True)
+                         accel=accel, straight=True, segment_lengths=lengths)
 
     def nudge(self, delta_m=(0.0, 0.0, 0.0), rotate_rad=(0.0, 0.0, 0.0), *, frame: str = 'world',
               gripper: float | None = None, speed: float | None = None, accel: float | None = None) -> Receipt:

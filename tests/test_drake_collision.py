@@ -106,3 +106,20 @@ def test_a_wrist_camera_rides_on_its_link_without_hiding_the_link_pairs():
     checked.check_position(HOME)
     with pytest.raises(ConfigurationError):
         guard(attached=[{'link': 'link6', 'camera': 'none', 'camera_calibration': camera['camera_calibration']}])
+
+
+def test_threshold_query_matches_full_distances_on_all_path_samples():
+    table = {'type': 'plane', 'name': 'table', 'point': [0, 0, -.0065], 'normal': [0, 0, 1],
+             'ignore_links': ['link1', 'gripper_base', 'gripper_link1', 'gripper_link2']}
+    checked = guard(self_collision={'margin_m': .003}, obstacles=[table])
+    rng = np.random.default_rng(12)
+    for reserve in (0., .01, .04):
+        for q in [HOME, GRASP, PRESSED, *rng.uniform(*LIMITS, size=(32, 6))]:
+            end = np.array(q) + rng.uniform(-.04, .04, 6)
+            samples, _ = checked._path(q, end)
+            unsafe = np.any(checked.clearances(samples, reserve) < checked.margin_m + reserve)
+            if unsafe:
+                with pytest.raises(SafetyViolation):
+                    checked.check_path(q, end, reserve)
+            else:
+                checked.check_path(q, end, reserve)

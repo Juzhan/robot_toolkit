@@ -15,6 +15,7 @@ Hardware SDKs are imported lazily.
 from __future__ import annotations
 
 import importlib.util
+import os
 import platform
 import time
 from dataclasses import dataclass, field, replace
@@ -97,6 +98,7 @@ class AgxPiperConfig:
     native_full_speed_rad_s: float = 3.6
     # Below 5 % the joints stick-slip (3 %: two mid-move stalls, 54 ms feedback gaps).
     native_min_speed_percent: int = 5
+    # Maximum joint SDK dispatch rate. Early samples wait, zero disables pacing.
     command_hz: float = 100.0
     # The host trajectory sets the pace; a lower firmware cap made move_j lag (20 %: 0.15 rad at 0.5 rad/s).
     servo_speed_percent: int = 100
@@ -109,9 +111,11 @@ class AgxPiperConfig:
 class AgxPiperRobot(RobotBackend):
     """RobotBackend implementation for AgileX Piper/Piper X."""
 
-    # Host min-jerk streaming is the default: smooth, monitored every tick. The native
+    # Host trajectory streaming is the default, monitored every tick. The native
     # planner stays available with use_native=True (one target, firmware interpolates).
     prefers_native_move_j = False
+    prefers_cruise = True
+    station_axis_sync = False
 
     @property
     def stream_limits(self):
@@ -151,7 +155,9 @@ class AgxPiperRobot(RobotBackend):
         self._auto_motion_mode = True
         self._last_q = None
         self._last_stamp = None
-        self._last_servo_at = 0.0
+        self.last_servo_dispatch_at: float | None = None  # perf_counter at SDK entry
+        self.last_servo_ready_at: float | None = None  # before backend pacing
+        self._stop_generation = 0
         self._sdk_speed_percent = None
         # 'planned': move_j, the firmware plans toward each target (smooth, ~0.4 s to settle).
         # 'direct': move_js, the firmware follows at once; the host stream must be smooth.
@@ -264,12 +270,17 @@ class AgxPiperRobot(RobotBackend):
 
     def _open_sdk(self, firmware: str):
         sdk = self._import_sdk()
+        # Optional local observation by a separate SocketCAN logger. Keep
+        # receive_own_messages disabled on the driver's own socket.
+        monitor = (self._interface() == 'socketcan'
+                   and os.environ.get('RTK_PIPER_CAN_LOOPBACK') == '1')
         cfg = sdk.create_agx_arm_config(
             robot=self._model(sdk),
             firmeware_version=self._firmware(sdk, firmware),
             interface=self._interface(),
             channel=self._channel(),
             bitrate=int(self.config.bitrate),
+            **({'local_loopback': True} if monitor else {}),
         )
         self._sdk_config = cfg
         robot = sdk.AgxArmFactory.create_arm(cfg)
@@ -435,6 +446,8 @@ class AgxPiperRobot(RobotBackend):
             raise
 
     def _close_sdk(self):
+        self._stop_generation += 1
+        self.last_servo_dispatch_at = None
         robot, self._robot = self._robot, None
         self._effector = None
         if robot is not None:
@@ -826,6 +839,29 @@ class AgxPiperRobot(RobotBackend):
             except Exception:
                 pass
 
+    @property
+    def axis_sync_period(self):
+        """Only the calibrated station stream or an explicit matching rate uses 7 ms."""
+        return .007 if self.servo_dispatch_hz(.007) == 1. / .007 else .01
+
+    def servo_dispatch_hz(self, dt):
+        if dt == .007 and self.station_axis_sync and self.prefers_axis_sync:
+            return 1. / .007
+        return self.config.command_hz
+
+    @property
+    def prefers_axis_sync(self):
+        """Automatic compensation is calibrated for 100 Hz Piper X station moves."""
+        return (not self.mock and self.config.model == 'piper_x' and self.servo_response == 'planned'
+                and self.config.servo_speed_percent == 100 and self.config.command_hz == 100.)
+
+    def synchronize_joint_path(self, path, dt, speed, accel):
+        """Apply the measured Piper X J-mode lag model before path validation."""
+        if (self.config.model != 'piper_x' or self.servo_response != 'planned'
+                or self.config.servo_speed_percent != 100 or self.servo_dispatch_hz(dt) != 1. / dt):
+            raise ValueError('axis sync requires Piper X planned response at the matching rate and 100 percent')
+        return piper_axis_sync(path, dt, speed, accel)
+
     def set_servo_response(self, response: str) -> None:
         """Choose how ``servo_j`` targets are followed: ``planned`` or ``direct`` (see __init__)."""
         if response not in ('planned', 'direct'):
@@ -835,24 +871,41 @@ class AgxPiperRobot(RobotBackend):
     def servo_j(self, joints, dt: float) -> bool:
         if self.mock:
             return self._mock_robot.servo_j(joints, dt)
-        if self._robot is None or not self._connected:
-            raise RobotUnavailable('Piper SDK is not connected')
-        if not self._enabled or self._freedrive:
-            raise RobotUnavailable('Piper 未处于受控使能状态；先退出 freedrive 并 enable()')
+        generation = self._stop_generation
+        self._check_motion_ready()
         target = np.asarray(joints, dtype=float).reshape(-1)
         if target.shape != (self.spec.dof,):
             raise ValueError(f'expected {self.spec.dof} joints, got {target.shape}')
-        now = time.monotonic()
-        if self.config.command_hz > 0 and now - self._last_servo_at < 1.0 / self.config.command_hz:
-            return True
+        # Host ticks can arrive just before the 10 ms boundary. Dropping such
+        # samples also loses the last goal and makes a smooth stream stutter.
+        self.last_servo_ready_at = time.perf_counter()
+        previous = self.last_servo_dispatch_at
+        hz = self.servo_dispatch_hz(dt)
+        if previous is not None and hz > 0:
+            deadline = previous + 1.0 / hz
+            remaining = deadline - time.perf_counter()
+            if remaining > 0:
+                if remaining > self.stream_limits.max_servo_gap_s:
+                    raise RobotUnavailable('Piper command interval exceeds the servo gap limit')
+                from ..control.stream import wait_until
+                wait_until(deadline)
+                self._check_motion_ready()
+                if generation != self._stop_generation:
+                    return False
+                if time.perf_counter() - previous > self.stream_limits.max_servo_gap_s:
+                    raise RobotUnavailable('Piper missed the servo deadline while pacing')
         self._apply_speed_percent(self.config.servo_speed_percent)
         direct = self.servo_response == 'direct'
         self._ensure_motion_mode('js' if direct else 'j')
-        self._last_servo_at = now
+        values = target.tolist()
+        if generation != self._stop_generation:
+            return False
+        now = time.perf_counter()
         try:
-            (self._robot.move_js if direct else self._robot.move_j)([float(value) for value in target])
+            (self._robot.move_js if direct else self._robot.move_j)(values)
         except Exception as exc:
             raise RobotUnavailable(f'Piper {"move_js" if direct else "move_j"} failed: {exc}') from exc
+        self.last_servo_dispatch_at = now
         return True
 
     def move_j(self, joints, speed=None, accel=None, wait=True, rate_hz=100.0,
@@ -946,6 +999,7 @@ class AgxPiperRobot(RobotBackend):
 
         ``deceleration`` is not implemented by this position-target transport.
         """
+        self._stop_generation += 1
         if self.mock:
             return True
         if self._robot is None:
@@ -964,6 +1018,7 @@ class AgxPiperRobot(RobotBackend):
             return False
 
     def emergency_stop(self) -> bool:
+        self._stop_generation += 1
         if self.mock:
             self._enabled = False
             return True
@@ -1183,6 +1238,7 @@ def scan_piper_can(interface: str = 'auto', channel: str = 'auto',
     budget = max(0.2, float(seconds))
     frames = 0
     stats: dict[int, dict] = {}
+    joint_gaps = {can_id: [] for can_id in (0x155, 0x156, 0x157)}
     try:
         deadline = time.monotonic() + budget
         while True:
@@ -1205,6 +1261,8 @@ def scan_piper_can(interface: str = 'auto', channel: str = 'auto',
                     'dlc': int(message.dlc),
                     'data': bytes(message.data),
                 }
+            if record['count'] and can_id in joint_gaps:
+                joint_gaps[can_id].append(1000 * (float(message.timestamp) - record['last']))
             record['count'] += 1
             record['last'] = float(message.timestamp)
     finally:
@@ -1224,6 +1282,9 @@ def scan_piper_can(interface: str = 'auto', channel: str = 'auto',
             'dlc': record['dlc'],
             'data': record['data'].hex(' '),
         })
+        if joint_gaps.get(can_id):
+            nodes[-1]['gap_ms_p50_p95_p99_max'] = np.percentile(
+                joint_gaps[can_id], [50, 95, 99, 100]).tolist()
 
     leader = any(0x155 <= node['id'] <= 0x157 for node in nodes)
     follower = any(0x2A1 <= node['id'] <= 0x2A7 or 0x251 <= node['id'] <= 0x256
@@ -1234,7 +1295,8 @@ def scan_piper_can(interface: str = 'auto', channel: str = 'auto',
                   if low <= node['id'] <= high and node['hz'] and node['hz'] >= 1.6 * nominal]
     if leader and follower:
         arms = 2
-        notes.append('同时看到 0x155-0x157（主臂关节广播）和从臂反馈：总线上是主从两台手臂')
+        notes.append('同时收到关节目标和从臂反馈。0x155-0x157 也可能来自本机 SDK 回环，'
+                     '运动期间不能据此确认有第二台手臂。')
     elif follower:
         arms = 1
         notes.append('只看到从臂反馈，没有 0x155-0x157 主臂广播：总线上 1 台手臂')
@@ -1323,3 +1385,50 @@ def set_piper_linkage(role: str, interface: str = 'auto', channel: str = 'auto',
         'data': payload.hex(' '),
         'note': '该帧是广播：主从并线的总线上两台手臂都会收到，恢复时请只给目标手臂上电',
     }
+
+
+def piper_axis_sync(path, dt, speed, accel):
+    """Experimental relative lag compensation for Piper X J-mode paths.
+
+    Measured CAN lag grows by about 80 ms per rad/s. The common latency
+    cancels. Delay faster-responding joints relative to the slowest response,
+    without extrapolation. Check both paths for collisions before use.
+    """
+    from ..control.trajectory import TrajectoryLimits, check_trajectory
+
+    q = np.asarray(path, dtype=float)
+    if (q.ndim != 2 or q.shape[1] != 6 or dt not in (.007, .01) or
+            not 0 < speed <= 3 or not 0 < accel <= 6):
+        raise ValueError('axis sync expects six joints, 100 Hz or 7 ms and bounded positive limits')
+    limits = TrajectoryLimits(speed, accel)
+    peaks = check_trajectory(q, dt, limits)
+    if np.max(peaks['velocity']) > 1.21:
+        raise ValueError('axis sync exceeds the measured speed range')
+    # Smooth changes of the leading axis. Fade at both ends to preserve
+    # boundary conditions and skip moves shorter than the two fades.
+    fade_ticks = round(.30 / dt)
+    if len(q) < 2 * fade_ticks + 1:
+        return q.copy()
+    v = np.abs(np.gradient(q, dt, axis=0))
+    delay = .080 * (v.max(axis=1, keepdims=True) - v) / dt
+    kernel = np.hanning(2 * round(.18 / dt) + 1)
+    kernel /= kernel.sum()
+    delay = np.stack([np.convolve(column, kernel, 'same') for column in delay.T], axis=1)
+    ticks = np.arange(len(q), dtype=float)
+    fade = np.minimum(1., np.minimum(ticks, ticks[-1] - ticks) / fade_ticks)
+    delay *= (fade**2 * (3 - 2 * fade))[:, None]
+    # Reduce only the correction if it would reverse sample order, exceed
+    # the 30 mrad offset budget, or violate the requested derivative bounds.
+    for gain in (1., .75, .5, .25):
+        sample = ticks[:, None] - gain * delay
+        if np.any(np.diff(sample, axis=0) <= 0):
+            continue
+        result = np.stack([np.interp(s, ticks, c) for s, c in zip(sample.T, q.T)], axis=1)
+        if np.max(np.abs(result - q)) > .03:
+            continue
+        try:
+            check_trajectory(result, dt, limits)
+        except ValueError:
+            continue
+        return result
+    raise ValueError('no feasible axis synchronization within the motion limits')

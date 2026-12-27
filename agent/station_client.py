@@ -215,11 +215,18 @@ class StationClient:
         """Planned move of the control point; receipt ``outcome``: completed/none/partial/unknown."""
         return self.call('station.move_pose', np.asarray(T_world_control, float), gripper=gripper)
 
-    def move_joints(self, joints, gripper: float | None = None, *, speed=None, accel=None) -> dict:
+    def move_joints(self, joints, gripper: float | None = None, *, speed=None, accel=None,
+                    segment_lengths=None, axis_sync: bool | None = None, slowdown: int = 1) -> dict:
         """Joint target(s); ``speed``/``accel`` override the station profile for this move (a fast
-        move), up to the robot's limits."""
+        move), up to the robot's limits. For precomputed IK, pass one segment length per
+        target including the initial step from the current pose."""
+        options = {} if segment_lengths is None else {'segment_lengths': np.asarray(segment_lengths, float)}
+        if type(slowdown) is not int or slowdown != 1:
+            options["slowdown"] = slowdown
+        if axis_sync is not None:
+            options["axis_sync"] = axis_sync
         return self.call('station.move_joints', np.asarray(joints, float), gripper=gripper, speed=speed,
-                         accel=accel)
+                         accel=accel, **options)
 
     def move_line(self, T_world_control, gripper: float | None = None, *, speed=None, accel=None) -> dict:
         """Straight-line move of the control point (for the last centimetres in or out)."""

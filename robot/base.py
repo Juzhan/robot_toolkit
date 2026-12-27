@@ -336,7 +336,7 @@ class RobotBackend(abc.ABC):
     def move_j(self, joints, speed: float | None = None, accel: float | None = None,
                wait: bool = True, rate_hz: float = 100.0, timeout: float | None = None,
                abort_event=None, use_native: bool = True) -> bool:
-        """Stream a min-jerk move from the current configuration to ``joints``.
+        """Stream a rest-to-rest move from the current configuration to ``joints``.
 
         ``speed`` (default 0.5 rad/s) and ``accel`` bound the peak joint
         velocity and acceleration.  The move runs through the monitored servo
@@ -347,7 +347,7 @@ class RobotBackend(abc.ABC):
         implementation is always generic.  A timeout stops motion and
         returns ``False``.
         """
-        from ..control.trajectory import min_jerk, run_trajectory
+        from ..control.trajectory import TrajectoryLimits, min_jerk, retime, run_trajectory
 
         self._motion_detail = {'reason': None, 'phase': 'interpolation'}
         if not self.capabilities.servo_j:
@@ -362,7 +362,16 @@ class RobotBackend(abc.ABC):
             return True
         speed = float(speed if speed is not None else 0.5)
         dt = 1.0 / max(1.0, float(rate_hz))
-        q = min_jerk(start, target, dt, speed, accel if accel and accel > 0 else None)
+        # Sample the profile at a rate the transport can actually deliver.
+        # Otherwise a 200 Hz plan on a 100 Hz backend takes twice as long.
+        command_hz = getattr(getattr(self, 'config', None), 'command_hz', 0.)
+        if command_hz > 0:
+            dt = max(dt, 1.0 / command_hz)
+        if getattr(self, 'prefers_cruise', False) and accel and accel > 0 and speed > 0:
+            q = retime([start.ravel(), target.ravel()], dt,
+                       TrajectoryLimits(speed, accel, prefer_cruise=True))
+        else:
+            q = min_jerk(start, target, dt, speed, accel if accel and accel > 0 else None)
         result = run_trajectory(self, q, dt, wait=wait, timeout=timeout,
                                 abort_event=abort_event,
                                 stream_limits=getattr(self, 'stream_limits', None))

@@ -133,3 +133,128 @@ def test_servo_stream_rejects_virtual_time_and_stale_state_on_hardware():
     with pytest.raises(StreamAbort, match='stale_robot_state'):
         stream.measure()
 
+
+
+def test_cartesian_cruise_preserves_joint_limits_and_constant_middle_speed():
+    angle = np.linspace(0, 2 * np.pi, 97)
+    # First two axes trace a circle, third joint changes speed along it.
+    knots = np.column_stack([.04*np.cos(angle), .04*np.sin(angle), .2*np.sin(angle)])
+    limits = TrajectoryLimits(.3, .6, 6.)
+    q = retime(knots, .01, limits, segment_lengths=np.ones(96))
+    check_trajectory(q, .01, limits)
+    np.testing.assert_allclose(q[[0, -1]], knots[[0, -1]], atol=1e-12)
+    speeds = np.linalg.norm(np.diff(q[:, :2], axis=0), axis=1) / .01
+    middle = speeds[len(q)*3//10:len(q)*7//10]
+    assert np.ptp(middle) < .001 * middle.mean()
+    assert max(speeds[0], speeds[-1]) < .001 * middle.mean()
+
+
+def test_cartesian_timing_validates_lengths_and_preserves_zero_travel_ik_adjustment():
+    knots = np.array([[0.], [.001], [.02]])
+    for lengths in ([1.], [1., -1.], [np.nan, 1.]):
+        with pytest.raises(ValueError, match='length'):
+            retime(knots, .01, TrajectoryLimits(), segment_lengths=lengths)
+    path = retime(knots, .01, TrajectoryLimits(), segment_lengths=[0., .02])
+    np.testing.assert_allclose(path[[0, -1]], knots[[0, -1]])
+
+
+def test_servo_summary_uses_dispatch_clock_and_rejects_stale_dispatch(monkeypatch):
+    from robot_toolkit.control import stream as module
+
+    hardware = SimpleNamespace(servo_j=lambda q, dt: True, last_servo_dispatch_at=1.002)
+    clock = [1.]
+    monkeypatch.setattr(module, 'time', SimpleNamespace(perf_counter=lambda: clock[0]))
+    stream = ServoStream(hardware, .01)
+    assert stream.send([0]) == 1.002
+    clock[0] = 1.009
+    hardware.last_servo_dispatch_at = 1.012
+    assert stream.send([0]) == 1.012
+    clock[0] = 1.020
+    with pytest.raises(StreamAbort, match='dispatch'):
+        stream.send([0])
+    summary = stream.summary()
+    assert summary['servo_commands'] == 2
+    assert summary['actual_send_hz'] == pytest.approx(100)
+    assert summary['send_timing_source'] == 'sdk_call'
+
+
+def test_cruise_uses_same_joint_path_and_limits_on_wrist_motion():
+    start = np.array([-.075, .202, -.167, .645, -.18, 0.])
+    goal = np.array([-.075, 1.417, -1.184, 1.275, -.011, -.073])
+    knots = np.linspace(start, goal, 16)
+    limits = TrajectoryLimits(.16, .3, 1., prefer_cruise=True)
+    q = retime(knots, .01, limits)
+    check_trajectory(q, .01, limits)
+    assert len(q) < len(retime(knots, .01, TrajectoryLimits(.16, .3, 1.)))
+    fraction = (q[:, 1] - start[1]) / (goal[1] - start[1])
+    np.testing.assert_allclose(q, start + fraction[:, None] * (goal - start), atol=1e-12)
+    np.testing.assert_allclose(q[[0, -1]], [start, goal], atol=1e-12)
+    assert np.min(np.diff(fraction)) >= 0
+    assert np.ptp(np.diff(fraction)[len(q)//3:2*len(q)//3]) < 1e-10
+
+
+@pytest.mark.parametrize('distance,accel', [(.002, .3), (1., None)])
+def test_cruise_preserves_short_or_unbounded_ramps(distance, accel):
+    knots = np.array([[0.], [distance]])
+    old = retime(knots, .01, TrajectoryLimits(.16, accel))
+    new = retime(knots, .01, TrajectoryLimits(.16, accel, prefer_cruise=True))
+    np.testing.assert_array_equal(old, new)
+
+
+def test_cruise_checks_all_axes_on_curved_six_joint_path():
+    t = np.linspace(0, 2*np.pi, 97)
+    knots = np.array([f(t)*a for f, a in [(np.cos, .13), (np.sin, .14), (np.sin, -.16),
+                                            (np.cos, .02), (np.sin, .02), (np.cos, -.12)]]).T
+    limits = TrajectoryLimits([.14]*6, [.3]*6, [1.]*6, prefer_cruise=True)
+    q = retime(knots, .01, limits, segment_lengths=np.ones(96))
+    check_trajectory(q, .01, limits)
+    np.testing.assert_allclose(q[[0, -1]], knots[[0, -1]], atol=1e-12)
+    assert np.all(np.ptp(q, axis=0) > .03)
+
+
+def test_servo_summary_identifies_long_gap():
+    stream = ServoStream(SimpleNamespace(), .01)
+    assert stream.summary()['longest_gap_before_index'] is None
+    stream.sends = [1., 1.01, 1.064, 1.074]
+    report = stream.summary()
+    assert report['send_gaps_over_1_5_periods'] == 1
+    assert report['longest_gap_before_index'] == 2
+
+
+def test_paced_backend_prepares_variable_cost_checks_before_dispatch(monkeypatch):
+    from robot_toolkit.control import stream as module
+
+    clock = [1.]
+    def dispatch(q, dt):
+        clock[0] += q[0]
+        robot.last_servo_ready_at = clock[0]
+        clock[0] = max(clock[0], robot.last_servo_dispatch_at + .01)
+        robot.last_servo_dispatch_at = clock[0]
+        return True
+
+    robot = SimpleNamespace(servo_j=dispatch, last_servo_dispatch_at=0.,
+                            config=SimpleNamespace(command_hz=100))
+    monkeypatch.setattr(module, 'time', SimpleNamespace(perf_counter=lambda: clock[0]))
+    monkeypatch.setattr(module, 'wait_until', lambda t: clock.__setitem__(0, max(t, clock[0])))
+    stream = ServoStream(robot, .01)
+    for cost in [.002, .003, .004, .005, .006, .007, .002, .007]:
+        stream.begin()
+        stream.send([cost])
+        stream.wait()
+    np.testing.assert_allclose(np.diff(stream.sends), .01, atol=1e-10)
+    assert clock[0] >= stream.sends[-1] + .002 - 1e-10
+
+
+def test_slowdown_keeps_normalized_cruise_profile():
+    angle = np.linspace(0, 2 * np.pi, 97)
+    q = .19 * np.column_stack((np.sin(angle), np.cos(angle)))
+    limits = TrajectoryLimits(3., 6., prefer_cruise=True)
+    lengths = np.ones(len(q) - 1)
+    fast = retime(q, .007, limits, segment_lengths=lengths)
+    slow = retime(q, .007, limits, segment_lengths=lengths, slowdown=9)
+    assert len(slow) == 9 * (len(fast) - 1) + 1
+    np.testing.assert_allclose(slow[::9], fast, atol=1e-12)
+    check_trajectory(slow, .007, TrajectoryLimits(3 / 9, 6 / 81))
+    for invalid in (True, .5, 0, -1):
+        with pytest.raises(ValueError, match='slowdown'):
+            retime(q, .007, limits, slowdown=invalid)

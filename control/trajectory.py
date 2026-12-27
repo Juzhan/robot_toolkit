@@ -31,6 +31,7 @@ class TrajectoryLimits:
     velocity: float | list = 0.8
     acceleration: float | list | None = None
     jerk: float | list | None = None
+    prefer_cruise: bool = False
 
 
 def min_jerk(start, goal, dt: float, speed: float, accel: float | None = None) -> np.ndarray:
@@ -81,22 +82,59 @@ def _natural_spline(knots: np.ndarray):
     return evaluate
 
 
-def retime(knots, dt: float, limits: TrajectoryLimits) -> np.ndarray:
+def _cruise_profile(tau, ramp=.25):
+    """Unit distance with quintic speed ramps and zero endpoint jerk."""
+    speed = 1.0 / (1.0 - ramp)
+    t = np.minimum(tau, 1 - tau)
+    x = np.minimum(t / ramp, 1.)
+    # Integral of smoothstep velocity, followed by constant-speed travel.
+    distance = speed * (ramp * x**4 * (2.5 - 3*x + x*x) + np.maximum(t - ramp, 0.))
+    v = speed * x**3 * (10 - 15*x + 6*x*x)
+    a = speed / ramp * 30 * x**2 * (1 - x)**2
+    j = speed / ramp**2 * 60 * x * (1 - x) * (1 - 2*x)
+    return np.where(tau <= .5, distance, 1 - distance), v, np.where(tau <= .5, a, -a), j
+
+
+def retime(knots, dt: float, limits: TrajectoryLimits, *, segment_lengths=None, slowdown: int = 1) -> np.ndarray:
     """Rest-to-rest samples along a planner's path that respect ``limits``.
 
     A planner's frames joined by straight segments change velocity abruptly at
     every frame.  This runs a C2 cubic spline through the frames and moves
-    along it with one min-jerk time scaling, stretched until velocity,
+    along it with one smooth time scaling, stretched until velocity,
     acceleration and jerk all fit.  The path is the spline, which bows
     slightly off the straight segments: collision-check the result.
+
+    For a Cartesian path, pass the travel per IK segment to cruise at a
+    uniform path rate between smooth ramps. Joint bounds still set duration.
+    With prefer_cruise and an acceleration bound, compare additional smooth
+    ramps against the default timing and use the shortest feasible duration.
+    Integer slowdown stretches the selected profile, evaluating the spline at
+    each new tick. Every slowdown-th sample equals its original counterpart.
     """
+    if type(slowdown) is not int or slowdown < 1:
+        raise ValueError('slowdown must be a positive integer')
     knots = np.asarray(knots, dtype=float)
     if knots.ndim != 2 or len(knots) == 0 or not np.all(np.isfinite(knots)):
         raise ValueError('knots must be a finite K x dof array')
+    if segment_lengths is not None:
+        lengths = np.asarray(segment_lengths, float)
+        if (lengths.shape != (len(knots) - 1,) or not np.isfinite(lengths).all()
+                or np.any(lengths < 0)):
+            raise ValueError('expected a finite nonnegative length per path segment')
+        # A zero-length goal can still cause IK to adjust the joints. Do not
+        # collapse that motion or discard the measured start configuration.
+        duplicate = (lengths < 1e-9) & (np.max(abs(np.diff(knots, axis=0)), axis=1) < 1e-9)
+        if duplicate.any():
+            knots = knots[np.r_[True, ~duplicate]]
+            lengths = lengths[~duplicate]
+        if np.any(lengths < 1e-9):
+            segment_lengths = None
     if len(knots) == 1 or float(np.max(np.abs(knots - knots[0]))) < 1e-9:
         return knots[:1].copy()
     # The spline runs at a constant rate per knot, so space the knots evenly along the path.
-    arc = np.concatenate([[0.0], np.cumsum(np.max(np.abs(np.diff(knots, axis=0)), axis=1))])
+    if segment_lengths is None:
+        lengths = np.max(np.abs(np.diff(knots, axis=0)), axis=1)
+    arc = np.concatenate([[0.0], np.cumsum(lengths)])
     even = np.linspace(0.0, arc[-1], len(knots))
     knots = np.stack([np.interp(even, arc, knots[:, j]) for j in range(knots.shape[1])], axis=1)
     if len(knots) == 2:
@@ -104,12 +142,16 @@ def retime(knots, dt: float, limits: TrajectoryLimits) -> np.ndarray:
     spline = _natural_spline(knots)
     span = len(knots) - 1
 
-    def along(tau, duration):
+    def along(tau, duration, ramp):
         """Joint position, velocity, acceleration, jerk at normalized times ``tau``."""
-        b1 = 30.0 * tau ** 2 * (1 - tau) ** 2
-        b2 = 60.0 * tau * (1 - tau) * (1 - 2 * tau)
-        b3 = 60.0 * (1 - 6 * tau + 6 * tau ** 2)
-        u = span * tau ** 3 * (10.0 - 15.0 * tau + 6.0 * tau ** 2)
+        if ramp is None:
+            b1 = 30.0 * tau ** 2 * (1 - tau) ** 2
+            b2 = 60.0 * tau * (1 - tau) * (1 - 2 * tau)
+            b3 = 60.0 * (1 - 6 * tau + 6 * tau ** 2)
+            u = span * tau ** 3 * (10.0 - 15.0 * tau + 6.0 * tau ** 2)
+        else:
+            fraction, b1, b2, b3 = _cruise_profile(tau, ramp)
+            u = span * fraction
         u1 = (span * b1 / duration)[:, None]
         u2 = (span * b2 / duration ** 2)[:, None]
         u3 = (span * b3 / duration ** 3)[:, None]
@@ -118,16 +160,30 @@ def retime(knots, dt: float, limits: TrajectoryLimits) -> np.ndarray:
 
     # Velocity, acceleration and jerk scale as 1/T, 1/T^2, 1/T^3: size T from T = 1.
     dense = np.linspace(0.0, 1.0, 64 * span + 1)
-    _, v, a, j = along(dense, 1.0)
-    duration = 0.0
-    for values, bound, power in ((v, limits.velocity, 1), (a, limits.acceleration, 2),
-                                 (j, limits.jerk, 3)):
-        if bound is not None:
-            ratio = np.max(np.abs(values) / np.asarray(bound, dtype=float))
-            duration = max(duration, float(ratio) ** (1.0 / power))
+    def required_time(ramp):
+        _, v, a, j = along(dense, 1.0, ramp)
+        duration = 0.0
+        for values, bound, power in ((v, limits.velocity, 1), (a, limits.acceleration, 2),
+                                     (j, limits.jerk, 3)):
+            if bound is not None:
+                ratio = np.max(np.abs(values) / np.asarray(bound, dtype=float))
+                duration = max(duration, float(ratio) ** (1.0 / power))
+        return duration
+
+    ramp = None if segment_lengths is None else .25
+    duration = required_time(ramp)
+    # Keep the same geometric spline. Reduce time spent crawling at the
+    # ends of long, speed-limited moves without sharpening short ones.
+    if limits.prefer_cruise and limits.acceleration is not None:
+        for candidate in (.25, .1875, .125):
+            if candidate == ramp:
+                continue
+            seconds = required_time(candidate)
+            if seconds < duration and seconds * candidate >= max(.35, 10 * dt):
+                duration, ramp = seconds, candidate
     duration = max(duration * 1.02, dt)  # margin for the dense-grid maximum
-    steps = int(math.ceil(duration / dt))
-    return along(np.arange(steps + 1) / steps, steps * dt)[0]
+    steps = int(math.ceil(duration / dt)) * slowdown
+    return along(np.arange(steps + 1) / steps, steps * dt, ramp)[0]
 
 
 def trajectory_peaks(q, dt: float) -> dict:

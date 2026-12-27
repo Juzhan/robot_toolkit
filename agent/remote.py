@@ -509,9 +509,15 @@ class RemoteStation:
         """Apply the edited task config's live-changeable ``agent`` options."""
         return self._call('reload_options')
 
-    def move_joints(self, joints, gripper: float | None = None, *, speed=None, accel=None) -> Receipt:
+    def move_joints(self, joints, gripper: float | None = None, *, speed=None, accel=None,
+                    segment_lengths=None, axis_sync: bool | None = None, slowdown: int = 1) -> Receipt:
+        options = {} if segment_lengths is None else {'segment_lengths': np.asarray(segment_lengths, float)}
+        if type(slowdown) is not int or slowdown != 1:
+            options["slowdown"] = slowdown
+        if axis_sync is not None:
+            options["axis_sync"] = axis_sync
         return self._receipt(self._call('move_joints', np.asarray(joints, float), gripper=gripper,
-                                        speed=speed, accel=accel))
+                                        speed=speed, accel=accel, **options))
 
     def hold(self, gripper: float | None = None, *, wait: bool = True, force: float | None = None) -> Receipt:
         return self._receipt(self._call('hold', gripper=gripper, wait=wait, force=force))

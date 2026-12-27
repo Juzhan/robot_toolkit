@@ -126,6 +126,8 @@ class ServoStream:
         self.ticks = 0
         self.commands = 0
         self.sends: list[float] = []
+        self._sdk_timing = False
+        self._prepare_s = 0.0
         self.work: list[float] = []
         self.max_tracking_error = 0.0
         self._began = 0.0
@@ -181,6 +183,7 @@ class ServoStream:
         if self.hardware and not ensure_servo(self.robot, self.dt, realtime=self.realtime):
             raise RobotUnavailable('cannot re-establish the servo stream')
         self.sends.clear()
+        self._prepare_s = 0.0
         self._deadline = self._fresh_at = time.perf_counter()
         self._bad_since = None
 
@@ -232,6 +235,31 @@ class ServoStream:
             raise StreamAbort('servo_gap: computation exceeded timing limit')
         if not self.robot.servo_j(q, self.dt):
             raise StreamAbort('servo_error')
+        # A paced backend can wait after host-side safety checks. Measure
+        # actual SDK submissions rather than entry to the safety wrapper.
+        dispatched = getattr(self.robot, 'last_servo_dispatch_at', None)
+        if dispatched is not None:
+            if dispatched < at:
+                raise StreamAbort('servo_error: backend did not dispatch this sample')
+            self._sdk_timing = True
+            at = dispatched
+            # Rebase a slipping host clock before wait() would insert an
+            # extra full tick. Keep time for fresh feedback on the next tick.
+            self._deadline = max(self._deadline, at - self.dt * 0.5)
+            # Path checks grow with tracking lag. On a rate-enforcing
+            # backend, start those checks before the next dispatch slot.
+            # Exclude the backend's own wait from the cost estimate. Never
+            # advance the target index or shorten the SDK dispatch interval.
+            ready = getattr(self.robot, 'last_servo_ready_at', None)
+            hz = getattr(getattr(self.robot, 'config', None), 'command_hz', 0.)
+            dispatch_hz = getattr(self.robot, 'servo_dispatch_hz', None)
+            if callable(dispatch_hz):
+                hz = dispatch_hz(self.dt)
+            if (ready is not None and self._began <= ready <= at and
+                    abs(hz * self.dt - 1.) < 1e-9 and self._period is None):
+                self._prepare_s = min(.8 * self.dt, max(
+                    .97 * self._prepare_s, ready - self._began + .001))
+                self._deadline = at - self._prepare_s
         self.sends.append(at)
         self.commands += 1
         return at
@@ -270,9 +298,14 @@ class ServoStream:
         gaps = np.diff(self.sends)
         return {
             'servo_commands': self.commands,
+            'send_timing_source': 'sdk_call' if self._sdk_timing else 'host_call',
             'actual_send_hz': (float(1.0 / np.mean(gaps))
                                if len(gaps) and self.realtime else None),
             'send_gap_ms_p50_p95_p99_max': stats(gaps, 1000.0),
+            'send_gaps_over_1_5_periods': (int(np.count_nonzero(gaps > 1.5 * self.dt))
+                                         if self.realtime else None),
+            'longest_gap_before_index': (int(np.argmax(gaps)) + 1
+                                         if len(gaps) and self.realtime else None),
             'work_ms_p50_p95_p99_max': stats(self.work, 1000.0),
             'max_tracking_error': self.max_tracking_error,
         }

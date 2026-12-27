@@ -273,3 +273,18 @@ def test_colour_only_capture_skips_depth_work():
     assert frames and all(frame.depth_m is None and frame.rgb is not None for frame in frames.values())
     assert calls == []
     station.close()
+
+
+def test_cartesian_circle_cruises_even_with_duplicate_start():
+    station = make_station()
+    try:
+        sent = recorded_commands(station)
+        start = station.read().T_world_control
+        poses = [shifted(start, .04 * (np.cos(a) - 1), .04 * np.sin(a))
+                 for a in np.linspace(0, 2*np.pi, 97)]
+        assert station.move_path(poses, speed=.15, accel=.5).accepted
+        steps = np.linalg.norm(np.diff(np.asarray(sent)[:, :2], axis=0), axis=1)
+        middle = steps[len(steps)*3//10:len(steps)*7//10]
+        assert np.ptp(middle) < .005 * middle.mean()
+    finally:
+        station.close()
