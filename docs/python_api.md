@@ -419,3 +419,34 @@ Piper：`RobotSpec.piper_x()` 已经提供关节/夹爪命名；真机按上面�
 
 仿真里验证过的映射、轨迹和数据集，迁移到真机前仍需完成：限位、急停、
 TCP/负载、手眼外参、夹爪开度标定。
+
+## 临时工具坐标系
+
+使用 `ToolFrame` 为一次任务定义笔尖等工具点。偏移相对工作站的
+`T_world_control`，Piper 的默认控制点在两指之间。若量的是法兰到笔尖的长度，
+先扣除法兰到控制点的偏移。工具对象只在调用端生效，多个对象可以共存。
+
+```python
+import numpy as np
+from robot_toolkit.agent.tool_frame import ToolFrame
+
+# 示例尺寸，仅用于预览。实物需在夹紧后测量。
+pen = ToolFrame.from_offset([0., 0., 0.080], rotvec_rad=[0., 0., 0.])
+start = pen.read_pose(station)  # Station、RemoteStation 或 StationClient
+# 从当前笔尖出发，在世界 XY 平面生成半径 40 mm 的圆，姿态保持不变
+targets = []
+for a in np.linspace(0., 2*np.pi, 97):
+    pose = start.copy()
+    pose[:3, 3] += 0.040 * np.array([np.cos(a)-1, np.sin(a), 0.])
+    targets.append(pose)
+preview = pen.control_path(targets)  # 只做坐标转换，不求 IK 或检查碰撞
+
+# 明确要执行且已检查工具、路径和周围空间时才调用
+# receipt = pen.move_path(station, targets, speed=0.2, accel=0.4)
+```
+
+已有标定矩阵时直接使用 `ToolFrame(T_control_tool)`。目标转换为
+`T_world_control = T_world_tool @ inv(T_control_tool)` 后一次性交给原工作站。
+速度和加速度参数沿用关节单位 rad/s 和 rad/s²。返回值仍是工作站原始回执。
+工具变换只作用于路径点，变姿态时需给出足够密的中间位姿。原有碰撞模型不会自动包含
+工具实体，接触绘画还需单独处理纸面、笔尖压入限制和工具碰撞。
