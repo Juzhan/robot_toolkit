@@ -221,11 +221,16 @@ pinch point near the rim (identified with the station's FK control site to get t
 `camera_extrinsics_adjust`), blade +z = face normal toward the camera, blade +x = handle direction toward the
 pinch; it reports plane/circle residuals, mount IoU, view angle, ball position, the blade normal tilt from up and
 writes `T_tcp_blade` + `camera_extrinsics_adjust` plus `mount_fit.json`. `configs/policy/ur5e_pingpong_ext.json`
-is the 2026-12-28 fit for the new home pose (see its `notes`): plane rms 1.2 mm, circle residual 3.0 mm, radius
-0.0749 m, face IoU 0.94, view angle 52 deg, blade normal 2.5 deg from up, TCP->blade 0.104 m. The station's stored
-external calibration (2026-10-16) is offset from the current controller base frame (~0.44 m in z, 0.16 m in x/y);
-`camera_extrinsics_adjust` is a pure translation that puts the observed gripper pinch on the FK control site
-(residual uncertainty ~1-2 cm; the blade is 0.104 m from the pinch along the handle).
+is the 2026-12-28 fit at the real HOME `q = [0.415212, -1.915129, 2.061545, -3.336179, -1.540765, -0.030202]`
+(see its `notes`): plane rms 1.2 mm, circle residual 2.2 mm, radius 0.0785 m, face IoU 0.96, view angle 45 deg,
+blade normal 6.3 deg from up, TCP->blade 0.101 m. At that pose the stored external calibration (2026-10-16
+`base_camera`) agrees with the station base frame to a few cm: `camera_extrinsics_adjust` is only
+[-0.026, +0.013, -0.032] m, which is the observed pinch point minus the FK control site (pinch-estimation bias
+~1-2 cm along the handle). **Check that FK and the camera agree before trusting a fit**: an earlier capture taken
+while the station reported a different q than the arm's actual pose produced a bogus 0.44 m adjust (the observed
+paddle stayed at the same camera world point while the reported FK jumped 0.5 m); compare the fitted
+`T_world_blade = FK(q) @ T_tcp_blade` against the observed blade centre - `camera_extrinsics_adjust` should be
+small (a few cm), otherwise the q read did not match the image.
 
 ### Changing the home pose
 
@@ -247,7 +252,8 @@ blade level at HOME with FK: `T_world_blade = FK(HOME) @ T_tcp_blade`, tilt = an
 - Frame age at receipt: remote ~0.2-0.3 s (0-33 ms camera buffer + transfer) -> only for shadow/diagnostics;
   the live runner should run ON the UR5 machine (station on 127.0.0.1:8770, same perf_counter clock): frame age
   ~0.04-0.08 s (buffer + wire + state read + FK), which is the 1-3 decision capture latency used by the _ekf_ext
-  training measurement model. Depth must be requested with the frame (`station.capture(..., depth=True)`).
+  training measurement model. Depth must be requested with the frame (`station.capture(..., depth=True)`); the
+  served station sends it as `depth_mm` (uint16 mm), which `external_frame` and the fit script decode to metres.
 
 Switch checklist: fit the mount -> write a deploy config with the camera name, `T_tcp_blade`,
 `camera_extrinsics_adjust` (if external), `camera`, `home_shift_rad`, `max_view_angle_deg`, safety stops
@@ -280,13 +286,14 @@ jaws (rolled 90 deg about the handle so the face matches the sim mount at HOME) 
 holds the face up, and confirm with `check --image` and the `wrist_home_overlay.png` of a live run.
 
 **New home pose + external camera (2026-12-28).** `configs/policy/ur5e_pingpong_ext.json` is the deploy
-config for the re-mounted paddle at the new home
-`q = [0.76461, -1.42019, 1.96317, -2.09916, -1.45072, -0.87941]` with the fixed `external_camera`:
-`T_tcp_blade` and `camera_extrinsics_adjust` from the external RGB-D fit, `home_shift_rad = [0]*6` (the
-`my_scene_ur5_joint0_ekf_ext` bundle's HOME is that pose), `max_view_angle_deg` 72 (view angle 52 deg at
-HOME), `max_blade_lift_m` 0.05 and `max_joint_offset_rad` 0.40 safety stops. At the new pose j5 tilts the
-blade and j6 spins it, so the old wrist-camera policies cannot be reused. `configs/policy/ur5e_pingpong.json`
-is unchanged.
+config for the re-mounted paddle at the real home
+`q = [0.415212, -1.915129, 2.061545, -3.336179, -1.540765, -0.030202]` with the fixed `external_camera`:
+`T_tcp_blade` and `camera_extrinsics_adjust` from the external RGB-D fit at that pose, `home_shift_rad = [0]*6`
+(the `my_scene_ur5_joint0_ekf_ext` bundle's HOME is that pose), `max_view_angle_deg` 70 (view angle 45 deg at
+HOME), `max_blade_lift_m` 0.05 and `max_joint_offset_rad` 0.40 safety stops. At that pose wrist_2 (j5) turns
+about the blade normal (spins the blade, ~57 deg/rad) and wrist_3 (j6) about an in-plane horizontal axis (tilts
+it, ~57 deg/rad), while j2-j4 tilt only; the paddle face is 6.3 deg from level. The old wrist-camera policies
+cannot be reused. `configs/policy/ur5e_pingpong.json` is unchanged.
 
 Older stations (before the rectified-frame change) reject `station.capture(..., depth=False)` and
 return raw driver frames; `policy.runner` falls back to `capture` without the kwarg and undistorts the

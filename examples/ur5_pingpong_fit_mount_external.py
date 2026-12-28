@@ -231,7 +231,10 @@ def load_camera_calibration(path: Path, camera: str) -> dict:
 
 def capture_external(station: StationClient, camera: str) -> dict:
     frame = station.call("station.capture", [camera], depth=True)[camera]
-    return {"rgb": frame["rgb"], "depth_m": frame["depth_m"], "t": frame.get("t"),
+    depth = frame.get("depth_m")
+    if depth is None and frame.get("depth_mm") is not None:  # the served station sends depth as uint16 mm
+        depth = np.asarray(frame["depth_mm"], np.float32) / 1000.0
+    return {"rgb": frame["rgb"], "depth_m": depth, "t": frame.get("t"),
             "T_world_optical": frame.get("T_world_optical"), "K": frame.get("K")}
 
 

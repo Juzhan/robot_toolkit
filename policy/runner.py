@@ -433,6 +433,8 @@ def external_frame(station, camera: str, geometry: Geometry, clock=time.perf_cou
     frame = frames[camera]
     rgb = np.asarray(frame["rgb"], np.uint8)
     depth = frame.get("depth_m")
+    if depth is None and frame.get("depth_mm") is not None:  # the served station sends depth as uint16 mm
+        depth = np.asarray(frame["depth_mm"], np.float32) / 1000.0
     depth = None if depth is None else np.asarray(depth, np.float32)
     pose = frame.get("T_world_optical")
     T_world_optical = geometry.T_camera_blade if pose is None else np.asarray(pose, float)

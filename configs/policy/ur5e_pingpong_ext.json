@@ -4,22 +4,22 @@
   "calibration": "configs/calibration/ur5e_collect_cameras.json",
   "T_tcp_blade": [
     [
-      -0.842138,
-      0.525562,
-      -0.120785,
-      0.088159
+      0.19888,
+      0.978238,
+      0.059142,
+      -0.020428
     ],
     [
-      0.534246,
-      0.843587,
-      -0.054242,
-      -0.055294
+      -0.138945,
+      0.087883,
+      -0.986393,
+      0.018758
     ],
     [
-      0.073386,
-      -0.110208,
-      -0.991196,
-      -0.002835
+      -0.970124,
+      0.187956,
+      0.1534,
+      0.097551
     ],
     [
       0.0,
@@ -33,19 +33,19 @@
       1.0,
       0.0,
       0.0,
-      -0.155664
+      -0.026173
     ],
     [
       0.0,
       1.0,
       0.0,
-      0.152343
+      0.012654
     ],
     [
       0.0,
       0.0,
       1.0,
-      0.438179
+      -0.031792
     ],
     [
       0.0,
@@ -96,7 +96,7 @@
   "short_dropout_ticks": 2,
   "limit_spare_rad": 0.02,
   "max_refused": 3,
-  "max_view_angle_deg": 72,
+  "max_view_angle_deg": 70,
   "max_blade_lift_m": 0.05,
   "max_joint_offset_rad": 0.4,
   "output_root": "outputs/policy_runs",
@@ -105,5 +105,5 @@
     "max_image_age_s": 0.5,
     "fallback_image_age_s": 0.0667
   },
-  "notes": "Eye-to-hand deployment for the NEW UR5 home q=[0.76461,-1.42019,1.96317,-2.09916,-1.45072,-0.87941] with the paddle re-mounted and the fixed external_camera (RGB-D, 30 fps). Fitted 2026-12-28 from the external RGB-D frame at that pose (examples/ur5_pingpong_fit_mount_external.py --from-dir <capture>): plane rms 1.22 mm, rim circle residual 3.01 mm, radius 0.0749 m, face IoU 0.94, view angle 52.0 deg, blade normal 2.54 deg from up, TCP->blade 0.1041 m. The stored external calibration (2026-10-16, base_camera) sits in a frame offset from the current controller base frame (~0.44 m down, 0.16 m sideways): camera_extrinsics_adjust moves it onto the station base frame so the observed gripper pinch point coincides with the FK control site (T_world_blade = FK(q) @ T_tcp_blade); residual translation uncertainty ~0.01-0.02 m. T_tcp_blade is relative to the station control site (Robotiq 2F-85 pinch centre), blade +z = face normal (up), blade +x = handle direction toward the gripper. home_shift_rad is zero: the bundle's HOME is this pose. The camera does not ride on the arm, so the runner places the blade from FK at the frame's capture time (q interpolated from the station joint history) and measures the ball in the external RGB-D image; max_blade_lift_m stops the run when the blade rises more than 5 cm above HOME, max_joint_offset_rad stops a measured joint more than 0.40 rad from HOME (the bundle clips targets to +-0.35). Timing (remote, idle): frame t is the station perf_counter; external capture RTT 169 ms RGB-only / 284 ms RGB+depth over HTTP+base64 (2.05 MB JSON for RGB+depth; local encode+decode ~5.6 ms) so remote image age is ~0.2-0.3 s (max_image_age_s 0.5 only for shadow runs) - run the live runner ON the UR5 machine; local frame age is ~0.04-0.08 s (0-33 ms frame buffer + wire + read). External aligned depth ring runs at 10 Hz while RGB is 30 fps."
+  "notes": "Eye-to-hand deployment for the real UR5 HOME q=[0.415212, -1.915129, 2.061545, -3.336179, -1.540765, -0.030202] with the re-mounted paddle and the fixed external_camera (RGB-D, 30 fps). Fitted 2026-12-28 from a fresh external RGB-D frame at that exact pose (examples/ur5_pingpong_fit_mount_external.py --from-dir <capture>): plane rms 1.23 mm, rim circle residual 2.25 mm, radius 0.0785 m, face IoU 0.96, view angle 45.0 deg, blade normal 6.3 deg from up, TCP->blade 0.1014 m. The stored external calibration (2026-10-16 base_camera) matches the station base frame to a few cm at this pose; camera_extrinsics_adjust is the translation that puts the observed gripper pinch on the FK control site (within the ~1-2 cm pinch-estimation error along the handle). An earlier fit at q=[0.76461,-1.42019,1.96317,-2.09916,-1.45072,-0.87941] is invalid: the station's reported q there did not match the arm (the camera and FK disagreed by 0.44 m), so that fit's 0.44 m adjust was an artifact. T_tcp_blade is relative to the station control site (Robotiq 2F-85 pinch centre), blade +z = face normal (up), blade +x = handle direction toward the gripper. home_shift_rad is zero: the bundle's HOME is this pose. The camera does not ride on the arm, so the runner places the blade from FK at the frame's capture time (q interpolated from the station joint history) and measures the ball in the external RGB-D image; max_blade_lift_m stops the run when the blade rises more than 5 cm above HOME, max_joint_offset_rad stops a measured joint more than 0.40 rad from HOME (the bundle clips targets to +-0.35); max_view_angle_deg 70 (view angle 45 deg at HOME). Timing (remote, idle): frame t is the station perf_counter; external capture RTT 169 ms RGB-only / 284 ms RGB+depth over HTTP+base64 (2.05 MB JSON for RGB+depth; local encode+decode ~5.6 ms) so remote image age is ~0.2-0.3 s (max_image_age_s 0.5 only for shadow runs) - run the live runner ON the UR5 machine; local frame age is ~0.04-0.08 s. External aligned depth ring runs at 10 Hz while RGB is 30 fps."
 }
