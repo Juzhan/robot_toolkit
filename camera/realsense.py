@@ -78,6 +78,12 @@ class RealSenseCamera(ThreadedCamera):
     # (EBUSY from VIDIOC_S_FMT); starting retries this long before giving up.
     BUSY_RETRY_S = 45.0
 
+    # A stream silent for this many 2 s waits is rebuilt; so many rebuilds without a single frame
+    # and the device gets a USB reset.
+    LOST_WAITS, RESET_AFTER = 2, 2
+    RETRY_S = 3.0
+    _reconnecting = threading.Lock()     # one device at a time
+
     def _start_pipeline(self, rs, config):
         deadline = time.monotonic() + self.BUSY_RETRY_S
         while True:
@@ -91,6 +97,14 @@ class RealSenseCamera(ThreadedCamera):
                 self._pipeline = rs.pipeline()
 
     def open(self):
+        self._connect()
+        self._stop.clear()
+        self._start_worker()
+        self._opened = True
+        return self
+
+    def _connect(self):
+        """Start the device's streams and read its calibration."""
         rs = _import_realsense()
         config = rs.config()
         if self.serial:
@@ -118,11 +132,44 @@ class RealSenseCamera(ThreadedCamera):
         self.distortion = np.asarray(color.coeffs, dtype=float)[:5]
         if self.infrared:
             self.ir_calibration = self._ir_calibration(rs, profile)
-        self._stop.clear()
         self._color_number = None
-        self._start_worker()
-        self._opened = True
-        return self
+
+    def _present(self) -> bool:
+        rs = _import_realsense()
+        try:
+            return any(not self.serial or device.get_info(rs.camera_info.serial_number) == self.serial
+                       for device in rs.context().query_devices())
+        except RuntimeError:             # enumeration fails while a device is coming or going
+            return False
+
+    def _reconnect(self, rebuilds: int) -> bool:
+        """Rebuild the streams of a device that went silent; True when they were started.
+
+        A pipeline whose device was unplugged never delivers again, even with the cable back.
+        """
+        if not self.may_reconnect():
+            self.error = 'camera lost; reconnecting once the arm is at rest'
+            return False
+        with self._reconnecting:
+            if not self._present():
+                self.error = 'camera not found on USB (cable?)'
+                return False
+            try:
+                self._pipeline.stop()
+            except Exception:
+                pass
+            try:
+                if rebuilds >= self.RESET_AFTER:
+                    self.hardware_reset()
+                self._connect()
+            except Exception as exc:
+                self.error = f'reconnect failed: {exc}'
+                return False
+            if self._stop.is_set():      # closed meanwhile: nobody else would stop these streams
+                self._pipeline.stop()
+                return False
+        self.error = 'reconnected; waiting for frames'
+        return True
 
     @staticmethod
     def _intrinsics_matrix(intr):
@@ -183,14 +230,23 @@ class RealSenseCamera(ThreadedCamera):
         if self.gain is not None:
             sensor.set_option(rs.option.gain, float(self.gain))
 
-    def _loop(self):  # pragma: no cover - requires hardware
+    def _loop(self):
+        silent = rebuilds = 0
         while not self._stop.is_set():
             try:
                 frames = self._pipeline.wait_for_frames(2000)
             except Exception as exc:
-                self.error = str(exc)
-                time.sleep(0.05)
+                silent += 1
+                if silent < self.LOST_WAITS:
+                    self.error = str(exc)
+                    self._stop.wait(0.05)
+                elif self._reconnect(rebuilds):
+                    silent, rebuilds = 0, rebuilds + 1
+                    print(f'{self.name}: camera reconnected', file=sys.stderr, flush=True)
+                else:
+                    self._stop.wait(self.RETRY_S)
                 continue
+            silent = rebuilds = 0
             if self.infrared:
                 left, right = frames.get_infrared_frame(1), frames.get_infrared_frame(2)
                 if left and right:

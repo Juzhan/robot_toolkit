@@ -117,6 +117,18 @@ class AgxPiperRobot(RobotBackend):
     prefers_cruise = True
     station_axis_sync = False
 
+    def description(self) -> dict | None:
+        urdf = Path(self.config.ik_urdf or Path(__file__).resolve().parents[1]
+                    / 'assets' / 'piperx_assets' / 'assets' / 'piper_x.urdf')
+        if not urdf.is_file() or (self.config.model != 'piper_x' and not self.config.ik_urdf):
+            return None
+        fingers = [] if self.config.ik_urdf or not self.config.has_gripper else [
+            {'name': 'gripper_joint1', 'width_m': [0.0, 0.1], 'position': [0.0, 0.05]},
+            {'name': 'gripper_joint2', 'width_m': [0.0, 0.1], 'position': [0.0, -0.05]}]
+        return {'urdf': urdf, 'base_link': 'base_link', 'flange_link': self.config.ik_target_link,
+                'tcp_offset': list(self.config.tcp_offset), 'joint_names': list(self.config.ik_joint_names),
+                'gripper_joints': fingers}
+
     @property
     def stream_limits(self):
         # Camera threads in the same process delay servo ticks past the 40 ms default;

@@ -1,0 +1,6 @@
+Robotiq 2F-85 collision meshes and kinematics from PickNikRobotics/ros2_robotiq_gripper
+(robotiq_description, commit 5cede13bf15d66c016931e9b1da559599c982f9e, BSD-3-Clause, see LICENSE).
+Changes: xacro expanded to plain URDF, collision meshes also used as visuals, Gazebo surface tags
+removed, base placed 13.9 mm out of the flange (upstream adapter: 11 mm). With that offset the closed
+fingertips are 176.7 mm out of the flange (176.8 mm measured by touching the table on 2026-12-10),
+the open ones 163.3 mm (164.6 mm measured).

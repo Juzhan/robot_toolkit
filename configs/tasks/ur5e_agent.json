@@ -21,7 +21,8 @@
       "servo_lookahead": 0.03,
       "servo_gain": 500,
       "approach_speed": 0.4,
-      "approach_accel": 0.8
+      "approach_accel": 0.8,
+      "joint_torque_per_amp": [11.5, 11.5, 11.5, 9.0, 9.0, 9.0]
     },
     "limits": {
       "max_velocity": 1.0,
@@ -91,6 +92,8 @@
     "T_tcp_control": [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]],
     "rotation_radius_m": 0.15,
     "calibration_paths": ["robot_toolkit/configs/calibration/ur5e_collect_cameras.json"],
+    "contact_calibration": "robot_toolkit/configs/calibration/ur5_contact.json",
+    "contact_options": {"scale": 1.0, "consecutive": 5},
     "stereo_depth": {},
     "position_tolerance_m": 0.01,
     "rotation_tolerance_rad": 0.05,

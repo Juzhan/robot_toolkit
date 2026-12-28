@@ -28,6 +28,7 @@ from ..config import build_dataclass
 from ..errors import RobotUnavailable, SafetyViolation
 from .options import AgentOptions
 from .station import Receipt, Rejected, Station, StationFrame, StationState, camera_for
+from .station_client import save_model
 from .webui import register_ui
 
 _log = logging.getLogger(__name__)
@@ -66,6 +67,7 @@ def build_server(station: Station, token: str) -> RpcServer:
     motion = {'move_pose': station.move_pose, 'move_joints': station.move_joints,
               'move_line': station.move_line, 'move_path': station.move_path, 'nudge': station.nudge,
               'hold': station.hold, 'home': station.home, 'clear_block': station.clear_block,
+              'recover': station.recover, 'reset_gripper': station.reset_gripper,
               'preview_pose': station.preview_pose, 'prepare': station.prepare,
               'freedrive': station.freedrive, 'servo_start': station.servo_start,
               'servo_target': station.servo_target, 'servo_stop': station.servo_stop,
@@ -79,7 +81,9 @@ def build_server(station: Station, token: str) -> RpcServer:
         'stationary': station.stationary,
         'options': lambda: dataclasses.asdict(station.options),
         'status': lambda: {'execute': station.execute, 'blocked': station.blocked,
-                           'physical': station.physical, 'gripper_command': station.gripper_command},
+                           'physical': station.physical, 'gripper_command': station.gripper_command,
+                           'arm_fault': station.arm_fault(), 'gripper_fault': station.gripper_fault(),
+                           'camera_faults': station.camera_faults(), 'contact': station.contact_status()},
         'joint_limits': station.joint_limits, 'control_pose': station.control_pose,
         'jacobian': station.jacobian,
         'servo_observe': station.servo_observe,
@@ -98,6 +102,8 @@ def build_server(station: Station, token: str) -> RpcServer:
             'mp4': np.frombuffer(clip['mp4'], np.uint8)},
     }
     reads['reachable'] = station.reachable
+    reads['robot_model'] = station.robot_model
+    reads['model_file'] = lambda name: np.frombuffer(station.model_file(name), np.uint8)
     for name, handler in reads.items():
         server.register('station.' + name, handler, readonly=name != 'stop', unlocked=True)
     _register_actions(server, station)
@@ -230,6 +236,19 @@ class IdleKeeper:
                 _log.exception('idle settling failed')
 
 
+def _raise_priority() -> None:
+    """Run ahead of other programs on this computer: a stalled servo stream stops the arm."""
+    if sys.platform != 'win32':
+        return
+    import ctypes
+
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.GetCurrentProcess.restype = ctypes.c_void_p
+    kernel.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    if not kernel.SetPriorityClass(kernel.GetCurrentProcess(), 0x80):          # HIGH_PRIORITY_CLASS
+        _log.warning('could not raise the process priority (error %d)', ctypes.get_last_error())
+
+
 def serve(argv=None) -> int:
     parser = argparse.ArgumentParser(prog='rtk serve', description='Serve one robot_toolkit station over HTTP')
     parser.add_argument('task', help='task config name or path, e.g. piper_agent')
@@ -251,6 +270,8 @@ def serve(argv=None) -> int:
         channels = station._open_image_channels(f'rtk{args.port}')
         print('image channels: ' + ', '.join(f"{name} -> {info['name']}" for name, info in channels.items()),
               flush=True)
+    if not args.mock:
+        _raise_priority()
     server = build_server(station, token)
     keeper = IdleKeeper(station, server._lock).start()
 
@@ -356,6 +377,16 @@ class RemoteStation:
 
     def describe(self) -> dict:
         return self._call('describe')
+
+    def robot_model(self) -> dict:
+        return self._call('robot_model')
+
+    def model_file(self, name: str) -> bytes:
+        return np.asarray(self._call('model_file', name), np.uint8).tobytes()
+
+    def save_model(self, directory) -> Path:
+        """Write the station's URDF and meshes to ``directory``; returns the URDF path."""
+        return save_model(self.robot_model(), self.model_file, directory)
 
     def workspace_bounds(self):
         return self._call('workspace_bounds')
@@ -478,8 +509,10 @@ class RemoteStation:
     def servo_start(self, rate_hz: float = 100.0, max_speed_rad_s: float | None = None,
                     hold_timeout_s: float = 0.2, response: str = 'planned',
                     max_accel_rad_s2: float | None = None, mode: str = 'position',
-                    max_jerk_rad_s3: float = 30.) -> dict:
+                    max_jerk_rad_s3: float = 30., contact_stop: bool | None = None) -> dict:
         extra = {} if mode == 'position' else {'mode': mode, 'max_jerk_rad_s3': max_jerk_rad_s3}
+        if contact_stop is not None:
+            extra['contact_stop'] = bool(contact_stop)
         return self._call('servo_start', rate_hz=rate_hz, max_speed_rad_s=max_speed_rad_s,
                           hold_timeout_s=hold_timeout_s, response=response,
                           max_accel_rad_s2=max_accel_rad_s2, **extra)
@@ -530,6 +563,25 @@ class RemoteStation:
 
     def clear_block(self) -> None:
         self._call('clear_block')
+
+    def arm_fault(self) -> str | None:
+        return self._call('status')['arm_fault']
+
+    def gripper_fault(self) -> str | None:
+        return self._call('status')['gripper_fault']
+
+    def camera_faults(self) -> dict:
+        return self._call('status')['camera_faults']
+
+    def contact_status(self) -> dict | None:
+        return self._call('status')['contact']
+
+    def recover(self) -> dict:
+        return self._call('recover')
+
+    def reset_gripper(self) -> dict:
+        """Clear a latched gripper; the fingers run a full stroke and drop what they hold."""
+        return self._call('reset_gripper')
 
 
 if __name__ == '__main__':

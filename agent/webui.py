@@ -295,6 +295,10 @@ class FrameStore:
             return _json_reply(503, {'error': f'camera {name!r} failed: {type(exc).__name__}: {exc}'})
         if frame.rgb is None:
             return _json_reply(503, {'error': f'camera {name!r} has no frame yet'})
+        lost = getattr(camera, 'lost', None)
+        why = lost() if callable(lost) else None
+        if why:                 # never pass the last frame before a dropout off as a live view
+            return _json_reply(503, {'error': f'camera {name!r} is offline: {why}'})
         if render_kind == 'depth' and frame.depth is None:
             return _json_reply(404, {'error': f'camera {name!r} has no depth stream'})
         if render_kind == 'stereo' and frame.depth_m is None:

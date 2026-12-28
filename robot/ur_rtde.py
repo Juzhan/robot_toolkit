@@ -58,11 +58,21 @@ class UrRtdeConfig:
     # 2.3 deg of steady error on a 1 mm-step line; 0.5 mm / 0.005 rad cost no extra solve time.
     ik_position_tolerance_m: float = 0.0005
     ik_rotation_tolerance_rad: float = 0.005
+    # Joint torque per ampere (N·m/A, one per joint, gear included). When set, the state reports
+    # ``extra['external_effort_nm']``: the torque the measured current exceeds the controller's
+    # own dynamic model by, which contact detection watches. Empty reports none.
+    joint_torque_per_amp: list = field(default_factory=list)
     mock: bool = False
 
 
 UR_JOINT_NAMES = ('shoulder_pan_joint', 'shoulder_lift_joint', 'elbow_joint',
                   'wrist_1_joint', 'wrist_2_joint', 'wrist_3_joint')
+
+
+# RTDE safety_mode / robot_mode values that need the operator at the pendant.
+_SAFETY_STOPS = {3: '保护性停止', 4: '恢复模式', 5: '防护停止', 6: '系统急停', 7: '机器人急停',
+                 8: '安全违规', 9: '安全故障'}
+_ROBOT_RUNNING = 7
 
 
 class _TcpIK:
@@ -124,8 +134,15 @@ class UrRtdeRobot(RobotBackend):
         self._mock_robot = MockRobot(spec, home=self.config.home_joints,
                                      max_velocity=self.config.max_joint_speed,
                                      forward_kinematics=lambda q: np.zeros(6)) if self.mock else None
+        self._torque_per_amp = None
+        if len(self.config.joint_torque_per_amp):
+            self._torque_per_amp = np.asarray(self.config.joint_torque_per_amp, dtype=float)
+            if self._torque_per_amp.shape != (spec.dof,) or not np.all(
+                    np.isfinite(self._torque_per_amp) & (self._torque_per_amp > 0)):
+                raise ConfigurationError(f'ur_rtde joint_torque_per_amp needs {spec.dof} positive values')
         self._freedrive = False
         self._speeding = False
+        self._feedback_seen = (None, 0.0)     # controller timestamp and when it last changed
         self._t0 = time.monotonic()
         if not self.mock:
             self._attach_host_ik()
@@ -188,6 +205,12 @@ class UrRtdeRobot(RobotBackend):
                     return option
         return candidate if candidate.is_file() else None
 
+    def description(self) -> dict | None:
+        urdf = self._urdf_file()
+        return None if urdf is None else {
+            'urdf': urdf, 'base_link': self.config.fk_base_link, 'flange_link': 'tool0',
+            'tcp_offset': list(self.config.tcp_offset), 'joint_names': list(UR_JOINT_NAMES)}
+
     # ------------------------------------------------------------------ link
     def connect_read_only(self):
         """RTDE receive only: no control script, so the pendant keeps Freedrive and motion is impossible."""
@@ -211,11 +234,12 @@ class UrRtdeRobot(RobotBackend):
             return True
         import rtde_control
         if self.control is not None:
-            try:
-                # Ending the script also ends an armed watchdog; a bare disconnect lets it trip.
-                self.control.stopScript()
-            except Exception:
-                pass
+            if self.program_running() is not False:
+                try:
+                    # Ending the script also ends an armed watchdog; a bare disconnect lets it trip.
+                    self.control.stopScript()
+                except Exception:
+                    pass
             try:
                 self.control.disconnect()
             except Exception:
@@ -231,6 +255,10 @@ class UrRtdeRobot(RobotBackend):
                         control.setPayload(float(self.config.payload_kg), list(self.config.payload_cog))
                     if any(abs(value) > 1e-9 for value in self.config.tcp_offset):
                         control.setTcp(list(self.config.tcp_offset))
+                    # The receive link reports the new script a sample or two later.
+                    deadline = time.monotonic() + 0.5
+                    while self.program_running() is False and time.monotonic() < deadline:
+                        time.sleep(0.01)
                     return True
                 control.disconnect()
             except Exception:
@@ -238,6 +266,103 @@ class UrRtdeRobot(RobotBackend):
                 pass
             time.sleep(1.5)
         return False
+
+    def _controller_value(self, getter, convert=int):
+        """One RTDE receive field, or ``None`` when it cannot be read."""
+        try:
+            return convert(getattr(self.receive, getter)())
+        except Exception:
+            return None
+
+    def program_running(self) -> bool | None:
+        """Whether a program (the RTDE control script) runs on the controller; None if unknown."""
+        status = self._controller_value('getRobotStatus')
+        return None if status is None else bool(status & 2)
+
+    def _feedback_live(self) -> bool:
+        """False once the controller clock stood still for 0.5 s: ur_rtde keeps answering from its
+        cache after the controller restarted or the cable dropped."""
+        stamp, now = self._controller_value('getTimestamp', float), time.monotonic()
+        if stamp is None:
+            return True
+        if stamp != self._feedback_seen[0]:
+            self._feedback_seen = (stamp, now)
+        return now - self._feedback_seen[1] <= 0.5
+
+    def _operator_fault(self) -> str | None:
+        """A safety or power state only the operator at the pendant can leave."""
+        safety = self._controller_value('getSafetyMode')
+        if safety in _SAFETY_STOPS:
+            return f'{_SAFETY_STOPS[safety]}：请先在现场处理，并在示教器上解除'
+        mode = self._controller_value('getRobotMode')
+        if mode is not None and mode != _ROBOT_RUNNING:
+            return f'机器人未处于运行状态（robot_mode={mode}）：请在示教器上上电并松开抱闸'
+        return None
+
+    def motion_fault(self) -> str | None:
+        """Why the controller would not carry out a motion now, or ``None`` (reads only).
+
+        A protective stop, the pendant's stop button and manual jogging all end the RTDE control
+        script. Unlocking on the pendant does not start it again: ``recover_control`` does.
+        """
+        if self.mock:
+            return None
+        if not self._feedback_live():
+            return '机器人反馈已中断（控制器重启或网线断开）'
+        fault = self._operator_fault()
+        if fault is not None:
+            return fault
+        if self.control is None:
+            return 'RTDE 控制连接未建立'
+        if self.program_running() is False:
+            return '机器人控制脚本已停止（保护性停止、示教器停止或手动点动之后）'
+        return None
+
+    def recover_control(self, timeout: float = 3.0) -> dict:
+        """Re-establish feedback and the control script without restarting the process.
+
+        Commands no motion and never unlocks a safety stop: that stays with the operator at the
+        pendant, and this raises until it is done. A healthy link is left alone.
+        """
+        if self.mock:
+            return {'feedback_reconnected': False, 'script_reloaded': False}
+        reconnected = False
+        stamp = self._controller_value('getTimestamp', float)
+        time.sleep(0.1)
+        if self.receive is None or stamp == self._controller_value('getTimestamp', float):
+            import rtde_receive
+            try:
+                receive = rtde_receive.RTDEReceiveInterface(self.config.ip, self.config.frequency)
+            except Exception as exc:
+                raise RobotUnavailable(f'连接不上机器人 {self.config.ip}：{exc}') from exc
+            old, self.receive, reconnected = self.receive, receive, True
+            self._feedback_seen = (None, 0.0)
+            # Modes read 0 until the first samples arrive.
+            stamp, deadline = self._controller_value('getTimestamp', float), time.monotonic() + 1.0
+            while stamp == self._controller_value('getTimestamp', float) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            if old is not None:
+                try:
+                    old.disconnect()
+                except Exception:
+                    pass
+        fault = self._operator_fault()
+        if fault is not None:
+            raise RobotUnavailable(fault)
+        speeds = self._controller_value('getActualQd', lambda v: float(np.max(np.abs(v))))
+        if speeds is not None and speeds > 0.02:
+            raise RobotUnavailable('机械臂还在运动（例如示教器正在点动）：停稳后再恢复')
+        reload = reconnected or self.motion_fault() is not None
+        if reload:
+            if not self.restart_control():
+                raise RobotUnavailable('控制脚本重新加载失败：确认示教器没有未关闭的弹窗后再试')
+            deadline = time.monotonic() + float(timeout)
+            while self.motion_fault() is not None:
+                if time.monotonic() > deadline:
+                    raise RobotUnavailable(f'控制脚本已重新加载，但仍不能运动：{self.motion_fault()}')
+                time.sleep(0.05)
+        self._connected = True
+        return {'feedback_reconnected': reconnected, 'script_reloaded': reload}
 
     def disconnect(self):
         if self.mock:
@@ -306,7 +431,11 @@ class UrRtdeRobot(RobotBackend):
         except Exception:
             timestamp = time.monotonic() - self._t0
             timestamp_clock = 'host_elapsed'
-        return RobotState(t=timestamp, q=joints, qd=qd, tcp=tcp,
+        extra = {}
+        if self._torque_per_amp is not None:
+            surplus = np.asarray(self.receive.getActualCurrent(), float) - self.receive.getTargetCurrent()
+            extra['external_effort_nm'] = np.round(surplus * self._torque_per_amp, 3).tolist()
+        return RobotState(t=timestamp, q=joints, qd=qd, tcp=tcp, extra=extra,
                           protective_stop=bool(self.receive.isProtectiveStopped()),
                           connected=self.connected, timestamp_clock=timestamp_clock,
                           protective_stop_known=True,
@@ -348,6 +477,8 @@ class UrRtdeRobot(RobotBackend):
     def _require_speed_slider(self) -> None:
         scaling = self.speed_scaling()
         if scaling is not None and scaling <= 1e-6:
+            if self.program_running() is False:     # the scaling also reads 0 without a program
+                raise RobotUnavailable(self.motion_fault() or '机器人控制脚本已停止')
             raise RobotUnavailable(
                 f'示教器速度标度为 0（speed_scaling={scaling:g}）：控制器会接受指令但机器人不动，'
                 '请把示教器速度滑块调高后再发送运动指令')

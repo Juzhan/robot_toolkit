@@ -6,11 +6,13 @@ configured control point in the world frame as a 4x4 transform; gripper
 openings are normalized (0 closed, 1 open). Motion returns a ``Receipt``
 that states what ran and whether the arm was observed stationary afterwards;
 it never claims a stop it did not observe. After an unknown outcome the
-station refuses motion until an operator calls ``clear_block``.
+station refuses motion until an operator calls ``clear_block``; after a protective
+stop or a lost controller, ``recover`` brings the arm back without a restart.
 """
 
 from __future__ import annotations
 
+import functools
 import logging
 import math
 import threading
@@ -143,6 +145,9 @@ class Station:
         self._streaming = False
         self._servo = None
         self.actions = None                  # ActionQueue on an executing station (open)
+        self._servo_contact = None           # contact monitor of the servo session
+        self._contact_block = None           # direction a contact stopped, see _check_contact_block
+        self._contact_memory = None
         self.last_command_at = time.monotonic()   # motion, gripper or servo; see _settle_idle
         self.task_source = None              # the task config file, when built by from_task
         self._set_tunables(self._tunables(self.options))
@@ -257,6 +262,8 @@ class Station:
                  'gripper_width_m': None if state.gripper_width is None else round(float(state.gripper_width), 5)}
         if state.effort is not None:
             robot['effort_nm'] = [round(float(v), 4) for v in state.effort]
+        if state.extra.get('external_effort_nm') is not None:
+            robot['external_effort_nm'] = [round(float(v), 3) for v in state.extra['external_effort_nm']]
         return images, robot
 
     def _open_cameras(self) -> None:
@@ -264,6 +271,9 @@ class Station:
 
         Seen on a D435: the stream stalls with depth enabled until the device is reset.
         """
+        for camera in self.cameras:
+            if hasattr(camera, 'may_reconnect'):
+                camera.may_reconnect = self._at_rest
         for attempt in range(2):
             self.cameras.open()
             if self.cameras.warmup(min_frames=2, timeout=8.0):
@@ -393,6 +403,7 @@ class Station:
 
     def close(self) -> None:
         errors = []
+        self._end_servo_watch(None)
         if self.actions is not None:
             self.actions.close()
             self.actions = None
@@ -462,7 +473,8 @@ class Station:
             'joint_path_slowdown_max': 16,
             'rotation_radius_m': self.options.rotation_radius_m,
             'gripper': None if self.gripper is None else {
-                'min_width_m': self.gripper.min_width, 'max_width_m': self.gripper.max_width},
+                'min_width_m': self.gripper.min_width, 'max_width_m': self.gripper.max_width,
+                'resettable': callable(getattr(self.gripper, 'reset', None))},
             'stop_motion_kind': self.robot.capabilities.stop_motion_kind,
             'servo': {'joint_targets': bool(getattr(capabilities, 'servo_j', True)),
                       'pose_targets': pose_targets, 'rate_hz': round(1.0 / _DT, 3)},
@@ -475,6 +487,23 @@ class Station:
             'home_joints_rad': None if self.home_joints is None else self.home_joints.tolist(),
             'recording': None if self.recorder is None else self.recorder.describe(),
         }
+
+    def robot_model(self) -> dict:
+        """This station's arm, gripper, TCP and wrist cameras as one URDF (see ``agent/model.py``)."""
+        return self._robot_model.manifest
+
+    def model_file(self, name: str) -> bytes:
+        """One mesh named in ``robot_model()['files']``."""
+        try:
+            return self._robot_model.files[name].read_bytes()
+        except KeyError:
+            raise Rejected(f'unknown model file {name!r}') from None
+
+    @functools.cached_property
+    def _robot_model(self):
+        from .model import build_robot_model
+
+        return build_robot_model(self)
 
     # ---------------------------------------------------------------- state
     def _control_from_tcp(self, tcp) -> np.ndarray:
@@ -784,7 +813,100 @@ class Station:
         """Operator confirmation that the arm was inspected and may move again."""
         self.blocked = None
 
-    def _admit(self) -> Receipt | None:
+    def arm_fault(self) -> str | None:
+        """Why the controller would not carry out a motion now (reads only), or None."""
+        probe = getattr(getattr(self.robot, 'inner', self.robot), 'motion_fault', None)
+        return probe() if self.execute and callable(probe) else None
+
+    def gripper_fault(self) -> str | None:
+        """Why the gripper does not follow commands (reads only), or None."""
+        if not self.execute or self.gripper is None:
+            return None
+        for name in ('command_fault', 'stalled'):
+            probe = getattr(self.gripper, name, None)
+            fault = probe() if callable(probe) else None
+            if fault:
+                return fault
+        return None
+
+    def camera_faults(self) -> dict:
+        """``{camera: why}`` for cameras that stopped delivering. RealSense cameras come back by
+        themselves once the cable is in again and the arm is at rest."""
+        faults = {}
+        for camera in (self.cameras or ()):
+            probe = getattr(camera, 'lost', None)
+            why = probe() if callable(probe) else None
+            if why:
+                faults[camera.name] = why
+        return faults
+
+    def _at_rest(self) -> bool:
+        """No motion is being streamed by this station."""
+        return not self._streaming and (self._servo is None or not self._servo.active)
+
+    def recover(self) -> dict:
+        """Take the arm back after a protective stop, a pendant intervention or a controller
+        restart, once the operator has cleared the cause at the pendant. Nothing moves.
+
+        Ends any servo session and drops queued actions, reconnects lost links, reloads the
+        control script, confirms standstill and only then clears the block. While the pendant
+        still shows a safety stop this is refused: a client never unlocks one. A latched
+        gripper needs ``reset_gripper``.
+        """
+        if not self.execute:
+            raise Rejected('the station is open read-only; there is nothing to recover')
+        if self.actions is not None:
+            self.actions.stop()
+        if self._servo is not None:
+            self.servo_stop()
+            if self._servo is not None:
+                raise Rejected('the servo thread did not end; restart the station')
+        report = {}
+        restore = getattr(getattr(self.robot, 'inner', self.robot), 'recover_control', None)
+        if callable(restore):
+            try:
+                report['arm'] = restore()
+            except RobotUnavailable as exc:
+                raise Rejected(f'arm_not_ready: {exc}') from exc
+        self._prepared = False
+        if self.stationary() is not True:
+            raise Rejected('arm_not_ready: standstill could not be confirmed')
+        # Someone else may have moved the gripper meanwhile: the next command is always sent.
+        self.gripper_command = None
+        reconnect = getattr(self.gripper, 'reconnect', None)
+        if callable(reconnect):
+            reconnect()
+        report['gripper_fault'] = self.gripper_fault()
+        report['cleared_block'], self.blocked = self.blocked, None
+        self.last_command_at = time.monotonic()
+        _log.warning('recovered by the operator: %s', report)
+        return {'recovered': True, **report}
+
+    def reset_gripper(self) -> dict:
+        """Clear a gripper that ignores every command by deactivating and activating it.
+
+        THE FINGERS MOVE through a full stroke and a held object is dropped; the arm does not move.
+        """
+        if not self.execute:
+            raise Rejected('the station is open read-only; no command was sent')
+        reset = getattr(self.gripper, 'reset', None)
+        if not callable(reset):
+            raise NotSupported('this gripper has no reset')
+        if self._servo is not None and self._servo.active:
+            raise Rejected('a servo session is streaming targets; call servo_stop first')
+        if self.actions is not None and self.actions.busy:
+            raise Rejected('queued actions are running; stop them first')
+        if self.stationary() is False:
+            raise Rejected('the arm is moving')
+        self.gripper_command = None
+        self.last_command_at = time.monotonic()
+        report = reset()
+        _log.warning('gripper reset by the operator: %s', report)
+        return {'reset': True, **report}
+
+    def _admit(self, gripper=None, *, arm: bool = True) -> Receipt | None:
+        """Refuse a command the station or the hardware cannot carry out. A gripper-only command
+        (``arm=False``) does not need the arm's control script."""
         if not self.execute:
             raise Rejected('the station is open read-only; no command was sent')
         if self._servo is not None and (not self._servo.active or self._servo.holding):
@@ -800,7 +922,19 @@ class Station:
         if self.blocked is not None:
             return self._receipt(False, 'none', 'operator_recovery_required', stop=self.stationary(),
                                  operator=True, blocked_reason=self.blocked)
+        fault = self.arm_fault() if arm else None
+        if fault is not None:
+            raise Rejected(f'arm_not_ready: {fault}。处理后调用 station.recover（网页「恢复控制」），不用重启服务')
+        if gripper is not None:
+            self._check_gripper()
         return None
+
+    def _check_gripper(self) -> None:
+        probe = getattr(self.gripper, 'command_fault', None)
+        fault = probe(refresh=True) if callable(probe) else None
+        if fault is not None:
+            raise Rejected(f'gripper_not_ready: {fault}。可调用 station.reset_gripper（网页「复位夹爪」）；'
+                           '手指会完整开合，夹着的物体会掉落')
 
     def _prepare(self) -> None:
         if not self._prepared:
@@ -1161,7 +1295,7 @@ class Station:
             _log.info('idle %s: %s', action['action'], 'ok' if action['ok'] else action.get('error') or action)
         return actions
 
-    def _check_contact_block(self, here, goal) -> None:
+    def _check_contact_block(self, here, goal, *, streaming=False) -> None:
         """Refuse to push on along a direction a contact has just stopped.
 
         After a motion stops on contact, a client that repeats it (or steps towards the
@@ -1176,11 +1310,64 @@ class Station:
         if float(np.dot(here - block['at'], direction)) < -0.01:
             self._contact_block = None
             return
-        along = float(np.dot(goal - here, direction))
+        # A stream of small steps is measured from the stop point, or each step would be let by.
+        along = float(np.dot(goal - (block['at'] if streaming else here), direction))
         if along > 0.002:
             raise Rejected(f'contact_in_path: the last motion was stopped by contact while moving '
                            f'{np.round(direction, 2).tolist()} (world); this goal goes {along * 1000:.0f} mm '
                            f'further that way. Move back or sideways first.')
+
+    def contact_status(self) -> dict | None:
+        """Contact detection now, or ``None`` when this station does not watch for contact.
+
+        ``ratio`` is how close the worst ``joint`` is to the stop line (1) in the running servo
+        session; ``blocked_direction`` is where a contact stopped the arm (world), refused until
+        it has backed off by 1 cm.
+        """
+        if self.contact_model is None:
+            return None
+        monitor, block = self._servo_contact, self._contact_block
+        watching = monitor is not None and monitor.active
+        latest = (monitor.latest if watching else None) or {}
+        return {'watching': watching, 'ratio': latest.get('ratio'), 'joint': latest.get('joint'),
+                'blocked_direction': None if block is None else np.round(block['direction'], 3).tolist()}
+
+    def _watch_servo(self, session):
+        """Watch a servo session for contact from here (at rest) on; ends with the session."""
+        from ..control.contact import ContactMonitor
+
+        def stop(hit):
+            if not session.active:
+                return
+            _log.warning('contact: %s; stopping the servo stream', hit)
+            session.contact = hit
+            self._abort.set()
+
+        monitor = ContactMonitor(self.contact_model, self.robot, stop, memory=self._contact_memory,
+                                 follow_rests=True, **self._contact_monitor)
+        self._servo_contact = monitor.__enter__()
+        if monitor.memory is None:
+            self._contact_block = None       # the earlier contact has been released
+        return monitor
+
+    def _end_servo_watch(self, session) -> None:
+        """Stop watching; after a contact, remember its load and refuse to press on that way."""
+        monitor, self._servo_contact = self._servo_contact, None
+        if monitor is None:
+            return
+        monitor.__exit__(None, None, None)
+        self._contact_memory = monitor.memory
+        if session is None or session.reason != 'contact_detected' or not monitor.recent:
+            return
+        try:
+            at = np.asarray(self.read().T_world_control, float)[:3, 3]
+            goal = session.target if session.target is not None else session.commanded
+            heading = (np.asarray(self.control_pose(goal), float)
+                       - np.asarray(self.control_pose(monitor.recent[0]), float))[:3, 3]
+        except (NotSupported, RobotUnavailable):
+            return                           # no kinematics or feedback: the load memory remains
+        if np.linalg.norm(heading) > 1e-3:
+            self._contact_block = {'direction': heading / np.linalg.norm(heading), 'at': at}
 
     def _contact_watch(self):
         """A contact monitor for one streamed motion, or a no-op without a contact model."""
@@ -1220,18 +1407,23 @@ class Station:
         if self.gripper is None:
             return {'status': 'no_gripper'}
         previous = self.gripper_command
-        self.gripper_command = opening
+        overridden = getattr(self.gripper, 'target_overridden', None)
         if (force is None and previous is not None
-                and abs(previous - opening) < self.options.gripper_deadband):
+                and abs(previous - opening) < self.options.gripper_deadband
+                and not (callable(overridden) and overridden())):
+            self.gripper_command = opening
             return {'status': 'unchanged', 'opening': opening}
         width = self._width(opening)
         extra = {} if force is None else {'force': float(force)}
+        self.gripper_command = None          # unknown until sent: a failed command must be repeatable
         # Closing on an object stops short of the target; the reading reports what happened.
         if not wait:
             # A fast command: sent, not waited for; the next reading shows where it got to.
             self.gripper.move(width, wait=False, **extra)
+            self.gripper_command = opening
             return {'status': 'sent', 'opening': opening, 'target_width_m': width, **extra}
         reached = self.gripper.move(width, wait=True, timeout=self.options.gripper_timeout_s, **extra)
+        self.gripper_command = opening
         return {'status': 'commanded', 'opening': opening, 'target_width_m': width, **extra,
                 'target_reached': bool(reached), 'width_m': float(self.gripper.state().width)}
 
@@ -1391,7 +1583,7 @@ class Station:
         Pass axis_sync=False to preserve the nominal joint path.
         slowdown stretches a multi-waypoint profile before lag compensation.
         """
-        refusal = self._admit()
+        refusal = self._admit(gripper)
         if refusal is not None:
             return refusal
         return self._run(joints, self.read(), gripper, speed=speed, accel=accel,
@@ -1400,7 +1592,7 @@ class Station:
     def move_pose(self, T_world_control, gripper: float | None = None, *, speed: float | None = None,
                   accel: float | None = None) -> Receipt:
         """Joint move to the IK goal; path shape (lines, constraints) belongs to the planner."""
-        refusal = self._admit()
+        refusal = self._admit(gripper)
         if refusal is not None:
             return refusal
         state = self.read()
@@ -1420,7 +1612,7 @@ class Station:
     def move_path(self, poses, gripper: float | None = None, *, speed: float | None = None,
                   accel: float | None = None) -> Receipt:
         """Straight segments through control poses in order (``move_line`` chained), one motion."""
-        refusal = self._admit()
+        refusal = self._admit(gripper)
         if refusal is not None:
             return refusal
         poses = [_matrix(pose, 'path pose') for pose in poses]
@@ -1460,7 +1652,7 @@ class Station:
         ``force`` sets the grip force for this command (e.g. to clamp a held tool firmly)."""
         if force is not None and not (isinstance(force, (int, float)) and math.isfinite(force) and force > 0):
             raise Rejected('gripper force must be a positive number')
-        refusal = self._admit()
+        refusal = self._admit(gripper, arm=False)
         if refusal is not None:
             return refusal
         return self._run([], self.read(), gripper, gripper_wait=wait, gripper_force=force)
@@ -1522,7 +1714,7 @@ class Station:
     def servo_start(self, rate_hz: float = 100.0, max_speed_rad_s: float | None = None,
                     hold_timeout_s: float = 0.2, response: str = 'planned',
                     max_accel_rad_s2: float | None = None, mode: str = 'position',
-                    max_jerk_rad_s3: float = 30.) -> dict:
+                    max_jerk_rad_s3: float = 30., contact_stop: bool | None = None) -> dict:
         """Start streaming toward client targets (``servo_target``) at ``rate_hz``.
 
         Joint speed is capped at ``max_speed_rad_s`` (default: the station's motion profile
@@ -1534,6 +1726,11 @@ class Station:
         ``response='direct'`` asks a backend that supports it (``set_servo_response``) to follow
         each streamed command at once instead of planning toward it, for the session only; it
         requires ``max_accel_rad_s2`` so the stream itself is smooth.
+
+        ``contact_stop`` ends the session (reason ``contact_detected``) when the arm meets
+        resistance, on a station with a contact calibration. By default planned position streams
+        (jogging) are watched, and direct or velocity streams are not: the thresholds come from
+        slow motion, and fast accelerations alone can exceed them.
         """
         from .servo import NativeVelocitySession, ServoSession, VelocityServoSession
 
@@ -1547,6 +1744,8 @@ class Station:
             raise Rejected('this robot has no direct servo response')
         if response == 'direct' and max_accel_rad_s2 is None:
             raise Rejected('a direct servo response needs max_accel_rad_s2')
+        if contact_stop and self.contact_model is None:
+            raise Rejected('contact_stop needs agent.contact_calibration on this station')
         refusal = self._admit()
         if refusal is not None:
             raise Rejected(f'station blocked: {refusal.reason}')
@@ -1569,13 +1768,21 @@ class Station:
                                hold_timeout_s=hold_timeout_s, abort=self._abort,
                                stream_limits=getattr(self.robot, 'stream_limits', None),
                                response=response, max_accel_rad_s2=max_accel_rad_s2, **extra)
-        session.start()
+        watch = self.contact_model is not None and (
+            contact_stop if contact_stop is not None else mode == 'position' and response == 'planned')
+        monitor = self._watch_servo(session) if watch else None
+        try:
+            session.start()
+        except BaseException:
+            self._end_servo_watch(None)
+            raise
         self._servo = session
         _log.info('servo: started at %.0f Hz, max %.2f rad/s, %s response', 1.0 / session.dt,
                   session.max_step / session.dt, response)
         return {'active': True, 'mode': mode, 'rate_hz': round(1.0 / session.dt, 3),
                 'max_speed_rad_s': round(session.max_step / session.dt, 4),
                 'max_accel_rad_s2': max_accel_rad_s2, 'response': response,
+                'contact_stop': monitor is not None and monitor.active,
                 'hold_timeout_s': session.hold_timeout_s}
 
     def servo_observe(self, camera: str, marker: dict | None = None, stamp: float | None = None) -> dict:
@@ -1677,7 +1884,12 @@ class Station:
 
         session = self._servo
         if not isinstance(session, VelocityServoSession) or not session.active:
-            raise Rejected('servo_velocity requires an active velocity session')
+            raise Rejected('servo_velocity requires an active velocity session'
+                           + (f': {session.reason}' if session is not None and session.reason else ''))
+        if self._contact_block is not None and np.shape(velocity) == session.commanded.shape:
+            here = np.asarray(self.control_pose(session.commanded), float)[:3, 3]
+            ahead = self.jacobian(session.commanded)[:3] @ np.asarray(velocity, float)
+            self._check_contact_block(here, here + ahead, streaming=True)
         try:
             session.command(velocity, observation)
         except ValueError as exc:
@@ -1706,6 +1918,9 @@ class Station:
                     'call blocks for minutes. Solve the pose first (station.solve) and send joints')
             joints = self.solve(_matrix(T_world_control, 'target'), seed=session.target)
         joints = np.asarray(joints, float).ravel()
+        if self._contact_block is not None and joints.shape == session.commanded.shape:
+            self._check_contact_block(np.asarray(self.read().T_world_control, float)[:3, 3],
+                                      np.asarray(self.control_pose(joints), float)[:3, 3], streaming=True)
         try:
             self.check_joint_path([session.commanded, joints])
         except Rejected as exc:
@@ -1715,8 +1930,9 @@ class Station:
         if gripper is not None and self.gripper is not None:
             opening = float(np.clip(gripper, 0.0, 1.0))
             if self.gripper_command is None or abs(opening - self.gripper_command) >= 1e-3:
-                self.gripper_command = opening
+                self._check_gripper()
                 self.gripper.move(self._width(opening), wait=False)
+                self.gripper_command = opening
         sample = self.robot.state()
         q = np.asarray(sample.q, float)
         width, _ = self._gripper_reading(sample)
@@ -1734,6 +1950,7 @@ class Station:
             return {'active': False, 'reason': 'no servo session'}
         session.stop()
         still = False if session.active else self.stationary()
+        self._end_servo_watch(session)
         if session.active:
             self._servo = session
             self.blocked = 'servo_stop_timeout'

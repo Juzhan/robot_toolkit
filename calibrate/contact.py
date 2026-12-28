@@ -20,6 +20,8 @@ from pathlib import Path
 
 import numpy as np
 
+from ..control.contact import measured_torque
+
 # Offsets from home (rad) for joints 1..5; each row is visited in order and back home.
 _OFFSETS = [
     [0.0, 0.0, 0.0, 0.0, 0.0],
@@ -32,15 +34,25 @@ _OFFSETS = [
 ]
 
 
-def _sampler(read, stop, rows, period):
+def _signal(state) -> str:
+    """The contact signal this arm reports (see ``control.contact``)."""
+    for signal in ('external_effort', 'effort'):
+        if measured_torque(state, signal) is not None:
+            return signal
+    raise ValueError('this arm does not report joint torque '
+                     '(RobotState.effort, or external_effort_nm on a UR with joint_torque_per_amp)')
+
+
+def _sampler(read, stop, rows, period, signal):
     while not stop.is_set():
         started = time.monotonic()
         try:
             state = read()
         except Exception:
             continue
-        if state.effort is not None:
-            rows.append((time.monotonic(), np.asarray(state.q, float), np.asarray(state.effort, float)))
+        torque = measured_torque(state, signal)
+        if torque is not None:
+            rows.append((time.monotonic(), np.asarray(state.q, float), np.asarray(torque, float)))
         stop.wait(max(0., period - (time.monotonic() - started)))
 
 
@@ -67,10 +79,9 @@ def collect(station, out, read=None, rate_hz=50.0, offsets=None, min_height=0.2)
     limits = station.joint_limits()
     lower = np.asarray(limits['lower'], float) + 0.15
     upper = np.asarray(limits['upper'], float) - 0.15
-    if station.read().effort is None:
-        raise ValueError('this arm does not report joint torque (RobotState.effort)')
+    signal = _signal(station.read())
     rows, stop = [], threading.Event()
-    sampler = threading.Thread(target=_sampler, args=(read or station.read, stop, rows, 1. / rate_hz),
+    sampler = threading.Thread(target=_sampler, args=(read or station.read, stop, rows, 1. / rate_hz, signal),
                                daemon=True)
     sampler.start()
     visited = 0
@@ -101,7 +112,8 @@ def collect(station, out, read=None, rate_hz=50.0, offsets=None, min_height=0.2)
     # Central differences of the sampled joints; the station does not report velocity.
     qd = np.gradient(q, t, axis=0)
     Path(out).parent.mkdir(parents=True, exist_ok=True)
-    np.savez(out, t=t, q=q, qd=qd, effort=effort)
+    names = list(station.describe().get('joint_names') or [])
+    np.savez(out, t=t, q=q, qd=qd, effort=effort, signal=signal, joint_names=names)
     print(f'{len(rows)} samples over {visited} poses -> {out}')
     return len(rows)
 
@@ -110,17 +122,21 @@ def fit(samples, out, urdf=None, joint_names=None, fixed_joints=None, margin=1.5
     from ..control.contact import ContactModel
 
     data = np.load(samples)
+    signal = str(data['signal']) if 'signal' in data else 'effort'
     package = Path(__file__).resolve().parents[1]
-    urdf = urdf or package / 'assets' / 'piperx_assets' / 'assets' / 'piper_x.urdf'
-    names = list(joint_names or [f'joint{i + 1}' for i in range(data['q'].shape[1])])
-    model = ContactModel(urdf, names, fixed_joints=fixed_joints)
+    recorded = [] if 'joint_names' not in data else [str(name) for name in data['joint_names']]
+    if signal == 'effort':
+        urdf = urdf or package / 'assets' / 'piperx_assets' / 'assets' / 'piper_x.urdf'
+        recorded = []                    # these must be the URDF's names, not the station's
+    names = list(joint_names or recorded or [f'joint{i + 1}' for i in range(data['q'].shape[1])])
+    model = ContactModel(urdf, names, fixed_joints=fixed_joints, signal=signal)
     # Drop samples where the finite-difference speed is implausible (sampling jitter).
     keep = np.all(np.abs(data['qd']) < 3.0, axis=1)
     report = model.fit(data['q'][keep], data['qd'][keep], data['effort'][keep],
                        margin=margin, floor_nm=floor_nm)
-    relative = Path(urdf)
+    relative = None if urdf is None else Path(urdf)
     try:
-        relative = relative.resolve().relative_to(package.parent)
+        relative = None if relative is None else relative.resolve().relative_to(package.parent)
     except ValueError:
         pass
     Path(out).write_text(json.dumps(model.to_dict(urdf=relative, samples=int(keep.sum()),

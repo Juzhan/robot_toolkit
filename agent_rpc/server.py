@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import logging
 import sys
 import threading
 import time
@@ -28,6 +29,7 @@ from typing import Any
 
 from .codec import dumps, loads
 
+_log = logging.getLogger(__name__)
 SESSION_TIMEOUT_S = 3600.0
 MAX_BODY_BYTES = 16 * 1024 * 1024
 
@@ -215,6 +217,13 @@ class _HttpServer(ThreadingHTTPServer):
     def __init__(self, address, rpc: RpcServer):
         self.rpc = rpc
         super().__init__(address, _Handler)
+
+    def handle_error(self, request, client_address):
+        error = sys.exc_info()[1]
+        if isinstance(error, (ConnectionError, TimeoutError)):
+            _log.info('client %s went away: %s', client_address[0], error)
+            return                           # a closed page or a killed client, not a server fault
+        super().handle_error(request, client_address)
 
 
 class _Handler(BaseHTTPRequestHandler):

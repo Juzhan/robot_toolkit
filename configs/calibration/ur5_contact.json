@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "signal": "external_effort",
+  "urdf": null,
+  "note": "PROVISIONAL, not fitted: thresholds set by hand at about twice the largest contact-free changes seen while jogging slowly (<= 0.12 rad/s, 87 samples, 2026-12-28: p99 6.3 5.4 9.0 2.9 1.7 4.0 N m). Fast motion is untested. Replace with rtk calib-contact collect / fit.",
+  "joint_names": ["shoulder_pan_joint", "shoulder_lift_joint", "elbow_joint", "wrist_1_joint", "wrist_2_joint", "wrist_3_joint"],
+  "fixed_joints": {},
+  "model": "k*gravity + c*tanh(qd/0.02) + v*qd + b (quasi-static)",
+  "thresholds": "change of the residual since the motion started",
+  "parameters": [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]],
+  "thresholds_nm": [20.0, 20.0, 20.0, 9.0, 8.0, 8.0]
+}

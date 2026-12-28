@@ -77,6 +77,7 @@ const state = {
   stepM: 0.03,
   stepping: false,
   detecting: false,
+  recovering: false,
   eeMarker: false,
   depthAll: false,
 };
@@ -1272,6 +1273,8 @@ function updateServoReadout() {
 function updateUi() {
   const execute = !!state.status?.execute;
   const blocked = state.status?.blocked;
+  const armFault = state.status?.arm_fault;
+  const gripperFault = state.status?.gripper_fault;
   const description = state.describe;
   setChip('chip-conn', state.connected ? '已连接' : '未连接', state.connected ? 'ok' : 'bad');
   setChip('chip-exec', execute ? '可运动' : '只读', execute ? 'ok' : 'warn');
@@ -1280,7 +1283,7 @@ function updateUi() {
   const armButton = $('btn-arm');
   const disarmButton = $('btn-disarm');
   if (armButton) {
-    armButton.disabled = !state.connected || !execute || !!blocked || state.armed || state.arming || state.homing;
+    armButton.disabled = !state.connected || !execute || !!blocked || !!armFault || state.armed || state.arming || state.homing;
     armButton.textContent = state.arming ? '启动中…' : (state.armed ? '伺服已使能' : '使能伺服');
   }
   if (disarmButton) disarmButton.disabled = !state.armed && !state.servoResponse;
@@ -1289,6 +1292,17 @@ function updateUi() {
   for (const id of gripperButtons) {
     const button = $(id);
     if (button) button.disabled = !state.connected || !hasGripper || !execute || state.homing;
+  }
+  const recoverButton = $('btn-recover');
+  if (recoverButton) {
+    recoverButton.disabled = !state.connected || !execute || state.homing || state.recovering;
+    recoverButton.classList.toggle('primary', !!blocked || !!armFault);
+  }
+  const resetButton = $('btn-gripper-reset');
+  if (resetButton) {
+    resetButton.hidden = description?.gripper?.resettable === false;
+    resetButton.disabled = !state.connected || !hasGripper || !execute || state.homing || state.recovering;
+    resetButton.classList.toggle('primary', !!gripperFault);
   }
   const homeButton = $('btn-home');
   if (homeButton) homeButton.disabled = !state.connected || !description?.home_joints_rad || !execute || state.homing;
@@ -1318,11 +1332,22 @@ function updateUi() {
     jointRow.plus.disabled = disabled;
   }
   if (blocked) {
-    setBanner(`工作站已锁定：${blocked}。请在现场检查机械臂，并在工作站侧解除锁定后重试。`, 'bad');
+    setBanner(`工作站已锁定：${blocked}。${armFault ? `${armFault}。` : ''}请在现场检查机械臂，确认安全后点「恢复控制」。`, 'bad');
   } else if (state.connected && !execute) {
     setBanner('工作站以只读模式启动（未加 --execute）：可以查看画面和状态，不能运动。', 'info');
   } else if (!state.connected) {
     setBanner('尚未连接工作站。请确认地址、网络和令牌。', 'warn');
+  } else if (armFault) {
+    setBanner(`机械臂不能运动：${armFault}。处理完后点「恢复控制」，不用重启服务。`, 'bad');
+  } else if (gripperFault) {
+    setBanner(`${gripperFault}。可点「复位夹爪」（手指会完整开合，夹着的物体会掉落）。`, 'warn');
+  } else if (Object.keys(state.status?.camera_faults || {}).length) {
+    const names = Object.keys(state.status.camera_faults).join('、');
+    setBanner(`相机掉线：${names}。检查 USB 线，插好后会自动恢复（机械臂静止时）。`, 'warn');
+  } else if (state.status?.contact?.blocked_direction) {
+    setBanner('刚才碰到东西，已自动停下。请反方向退开 1 cm 以上；继续朝同一方向的指令会被拒绝。', 'warn');
+  } else if (state.armed && Number(state.status?.contact?.ratio) >= 0.5) {
+    setBanner(`正在受力：${state.status.contact.joint} 已到停止线的 ${Math.round(state.status.contact.ratio * 100)}%。`, 'warn');
   } else if (state.protectiveStop || state.fault) {
     setBanner(`机械臂报告${state.protectiveStop ? '保护停止' : '故障'}，不能运动。请现场检查。`, 'bad');
   } else if (description && description.servo && description.servo.pose_targets === false && state.mode === 'cartesian') {
@@ -1668,7 +1693,10 @@ function handleRpcError(error) {
     handleAuthFailure(error);
     return;
   }
-  const message = error?.message || String(error);
+  const raw = error?.message || String(error);
+  const message = /servo session ended: contact_detected/.test(raw)
+    ? '碰到东西，伺服已自动停下。重新使能后请先反方向退开。'
+    : /contact_in_path/.test(raw) ? '这个方向刚碰到东西，请先反方向退开 1 cm 以上。' : raw;
   const now = performance.now();
   if (message !== state.lastErrorText || now - state.lastErrorAt > 800) {
     setMessage(message, error?.type === 'Rejected' ? 'warn' : 'bad');
@@ -1682,7 +1710,7 @@ function handleRpcError(error) {
   if (error?.type === 'Rejected') {
     zeroMotionState();
     anchorGoalToMeasured();
-    if (/servo session|servo session ended|blocked/i.test(message)) {
+    if (/servo session|servo session ended|blocked/i.test(raw)) {
       forceLocalDisarm(true);
     } else {
       state.refuseUntil = now + 600;
@@ -1935,6 +1963,46 @@ async function setGripper(opening) {
     handleRpcError(error);
   }
   refreshStateSoon();
+}
+
+async function recoverStation() {
+  if (!state.connected || state.recovering) return;
+  if (!window.confirm('恢复控制会重新加载机械臂控制程序并解除锁定，不会移动机械臂。\n\n'
+      + '请先在现场处理原因，并在示教器上解除保护停止。确认继续？')) return;
+  state.recovering = true;
+  forceLocalDisarm(false);
+  updateUi();
+  setMessage('正在恢复控制…', '');
+  try {
+    await callRpc('station.recover', [], {}, { timeoutMs: 40000 });
+    setMessage('已恢复控制。如果夹爪还压着物体，请先抬起再继续', 'ok');
+  } catch (error) {
+    handleRpcError(error);
+  } finally {
+    state.recovering = false;
+    try { await pollState(true); } catch (error) { /* reported elsewhere */ }
+    updateUi();
+  }
+}
+
+async function resetGripper() {
+  if (!state.connected || state.recovering) return;
+  if (!window.confirm('复位夹爪时手指会完整张开、闭合一次，夹着的物体会掉落。\n\n'
+      + '确认手已离开夹爪、物体已托住或可以掉落？')) return;
+  await disarmServo(true);
+  state.recovering = true;
+  updateUi();
+  setMessage('正在复位夹爪…', '');
+  try {
+    await callRpc('station.reset_gripper', [], {}, { timeoutMs: 40000 });
+    setMessage('夹爪已复位', 'ok');
+  } catch (error) {
+    handleRpcError(error);
+  } finally {
+    state.recovering = false;
+    try { await pollState(true); } catch (error) { /* reported elsewhere */ }
+    updateUi();
+  }
 }
 
 async function setMode(mode) {
@@ -2268,6 +2336,8 @@ function bindUi() {
   $('btn-home')?.addEventListener('click', () => { void goHome(); });
   $('btn-gripper-open')?.addEventListener('click', () => { void setGripper(1.0); });
   $('btn-gripper-close')?.addEventListener('click', () => { void setGripper(0.0); });
+  $('btn-recover')?.addEventListener('click', () => { void recoverStation(); });
+  $('btn-gripper-reset')?.addEventListener('click', () => { void resetGripper(); });
   $('btn-refresh')?.addEventListener('click', () => {
     state.lastStatusAt = 0;
     void pollState(true).then(() => updateUi()).catch((error) => handleRpcError(error));

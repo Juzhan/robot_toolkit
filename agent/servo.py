@@ -64,6 +64,11 @@ class ServoSession:
         self.holding = False
         self.reason = ''
         self.error = ''
+        self.contact = None              # what a contact monitor saw when it set ``abort``
+
+    @property
+    def _abort_reason(self) -> str:
+        return 'aborted' if self.contact is None else 'contact_detected'
 
     @property
     def active(self) -> bool:
@@ -102,7 +107,7 @@ class ServoSession:
         try:
             while not self._stop.is_set():
                 if self._abort.is_set():
-                    self.reason = 'aborted'
+                    self.reason = self._abort_reason
                     break
                 stream.begin()
                 stream.measure(self.commanded)
@@ -164,7 +169,7 @@ class ServoSession:
                 'response': self.response,
                 'ticks': self._stream.ticks, 'rate_hz': round(1.0 / self.dt, 3),
                 'max_tracking_error_rad': round(float(self._stream.max_tracking_error), 5),
-                'stream': report}
+                'contact': self.contact, 'stream': report}
 
 
 class VelocityServoSession(ServoSession):
@@ -328,7 +333,7 @@ class VelocityServoSession(ServoSession):
         try:
             while not self._stop.is_set():
                 if self._abort.is_set():
-                    raise StreamAbort('aborted')
+                    raise StreamAbort(self._abort_reason)
                 self._stream.begin()
                 state, measured, _ = self._stream.measure(self.commanded)
                 now = time.perf_counter()
@@ -445,7 +450,7 @@ class NativeVelocitySession(VelocityServoSession):
             deadline = time.perf_counter()
             while True:
                 if self._abort.is_set():
-                    raise StreamAbort('aborted')
+                    raise StreamAbort(self._abort_reason)
                 began = time.perf_counter()
                 state = self.robot.state()
                 if state.q is None or not np.all(np.isfinite(state.q)):

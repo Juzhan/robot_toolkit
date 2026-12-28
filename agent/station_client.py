@@ -21,6 +21,7 @@ Motion is planned and safety-checked by the station; a refusal raises ``StationE
 from __future__ import annotations
 
 import base64
+import hashlib
 import http.client
 import json
 import os
@@ -68,6 +69,37 @@ def _decode(value: Any) -> Any:
     if isinstance(value, list):
         return [_decode(item) for item in value]
     return value
+
+
+def save_model(model: dict, read_file, directory: str | os.PathLike) -> Path:
+    """Write ``robot.urdf``, its meshes and ``model.json`` to ``directory``; returns the URDF path.
+
+    ``read_file(name)`` returns one file's bytes; each is checked against its SHA-256."""
+    directory = Path(directory)
+    for name, entry in model['files'].items():
+        path = directory / name
+        if directory.resolve() not in path.resolve().parents:
+            raise ValueError(f'model file {name!r} would leave {directory}')
+        data = read_file(name)
+        if hashlib.sha256(data).hexdigest() != entry['sha256']:
+            raise ValueError(f'model file {name!r} arrived damaged')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    directory.mkdir(parents=True, exist_ok=True)
+    urdf = directory / 'robot.urdf'
+    urdf.write_text(model['urdf'], encoding='utf-8')
+    details = {key: value for key, value in model.items() if key != 'urdf'}
+    (directory / 'model.json').write_text(json.dumps(details, indent=2), encoding='utf-8')
+    return urdf
+
+
+def model_joints(model: dict, q, gripper_width: float | None = None) -> dict:
+    """``{URDF joint: position}`` for joints ``q`` and a gripper width (m), as ``read()`` gives them."""
+    joints = {name: float(value) for name, value in zip(model['joint_names'], q)}
+    if gripper_width is not None:
+        for joint in model['gripper_joints']:
+            joints[joint['name']] = float(np.interp(gripper_width, joint['width_m'], joint['position']))
+    return joints
 
 
 class StationClient:
@@ -141,6 +173,21 @@ class StationClient:
     def describe(self) -> dict:
         """Robot, cameras, control point (``control_site``), limits, home and recording."""
         return self.call('station.describe')
+
+    def robot_model(self) -> dict:
+        """The robot as installed: ``urdf`` text (arm, gripper, TCP, wrist cameras; its ``world`` link
+        is the station's world), ``files`` (meshes), ``joint_names`` in the order of ``q``,
+        ``gripper_joints`` and the ``frames`` naming the TCP, control point and camera links.
+        ``model_joints`` turns a ``read()`` into URDF joint positions."""
+        return self.call('station.robot_model')
+
+    def model_file(self, name: str) -> bytes:
+        """One file of ``robot_model()['files']``."""
+        return np.asarray(self.call('station.model_file', name), np.uint8).tobytes()
+
+    def save_model(self, directory: str | os.PathLike) -> Path:
+        """Download the URDF and its meshes; returns the path of ``robot.urdf``, ready to load."""
+        return save_model(self.robot_model(), self.model_file, directory)
 
     def read(self) -> dict:
         """``q`` joints (rad), ``T_world_control`` 4x4, ``gripper`` opening, ``gripper_width`` (m)."""
@@ -284,16 +331,37 @@ class StationClient:
     def stop(self) -> dict:
         return self.call('station.stop')
 
+    def status(self) -> dict:
+        """``blocked``, ``arm_fault`` and ``gripper_fault`` say why commands are refused (None: fine);
+        ``camera_faults`` names cameras that stopped delivering; ``contact`` tells whether contact is
+        watched, how close to stopping (``ratio``, 1 stops) and the direction refused after one."""
+        return self.call('station.status')
+
+    def recover(self) -> dict:
+        """After a protective stop, manual jogging or a controller restart: reload the control script
+        and clear the block, without motion. First clear the cause at the pendant."""
+        return self.call('station.recover')
+
+    def reset_gripper(self) -> dict:
+        """Clear a gripper that ignores commands. The fingers run a full stroke: a held object drops."""
+        return self.call('station.reset_gripper')
+
     # -------------------------------------------------------------------- servo
     def servo_start(self, rate_hz: float = 100.0, max_speed_rad_s: float | None = None,
                     hold_timeout_s: float = 0.2, response: str = 'planned',
                     max_accel_rad_s2: float | None = None, mode: str = 'position',
-                    max_jerk_rad_s3: float = 30.) -> dict:
+                    max_jerk_rad_s3: float = 30., contact_stop: bool | None = None) -> dict:
         """Stream toward the newest ``servo_target``; holds still when targets stop coming.
 
         ``response='direct'`` (with ``max_accel_rad_s2``) has the arm follow the stream at once
-        instead of planning toward each command, where the robot supports it."""
+        instead of planning toward each command, where the robot supports it.
+
+        ``contact_stop``: end the session with ``contact_detected`` when the arm meets resistance
+        (default: on for planned position streams of a station calibrated for it; pass ``False``
+        for fast dynamic control)."""
         extra = {} if mode == 'position' else {'mode': mode, 'max_jerk_rad_s3': max_jerk_rad_s3}
+        if contact_stop is not None:
+            extra['contact_stop'] = bool(contact_stop)
         return self.call('station.servo_start', rate_hz=rate_hz, max_speed_rad_s=max_speed_rad_s,
                          hold_timeout_s=hold_timeout_s, response=response,
                          max_accel_rad_s2=max_accel_rad_s2, **extra)
@@ -358,7 +426,7 @@ def lift_and_return(T0, seconds=5.0, rate=10.0, height=-0.10):
 
 if __name__ == '__main__':
     # Runs only as `python station_client.py`; importing this module must never move a robot.
-    with StationClient('http://10.76.7.228:8770', token="hLyS7SZDPd-0EMzQ-J4Ub2VHYlv4ruUbQlsWu2bzA2I") as s:
+    with StationClient('http://10.194.171.22:8770') as s:   # 令牌取自 ROBOT_STATION_TOKEN 或令牌文件，不要写进代码
         st = s.read()
         s.servo_start(rate_hz=100, max_speed_rad_s=0.5)
         try:

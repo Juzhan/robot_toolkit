@@ -928,7 +928,7 @@ def build_parser() -> argparse.ArgumentParser:
     make = contact_actions.add_parser('fit', help='fit a contact model to recorded samples')
     make.add_argument('samples')
     make.add_argument('--out', required=True, help='calibration file (.json)')
-    make.add_argument('--urdf', help='robot URDF (default: the bundled Piper X)')
+    make.add_argument('--urdf', help='robot URDF (default: the bundled Piper X; a UR needs none)')
     make.add_argument('--joints', nargs='+', help='URDF joint names of the sampled columns')
     make.add_argument('--margin', type=float, default=1.5,
                       help='threshold = margin x 99.9th percentile of contact-free changes')

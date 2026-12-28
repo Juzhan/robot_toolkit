@@ -59,7 +59,8 @@
   "servo": {
     "rate_hz": 100,
     "max_speed_rad_s": 3.0,
-    "hold_timeout_s": 0.15
+    "hold_timeout_s": 0.15,
+    "contact_stop": false
   },
   "target_lpf_s": 0,
   "max_home_move_rad": 1.3,

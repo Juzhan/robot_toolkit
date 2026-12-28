@@ -178,6 +178,16 @@ class RobotBackend(abc.ABC):
             raise Aborted('connect before preparing motion')
         return True
 
+    def description(self) -> dict | None:
+        """Where this arm's URDF is and how it maps to this backend, or ``None`` when unknown.
+
+        ``urdf`` (path), ``base_link`` (the frame joint and TCP feedback refer to), ``flange_link``,
+        ``tcp_offset`` (flange to TCP, metres and rotation vector), ``joint_names`` (in the order of
+        ``state().q``) and, when the URDF contains the gripper, ``gripper_joints`` (see
+        ``GripperBackend.description``).
+        """
+        return None
+
     def __enter__(self):
         return self.connect()
 

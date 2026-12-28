@@ -25,14 +25,31 @@ import socket
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import numpy as np
 
-from ..errors import ConnectionFailed, RobotUnavailable
+from ..errors import ConnectionFailed, NotSupported, RobotUnavailable
 from .base import GripperBackend, GripperState
 
 ACTIVATE_REG = 0x03E8
 STATUS_REG = 0x07D0
+
+# gFLT codes of the 2F manual. From 0x0A on the gripper ignores every command until rACT is cleared
+# and set again, whoever sends them (pendant or socket).
+_FAULTS = {0x05: '动作被推迟，需要先完成激活', 0x07: '尚未激活', 0x08: '过温，等待冷却', 0x09: '内部通信中断',
+           0x0A: '供电电压过低', 0x0B: '正在自动释放', 0x0C: '内部故障', 0x0D: '激活失败',
+           0x0E: '过流', 0x0F: '自动释放已完成'}
+# An opening command that moved the fingers less than this after this long did not take effect.
+_STALL_AFTER_S, _STALL_WIDTH_M = 2.5, 0.0015
+
+
+def _register(text: str) -> int:
+    """A URCap register value: decimal, zero-padded (``PRE 003``) or hex digits (``FLT 0E``)."""
+    try:
+        return int(text)
+    except ValueError:
+        return int(text, 16)
 
 
 @dataclass
@@ -82,12 +99,28 @@ class RobotiqGripper(GripperBackend):
         self._measured = self.config.max_width_m
         self._measured_at = 0.0
         self._lock = threading.Lock()
+        self._health = None                  # last URCap registers, see health()
+        self._opening = None                 # (time, width before, target) of the last opening command
         self._poll_stop = threading.Event()
         self._poll_thread = None
 
     @property
     def mock(self) -> bool:
         return self.config.backend == 'mock'
+
+    def description(self) -> dict | None:
+        urdf = Path(__file__).resolve().parents[1] / 'assets' / 'robotiq_2f85' / 'robotiq_2f85.urdf'
+        if not urdf.is_file() or abs(self.config.max_width_m - 0.085) > 1e-3:
+            return None                      # a 2F-140 has other links
+        # Pad gap of the URDF's four-bar at knuckle angle a; the pads stay parallel.
+        angles = np.linspace(0.8, 0.0, 17)
+        widths = 2 * (0.03060114 + 0.0371575 * np.cos(angles) - 0.04342168 * np.sin(angles) - 0.02525864)
+        widths[0], widths[-1] = 0.0, self.config.max_width_m
+        signs = {'left_knuckle': 1, 'right_knuckle': -1, 'left_inner_knuckle': 1, 'right_inner_knuckle': -1,
+                 'left_finger_tip': -1, 'right_finger_tip': 1}
+        return {'urdf': urdf, 'base_link': 'gripper_mount', 'gripper_joints': [
+            {'name': f'robotiq_85_{name}_joint', 'width_m': widths.round(6).tolist(),
+             'position': (sign * angles).round(6).tolist()} for name, sign in signs.items()]}
 
     # ---------------------------------------------------------- unit mapping
     def _position(self, width: float) -> int:
@@ -177,39 +210,176 @@ class RobotiqGripper(GripperBackend):
         connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         return connection
 
-    def _urcap_cmd(self, line: str, timeout: float = 2.0) -> str:
-        with self._urcap_lock:
-            payload = (line.rstrip('\n') + '\n').encode('ascii')
+    def _drop_urcap(self) -> None:
+        connection, self._urcap_socket = self._urcap_socket, None
+        if connection is not None:
             try:
-                self._urcap_socket.sendall(payload)
+                connection.close()
             except OSError:
-                self._urcap_socket = self._connect_urcap_socket()
-                self._urcap_socket.sendall(payload)
-            self._urcap_socket.settimeout(min(0.2, max(0.02, float(timeout))))
-            deadline = time.monotonic() + timeout
-            buffer = b''
-            while time.monotonic() < deadline:
+                pass
+
+    def _urcap_exchange(self, payload: bytes, timeout: float) -> bytes:
+        """Send one line and read its reply; empty when none came. OSError: the link is gone."""
+        if self._urcap_socket is None:
+            self._urcap_socket = self._connect_urcap_socket()
+        connection = self._urcap_socket
+        connection.settimeout(timeout)
+        connection.sendall(payload)
+        deadline = time.monotonic() + timeout
+        buffer = b''
+        while b'\n' not in buffer:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return b''
+            connection.settimeout(remaining)
+            try:
+                chunk = connection.recv(256)
+            except socket.timeout:
+                return b''
+            if not chunk:
+                raise ConnectionResetError('URCap closed the connection')
+            buffer += chunk
+        return buffer
+
+    def _urcap_cmd(self, line: str, timeout: float = 1.0) -> str:
+        payload = (line.rstrip('\n') + '\n').encode('ascii')
+        with self._urcap_lock:
+            for attempt in (0, 1):
                 try:
-                    chunk = self._urcap_socket.recv(256)
-                except socket.timeout:
+                    reply = self._urcap_exchange(payload, timeout)
+                except OSError:              # e.g. the controller restarted: once more on a new link
+                    self._drop_urcap()
+                    if attempt:
+                        raise
                     continue
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                buffer += chunk
-                if b'\n' in buffer:
-                    break
-            return buffer.decode('ascii', errors='replace').strip()
+                if not reply:
+                    # A late reply would be read as the answer to the next command.
+                    self._drop_urcap()
+                return reply.decode('ascii', errors='replace').strip()
+
+    def _urcap_set(self, name: str, value: int) -> None:
+        try:
+            reply = self._urcap_cmd(f'SET {name} {int(value)}')
+        except (OSError, ConnectionFailed) as exc:
+            raise RobotUnavailable(f'夹爪服务连接失败：{exc}') from exc
+        if not reply:
+            raise RobotUnavailable(f'夹爪服务无应答（SET {name}）')
 
     def _urcap_int(self, field: str):
         parts = self._urcap_cmd(f'GET {field}').split()
         if len(parts) >= 2 and parts[0].upper() == field.upper():
             try:
-                return int(parts[1], 0)
+                return _register(parts[1])
             except ValueError:
                 return None
         return None
+
+    # --------------------------------------------------------------- health
+    def health(self) -> dict | None:
+        """URCap registers now: ``act``, ``sta`` (3 = activated), ``obj``, ``flt``, ``pre`` (requested
+        position echo) and ``responding``. ``None`` on backends without them."""
+        if self.config.backend != 'urcap_socket':
+            return None
+        values = dict.fromkeys(('act', 'sta', 'obj', 'flt', 'pre'))
+        try:
+            for name in values:
+                values[name] = self._urcap_int(name.upper())
+                if name == 'act' and values[name] is None:
+                    break
+        except (OSError, ConnectionFailed):
+            values['act'] = None
+        self._health = {**values, 'responding': values['act'] is not None}
+        return self._health
+
+    def command_fault(self, refresh: bool = False) -> str | None:
+        """Why the gripper would ignore a command, or ``None``. Uses the poll's registers
+        unless ``refresh``."""
+        health = self.health() if refresh or self._health is None else self._health
+        if health is None:
+            return None
+        if not health['responding']:
+            return '夹爪服务无应答：确认机器人已上电、示教器上夹爪面板在线'
+        code = health['flt'] or 0
+        if code:
+            return f'夹爪故障 FLT={code}（{_FAULTS.get(code, "见 Robotiq 手册")}）'
+        if health['act'] != 1 or health['sta'] not in (3, None):
+            return f'夹爪未激活（ACT={health["act"]}，STA={health["sta"]}）'
+        return None
+
+    def stalled(self) -> str | None:
+        """An opening command that did not move the fingers: the gripper may be locked up without
+        reporting a fault. Closing is not judged, an object stops it legitimately."""
+        with self._lock:
+            opening, measured, at = self._opening, self._measured, self._measured_at
+        if opening is None:
+            return None
+        sent, before, target = opening
+        if measured - before > _STALL_WIDTH_M:
+            self._opening = None             # it took effect; whatever moves the fingers later is not it
+            return None
+        if at - sent < _STALL_AFTER_S:
+            return None
+        return (f'张开到 {target * 1000:.0f} mm 的命令没有生效，手指停在 {measured * 1000:.0f} mm：'
+                '夹爪可能已锁死')
+
+    def target_overridden(self) -> bool:
+        """True when someone else (the pendant) requested another position after our last command."""
+        try:
+            requested = self._urcap_int('PRE') if self.config.backend == 'urcap_socket' else None
+        except (OSError, ConnectionFailed):
+            return True
+        return requested is not None and abs(requested - self._position(self.commanded_width)) > 1
+
+    def reconnect(self) -> dict | None:
+        """Drop the URCap link, open a new one and return ``health()``; nothing moves."""
+        if self.config.backend == 'urcap_socket':
+            with self._urcap_lock:
+                self._drop_urcap()
+        return self.health()
+
+    def reset(self, timeout: float = 12.0) -> dict:
+        """Clear a latched fault by deactivating and activating again.
+
+        THE FINGERS MOVE: activation runs a full open/close stroke, so a held object is dropped.
+        """
+        if self.mock:
+            self.activate()
+            return {'before': None, 'after': None}
+        if self.config.backend == 'urscript':
+            raise NotSupported('urscript 后端不支持夹爪复位')
+        if self.config.backend != 'urcap_socket':
+            self.activate(timeout)
+            return {'before': None, 'after': None}
+        before = self.reconnect()
+        if not before['responding']:
+            raise RobotUnavailable(self.command_fault())
+        with self._lock:
+            self._opening = None
+        self._urcap_set('GTO', 0)            # stay where activation ends, not at the old target
+        self._urcap_set('ACT', 0)
+        self._urcap_cmd('SET ATR 0')
+        if not self._wait_status(0, 3.0):
+            raise RobotUnavailable('夹爪没有响应复位（STA 未回到 0）：需要给夹爪断电重启')
+        time.sleep(0.5)
+        self._urcap_set('ACT', 1)
+        activated = self._wait_status(3, timeout)
+        after, fault = self.health(), self.command_fault()
+        if not activated or fault is not None:
+            raise RobotUnavailable(f'夹爪复位后仍不可用：{fault or "激活超时"}；需要给夹爪断电重启')
+        position = self.get_position()
+        if position is not None:
+            with self._lock:
+                self._measured = self._commanded = self._width(position)
+                self._measured_at = time.perf_counter()
+        return {'before': before, 'after': after}
+
+    def _wait_status(self, wanted: int, timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self._urcap_int('STA') == wanted:
+                return True
+            time.sleep(0.05)
+        return False
 
     def get_position(self):
         return self._urcap_int('POS')
@@ -257,15 +427,11 @@ class RobotiqGripper(GripperBackend):
             self._send_script(f'{self.config.urscript_prefix}activate_and_wait()')
             return True
         if self.config.backend == 'urcap_socket':
-            if self._urcap_int('ACT') == 1:
+            if self._urcap_int('ACT') != 1:
+                self._urcap_set('ACT', 1)
+            if self._wait_status(3, max(timeout, 5.0)):
                 return True
-            self._urcap_cmd('SET ACT 1', timeout=0.05)
-            deadline = time.monotonic() + max(timeout, 5.0)
-            while time.monotonic() < deadline:
-                if self._urcap_int('ACT') == 1:
-                    return True
-                time.sleep(0.25)
-            raise RobotUnavailable('Robotiq 激活超时（urcap_socket）')
+            raise RobotUnavailable('Robotiq 激活超时（urcap_socket）：' + (self.command_fault(True) or 'STA 未到 3'))
         self._write(ACTIVATE_REG, [0x00, 0x00, 0x00, 0x00])
         time.sleep(0.05)
         self._write(ACTIVATE_REG, [0x01, 0x00, 0x00, 0x00])
@@ -280,6 +446,10 @@ class RobotiqGripper(GripperBackend):
     def move(self, width, force=None, speed=None, wait=False, timeout=None) -> bool:
         width = self.clamp(width)
         with self._lock:
+            now = time.perf_counter()
+            known = now - self._measured_at < 1.0
+            self._opening = ((now, self._measured, width)
+                             if known and width - self._measured > 2 * _STALL_WIDTH_M else None)
             self._commanded = width
         if self.mock:
             with self._lock:
@@ -293,10 +463,11 @@ class RobotiqGripper(GripperBackend):
             self._send_script(f'{self.config.urscript_prefix}{command}({self._position(width)})')
             return True
         if self.config.backend == 'urcap_socket':
-            self._urcap_cmd(f'SET SPE {speed}', timeout=0.05)
-            self._urcap_cmd(f'SET FOR {force}', timeout=0.05)
-            self._urcap_cmd('SET GTO 1', timeout=0.05)
-            self._urcap_cmd(f'SET POS {self._position(width)}', timeout=0.05)
+            self._urcap_set('SPE', speed)
+            self._urcap_set('FOR', force)
+            # The target first: GTO 1 alone would resume an old one (after stop() or reset()).
+            self._urcap_set('POS', self._position(width))
+            self._urcap_set('GTO', 1)
             return self.wait(timeout) if wait else True
         self._write(ACTIVATE_REG, [0x09, self._position(width), speed, force])
         return self.wait(timeout) if wait else True
@@ -346,7 +517,7 @@ class RobotiqGripper(GripperBackend):
             self._send_script(f'{self.config.urscript_prefix}stop()')
             return True
         if self.config.backend == 'urcap_socket':
-            self._urcap_cmd('SET GTO 0', timeout=0.05)
+            self._urcap_set('GTO', 0)
             return True
         self._write(ACTIVATE_REG, [0x00, 0x00, 0x00, 0x00])
         return True
@@ -382,6 +553,8 @@ class RobotiqGripper(GripperBackend):
         while not self._poll_stop.wait(period):
             try:
                 if self.config.backend == 'urcap_socket':
+                    if not self.health()['responding']:
+                        continue
                     position = self.get_position()
                     if position is None:
                         continue
@@ -393,6 +566,7 @@ class RobotiqGripper(GripperBackend):
             with self._lock:
                 self._measured = self._width(position)
                 self._measured_at = time.perf_counter()
+            self.stalled()
 
     def disconnect(self) -> None:
         self._poll_stop.set()

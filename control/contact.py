@@ -1,4 +1,4 @@
-"""Sensorless contact detection from measured joint torque (``RobotState.effort``).
+"""Sensorless contact detection from joint torque estimated from motor current.
 
 An arm that reports joint torque derived from motor current (Piper, UR CB3, most
 arms without torque sensors) can tell when something pushes back. Station motions
@@ -20,6 +20,11 @@ departs from its value at the start of each contact-free motion. ``check`` names
 joint whose unexplained torque grew by more than its threshold; a shrinking residual,
 as when the arm leaves an object it rested on, never trips it.
 
+The torque comes from one of two signals. ``effort`` (Piper) is the whole joint torque, so
+gravity has to be modelled. ``external_effort`` (UR) is what the measured current exceeds the
+controller's own dynamic model by, in ``RobotState.extra['external_effort_nm']``: gravity is
+already removed, ``k`` is 0 and neither a URDF nor Drake is needed.
+
 This detects contact; it does not measure force precisely. Model error and friction
 set the smallest detectable push, which the calibration reports per joint.
 """
@@ -28,18 +33,34 @@ from __future__ import annotations
 
 import json
 import threading
+import time
+from collections import deque
 from pathlib import Path
 
 import numpy as np
 
 _FRICTION_SPEED = 0.02          # rad/s over which Coulomb friction turns on
+SIGNALS = ('effort', 'external_effort')
+
+
+def measured_torque(state, signal='effort'):
+    """Joint torque (N·m) of a robot or station state for ``signal``, or ``None``."""
+    if signal == 'effort':
+        return getattr(state, 'effort', None)
+    value = (getattr(state, 'extra', None) or {}).get('external_effort_nm')
+    return None if value is None else np.asarray(value, float)
 
 
 class ContactModel:
     def __init__(self, urdf, joint_names, parameters=None, thresholds=None, fixed_joints=None,
-                 base_link='base_link'):
+                 base_link='base_link', signal='effort'):
         """``parameters``: (joints, 4) rows ``[k, c, v, b]``; ``thresholds``: N·m per joint."""
-        self.urdf = str(urdf)
+        if signal not in SIGNALS:
+            raise ValueError(f'contact signal must be one of {SIGNALS}, not {signal!r}')
+        if signal == 'effort' and urdf is None:
+            raise ValueError('the effort signal needs a URDF for its gravity term')
+        self.signal = signal
+        self.urdf = None if urdf is None else str(urdf)
         self.joint_names = list(joint_names)
         count = len(self.joint_names)
         self.parameters = (np.tile([1., 0., 0., 0.], (count, 1)) if parameters is None
@@ -54,19 +75,22 @@ class ContactModel:
     @classmethod
     def load(cls, path, base_dir=None) -> 'ContactModel':
         path = Path(path)
-        data = json.loads(path.read_text())
-        urdf = Path(data['urdf'])
-        if not urdf.is_absolute():
+        data = json.loads(path.read_text(encoding='utf-8'))
+        urdf = None if data.get('urdf') is None else Path(data['urdf'])
+        if urdf is not None and not urdf.is_absolute():
             for root in (Path(base_dir or '.'), path.parent, Path(__file__).resolve().parents[2],
                          Path(__file__).resolve().parents[1]):
                 if (root / urdf).exists():
                     urdf = root / urdf
                     break
         return cls(urdf, data['joint_names'], data['parameters'], data['thresholds_nm'],
-                   data.get('fixed_joints'), data.get('base_link', 'base_link'))
+                   data.get('fixed_joints'), data.get('base_link', 'base_link'),
+                   data.get('signal', 'effort'))
 
     def to_dict(self, urdf=None, **notes) -> dict:
-        return {'version': 1, 'urdf': str(urdf or self.urdf), 'joint_names': self.joint_names,
+        urdf = urdf or self.urdf
+        return {'version': 1, 'signal': self.signal, 'urdf': None if urdf is None else str(urdf),
+                'joint_names': self.joint_names,
                 'fixed_joints': self.fixed_joints, 'base_link': self.base_link,
                 'model': 'k*gravity + c*tanh(qd/0.02) + v*qd + b (quasi-static)',
                 'thresholds': 'change of the residual since the motion started',
@@ -98,6 +122,8 @@ class ContactModel:
 
     def gravity(self, q) -> np.ndarray:
         """Joint torques (N·m) that hold the arm still against gravity at ``q``."""
+        if self.signal != 'effort':
+            return np.zeros(len(self.joint_names))
         self._load()
         positions = self._positions.copy()
         positions[self._index] = np.asarray(q, float)
@@ -218,29 +244,42 @@ class ContactMonitor:
     seconds) so one noisy reading does not stop the arm.
     """
 
+    # The arm counts as resting once no joint left this band (rad) for this long (s).
+    REST_BAND_RAD, REST_S = 0.001, 0.3
+
     def __init__(self, model: ContactModel, robot, on_contact, *, rate_hz=100., consecutive=3,
-                 memory=None):
+                 memory=None, follow_rests=False):
         """``memory``: ``{'free', 'ceiling'}`` left by an earlier motion stopped on contact.
 
         While the arm still presses (its residual at rest stays half a threshold or more
         above ``free``, the residual before that contact), this motion may not raise any
         joint's unexplained torque past ``ceiling``; ``memory`` afterwards holds what the
         next motion should inherit (``None`` once the contact is released).
+
+        ``follow_rests`` is for a stream of many motions (a servo session): each rest becomes
+        the zero of what follows, as the thresholds were fitted. A rest that already shows half
+        a threshold of new load is not taken, and the zero never moves further than one
+        threshold from the first, so pressing on in small steps still stops.
         """
         self.model, self.robot, self.on_contact = model, robot, on_contact
         self.period, self.consecutive = 1. / float(rate_hz), int(consecutive)
         self.memory = memory
         self.detected = None
         self.peak = None                  # the highest pressure seen, over the threshold or not
+        self.latest = None                # the pressure now
+        self.follow_rests = bool(follow_rests)
+        # Joints over the last half second: where a stopped motion came from.
+        self.recent = deque(maxlen=max(2, int(0.5 * float(rate_hz))))
         self._stop = threading.Event()
         self._thread = None
 
     def _sample(self):
         state = self.robot.state()
-        if state.effort is None or state.q is None:
+        torque = measured_torque(state, self.model.signal)
+        if torque is None or state.q is None:
             return None
         qd = np.zeros_like(state.q) if state.qd is None else state.qd
-        return state.q, qd, state.effort
+        return state.q, qd, torque
 
     def __enter__(self):
         # The arm is at rest before the stream starts: its residual is this motion's zero.
@@ -249,6 +288,8 @@ class ContactMonitor:
             self.baseline = None if sample is None else self.model.residual(*sample)
         except Exception:
             self.baseline = None          # no zero for this motion: it runs unmonitored
+        self._origin = self.baseline
+        self._rest_q, self._rest_since = None, 0.
         if self.memory is not None and self.baseline is not None:
             loaded = np.isfinite(self.memory['ceiling'])
             pressing = np.abs(self.baseline) - np.abs(self.memory['free']) >= 0.5 * self.model.thresholds
@@ -261,6 +302,23 @@ class ContactMonitor:
     def __exit__(self, *exc):
         self._stop.set()
         self._thread.join(timeout=1.)
+
+    @property
+    def active(self) -> bool:
+        """Whether contact is being watched: the arm reported a torque to start from."""
+        return self.baseline is not None and self._thread is not None and self._thread.is_alive()
+
+    def _follow_rest(self, q, residual, now):
+        if self._rest_q is None or np.max(np.abs(q - self._rest_q)) > self.REST_BAND_RAD:
+            self._rest_q, self._rest_since = np.array(q, float), now
+            return
+        if now - self._rest_since < self.REST_S:
+            return
+        self._rest_since = now
+        if np.any(np.abs(residual) - np.abs(self.baseline) >= 0.5 * self.model.thresholds):
+            return
+        reach = np.abs(self._origin) + self.model.thresholds
+        self.baseline = np.clip(residual, -reach, reach)
 
     def _run(self):
         streak = 0
@@ -276,6 +334,11 @@ class ContactMonitor:
                     residual, self.baseline, None if self.memory is None else self.memory['ceiling'])
             except Exception:
                 continue
+            self.latest = pressure
+            if self.detected is None:
+                self.recent.append(np.array(sample[0], float))
+                if self.follow_rests:
+                    self._follow_rest(sample[0], residual, time.monotonic())
             if self.peak is None or pressure['ratio'] > self.peak['ratio']:
                 self.peak = pressure
             hit = pressure if pressure['ratio'] > 1. else None

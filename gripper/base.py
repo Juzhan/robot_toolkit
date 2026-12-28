@@ -49,6 +49,14 @@ class GripperBackend(abc.ABC):
     def disconnect(self) -> None:
         self._connected = False
 
+    def description(self) -> dict | None:
+        """This gripper's URDF, to be mounted on the arm's flange, or ``None`` when unknown.
+
+        ``urdf`` (path), ``base_link`` (placed at the flange) and ``gripper_joints``: per moving
+        joint ``{name, width_m, position}``, two lists to interpolate the joint from a width.
+        """
+        return None
+
     def __enter__(self):
         return self.connect()
 

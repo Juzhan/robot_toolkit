@@ -133,6 +133,9 @@ class ThreadedCamera(Camera):
         # e.g. ``camera.shm.FrameRing.write``. A failing sink is recorded, not raised.
         self.sinks: list = []
         self.sink_error = ''
+        # Asked before a lost device is reopened: that stalls every other thread for ~0.15 s,
+        # which a running servo stream does not survive.
+        self.may_reconnect = lambda: True
 
     def _start_worker(self) -> None:
         self._thread = threading.Thread(target=self._loop, daemon=True, name=f'cam-{self.name}')
@@ -165,6 +168,14 @@ class ThreadedCamera(Camera):
                 sink(rgb, color_meta)
             except Exception as exc:  # noqa: BLE001 - a sink must not stop the camera
                 self.sink_error = f'{type(exc).__name__}: {exc}'
+
+    def lost(self, after_s: float = 2.0) -> str | None:
+        """Why no frame arrived for ``after_s`` (cable out, stream stalled), or ``None``."""
+        with self._lock:
+            stamp = self._stamp
+        if not self._opened or not stamp or time.perf_counter() - stamp <= after_s:
+            return None
+        return self.error or 'no frames'
 
     def read(self, depth: bool = True) -> CameraFrame:
         want_depth = depth

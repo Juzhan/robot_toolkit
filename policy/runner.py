@@ -75,6 +75,7 @@ class ServoConfig:
     rate_hz: float = 100.0
     max_speed_rad_s: float = 3.0
     hold_timeout_s: float = 0.15
+    contact_stop: bool | None = None     # False: a fast policy that would trip contact detection by itself
 
 
 @dataclass
@@ -169,7 +170,10 @@ class DeployConfig:
             rate_hz=_number(servo_raw, "rate_hz", "deploy.servo", 100.0),
             max_speed_rad_s=_number(servo_raw, "max_speed_rad_s", "deploy.servo", 3.0),
             hold_timeout_s=_number(servo_raw, "hold_timeout_s", "deploy.servo", 0.15),
+            contact_stop=servo_raw.get("contact_stop"),
         )
+        if servo.contact_stop not in (None, True, False):
+            raise DeployError("deploy.servo.contact_stop must be true, false or null")
         estimator_raw = data.get("estimator") or {}
         if not isinstance(estimator_raw, dict) or set(estimator_raw) - {"max_blind_s", "max_image_age_s",
                                                                         "fallback_image_age_s"}:
@@ -566,7 +570,8 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
             if live:
                 summary["servo"] = client.servo_start(rate_hz=deploy.servo.rate_hz,
                                                       max_speed_rad_s=deploy.servo.max_speed_rad_s,
-                                                      hold_timeout_s=deploy.servo.hold_timeout_s)
+                                                      hold_timeout_s=deploy.servo.hold_timeout_s,
+                                                      contact_stop=deploy.servo.contact_stop)
                 print(f"SERVO ACTIVE {summary['servo']}", flush=True)
             started, tick, lost, refused, lost_since = clock(), 0, 0, 0, None
             lpf_state, lpf_t = None, None

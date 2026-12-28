@@ -357,7 +357,23 @@ rtk calib-contact fit data/contact_samples.npz \
 超过记住的水平（或这次运动起点，取较高者）四分之一个阈值以上，就会停下。
 这两条都在工作站内实现，不依赖客户端。客户端反复发同一个目标（例如 StrangeLoop 的 `move_to` 会一步步重试到达），
 不会因此一次比一次压得更深：run_hard3 里，夹爪约 5 秒内被连续重试 8 次，j2 残差从 5.7 N·m 涨到 10.3 N·m；
-现在第一次停下之后，后面的重试都会被拒绝，真机后端把拒绝当作错误返回，重试循环也就结束了。没有设置时不监测。servo 模式目前不做这项监测。
+现在第一次停下之后，后面的重试都会被拒绝，真机后端把拒绝当作错误返回，重试循环也就结束了。没有设置时不监测。
+
+伺服（网页点动、`servo_target`）同样监测，条件是普通位置流（`mode='position'`、`response='planned'`）：
+每次停稳后把当时的受力当作新的零点；停稳时已经多出半个阈值的受力不会被清零，零点累计最多移动一个阈值，
+所以一点一点地往里压也会停。碰到东西后会话结束，原因为 `contact_detected`；重新使能后，
+同方向的目标会以 `contact_in_path` 被拒绝，反方向退开 1 cm 后解除，不需要重启或「恢复控制」。
+速度伺服和 `direct` 响应默认不监测，因为快速加减速本身就可能超过阈值；`servo_start(contact_stop=True/False)` 可以
+强制打开或关闭（乒乓球策略在部署配置里关闭：`servo.contact_stop: false`）。
+`station.status` 的 `contact` 给出是否在监测、离停止线多近（`ratio`）和被拒绝的方向。
+
+UR5 用另一种信号，不需要 URDF 和 Drake：控制器会给出它按自身动力学模型算出的目标电流，
+实测电流减去它，再乘以 `robot.options.joint_torque_per_amp`，就是外力在各关节产生的力矩
+（`state.extra['external_effort_nm']`）。标定命令相同，`fit` 会自动识别信号，不用给 `--urdf`。
+**当前的 `configs/calibration/ur5_contact.json` 是手工设的临时阈值**，依据只有慢速点动（不超过 0.12 rad/s）时的
+空载残差；快速运动可能误停，也还没有做过实际碰压验证。正式使用前先跑一次 `calib-contact collect`（会移动机械臂）。
+误停太多时调大 `agent.contact_options.scale`，再用 `rtk station-reload --url ...` 生效，不用重启。
+
 这是接触检测，不是精确的力测量；最小能检测到的推力由摩擦和模型误差决定，标定结果里按关节给出。
 灵敏度不需要重新标定就能调整：任务配置 `agent.contact_options` 的 `scale` 把标定出的阈值整体放大，
 `min_threshold_nm`（一个数，或按关节给一组）是阈值的下限，`consecutive` 是需要连续超过的采样数
@@ -431,6 +447,23 @@ python robot_toolkit/examples/stack_blocks.py --yes --station-url http://127.0.0
 有到基座标定的是场景相机，未标定的相机不参与；没有或有多个候选时明确报错，要求在 `camera_roles` 里指定。
 `describe()['camera_roles']` 给出解析结果，StrangeLoop 真机后端的 `goal_camera` 留空时就跟随它。
 
+**机器人模型（URDF）**：`station.robot_model` 返回这个工作站实际安装的样子，合并成一份 URDF：机械臂、夹爪、
+TCP、控制点和已标定的相机。别人不需要自己找模型：
+
+```python
+from station_client import StationClient, model_joints      # 单个文件，只依赖 numpy
+station = StationClient('http://<机器人IP>:8770')
+urdf = station.save_model('robot_model')                    # robot.urdf + meshes/ + model.json
+model, state = station.robot_model(), station.read()
+joints = model_joints(model, state['q'], state['gripper_width'])   # {URDF 关节名: 位置}，含夹爪各关节
+```
+
+根连杆 `world` 就是工作站的世界坐标系，因此对 `control` 连杆做正运动学就得到 `read()` 的 `T_world_control`（UR5 实测相差 1 mm、0.17°，见下）；
+各坐标系的连杆名见 `frames`。UR5 工位的夹爪是 Robotiq 2F-85（`assets/robotiq_2f85`，BSD-3-Clause），
+指尖位置和触碰桌面的实测相差约 1 mm；夹爪绕法兰的安装角按手指沿工具 x 轴开合设定。
+机械臂部分是 UR5 的名义尺寸，不含这台机器的出厂校准，要毫米以下精度时以 `read()` 的位姿为准。换夹爪或新机械臂时，在后端实现 `description()` 即可。
+模型不包含夹持的物体和相机外壳，做避障时要自己加上。
+
 速度只在任务配置一处设置：`agent.move_options` 的 `speed`（rad/s，关节峰值速度）和
 `accel`（rad/s²），station 的所有运动都用它；`robot.limits.max_velocity` 是机器人上限，
 `speed` 超过它时 station 启动即报错。
@@ -488,8 +521,8 @@ python robot_toolkit/examples/stack_blocks.py --yes --station-url http://127.0.0
   （流式目标以前一目标为种子，求解停在容差边界上，宽容差会留下等量的稳态偏差）；
   没有宿主 IK 的后端会自动切到关节点动模式；
 - `停止` 按钮调用 `station.stop` 再结束伺服，是软件停止而不是物理急停；如果回执显示结果
-  未知或工作站已锁定，页面不会自动清除锁定，必须在现场检查后由人在工作站侧处理（页面上的
-  `停止` 不会调用 `clear_block`）；
+  未知或工作站已锁定，页面不会自动清除锁定，必须在现场检查后由人点「恢复控制」（页面上的
+  `停止` 不会解除锁定）；
 - 令牌只存在当前标签页的 `sessionStorage`，通过 `Authorization: Bearer` 发给 `/call` 和
   `/ui/frame`；与 RPC 一样是 HTTP + 令牌明文，只在实验室内网使用。页面关闭或离开时用
   `keepalive` 请求 `servo_stop`，但浏览器异常退出仍以工作站的 `hold_timeout_s` 保底。
@@ -513,6 +546,33 @@ rtk station-reload --url http://127.0.0.1:8770
   若上次运动因接触被停下，沿原方向退回 2 cm；若夹爪被命令闭合却几乎闭死（≤ `empty_width_m`，默认 4 mm，
   说明没夹住东西），张开夹爪。夹着物体、只读、被 block、伺服中都不动；每个空闲期只做一次，
   有客户端调用在执行时让路。`relieve_contact` / `open_empty_gripper` 设为 false 可单独关闭，`{}` 整体关闭。
+
+### 出故障后恢复（不用重启服务）
+
+`station.status` 的 `arm_fault` / `gripper_fault` 说明为什么命令会被拒绝（正常为 None），网页横幅显示同样的文字。
+
+| 情况 | 先在现场做 | 然后 |
+|---|---|---|
+| 保护性停止（例如压到物体） | 检查现场，在示教器上解除 | 网页「恢复控制」或 `station.recover()` |
+| 示教器上手动点动、按过停止 | 停稳 | 同上 |
+| 控制器重启、机器人网线拔插过 | 插好网线，上电并松开抱闸 | 同上 |
+| 相机 USB 线拔插过 | 插回原来的线（最好是 USB 3 口） | 不用操作，约 5–10 秒自动恢复 |
+| 夹爪对示教器和工作站都没反应 | 托住物体，手离开夹爪 | 「复位夹爪」或 `station.reset_gripper()` |
+
+- `recover` 不移动机械臂：结束伺服、清空排队动作、重连断开的连接、重新加载 RTDE 控制脚本、确认静止，最后解除锁定。
+  示教器上还有安全停止时会被拒绝；工作站不会远程解除保护性停止。
+- 上表的机械臂和夹爪几行是 UR5 + Robotiq 的。Piper 上 `recover` 只做通用部分（结束伺服、确认静止、解除锁定），
+  不会重连 CAN：CAN 线拔插后仍要重启服务；Piper 夹爪没有 `reset_gripper`，网页不显示「复位夹爪」。相机自动恢复两者相同。
+- 恢复后如果夹爪还压着物体，先沿离开的方向移动。
+- UR 的控制脚本会随保护性停止、示教器停止或手动点动退出，示教器上解除停止并不会重新启动它。运动命令这时
+  直接以 `arm_not_ready` 拒绝，不会自动接管，避免和正在用示教器的人冲突。
+- 相机（RealSense）约 4 秒没有新帧就重建数据流，连续重建仍没有画面时复位一次 USB 设备；共享内存通道和深度对齐
+  接着用，客户端不用重连。重连会让其他线程停顿约 0.15 s（实测），所以只在机械臂没有伺服或运动时进行。
+  掉线期间 `station.status` 的 `camera_faults` 会列出相机，网页显示离线，不再停在最后一帧。
+- `reset_gripper` 会取消并重新激活夹爪（ACT 0 → 1），**手指完整开合一次，夹着的物体会掉落**，机械臂不动。
+  复位后仍报故障，才需要给夹爪断电。
+- Robotiq 故障码 0x0A 以上（过流、欠压、内部故障等）会锁存，示教器和工作站的命令都不再生效。工作站持续读取
+  `ACT/STA/FLT`；“张开”命令 2.5 秒没有让手指动，也会在 `gripper_fault` 里提示。
 
 ### 独立客户端、伺服与录像导出
 
