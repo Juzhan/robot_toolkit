@@ -58,7 +58,8 @@ def skin_pixels(rgb, hsv_lo=DEFAULT_HSV_LO, hsv_hi=DEFAULT_HSV_HI) -> int:
 
 
 def face_iou(rgb, K, T_camera_blade, face="red", *, ellipse_centre=DEFAULT_ELLIPSE_CENTRE,
-             ellipse_radii=DEFAULT_ELLIPSE_RADII, hsv_lo=DEFAULT_HSV_LO, hsv_hi=DEFAULT_HSV_HI) -> float:
+             ellipse_radii=DEFAULT_ELLIPSE_RADII, hsv_lo=DEFAULT_HSV_LO, hsv_hi=DEFAULT_HSV_HI,
+             wrist_skin_rows: bool = True) -> float:
     """Overlap (IoU) of the paddle face in the wrist image with the calibrated blade ellipse.
 
     The camera and the paddle both ride on the link, so this does not depend on the arm pose: a drop
@@ -102,8 +103,10 @@ def face_iou(rgb, K, T_camera_blade, face="red", *, ellipse_centre=DEFAULT_ELLIP
     orange = cv2.inRange(hsv, np.asarray(hsv_lo, np.uint8), np.asarray(hsv_hi, np.uint8)) > 0
     rows = np.arange(rgb.shape[0])[:, None]
     skin = (h >= 6) & (h <= 25) & (s >= 30) & (s <= 150) & (v >= 70)  # a hand over the face is not the paddle moving
-    grip = cv2.dilate((orange | skin | ((s < 70) & (v > 140) & (rows > 300))).astype(np.uint8),
-                      np.ones((21, 21), np.uint8)) > 0
+    occluder = orange | skin
+    if wrist_skin_rows:  # the wrist camera's dark grip band at the bottom of the frame
+        occluder = occluder | ((s < 70) & (v > 140) & (rows > 300))
+    grip = cv2.dilate(occluder.astype(np.uint8), np.ones((21, 21), np.uint8)) > 0
     disc = np.zeros(rgb.shape[:2], np.uint8)
     cv2.fillPoly(disc, [np.round(np.array(outline_points())).astype(np.int32)], 1)
     disc, face_mask = disc > 0, red > 0
@@ -283,6 +286,188 @@ class WristBallDetector:
         centre = self.T @ np.array([0.0, 0.0, self.ball_radius, 1.0])
         cv2.drawMarker(image, tuple(int(x) for x in np.round((self.K @ centre[:3])[:2] / centre[2])),
                        (0, 255, 0), cv2.MARKER_CROSS, 16, 2)
+        if result and result.get("status") == "seen":
+            cv2.circle(image, tuple(int(x) for x in np.round(result["pixel"])),
+                       int(math.sqrt(result["area_px"] / math.pi)), (0, 0, 255), 2)
+        return image
+
+
+class RgbdBallDetector:
+    """Ball on the blade from any calibrated RGB-D camera with the blade pose known at capture.
+
+    Unlike :class:`WristBallDetector` (one fixed camera->blade transform), a fixed external camera
+    sees the moving blade, so ``set_pose(T_camera_blade)`` must be called with the blade pose at the
+    frame's capture time (FK(q_capture) @ T_tcp_blade) before ``detect(rgb, depth)``. The ball's
+    3-D centre comes from the depth at the orange blob (the visible surface plus one radius along
+    the ray), converted to the blade frame; the ROI is the projected blade disc plus flight height.
+    """
+
+    def __init__(self, K, shape, blade_radius_m: float, ball_radius_m: float,
+                 hsv_lo=DEFAULT_HSV_LO, hsv_hi=DEFAULT_HSV_HI, *, roi_margin_m: float = ROI_MARGIN_M,
+                 flight_max_m: float = FLIGHT_MAX_M, blade_edge_m: float = BLADE_EDGE_M,
+                 min_area_px: int = MIN_AREA_PX, min_fill: float = MIN_FILL, max_aspect: float = MAX_ASPECT,
+                 radius_ratio_range=(0.5, 2.0), min_area_ratio: float = 0.15,
+                 depth_range_m=(0.08, 5.0)):
+        self.K = np.asarray(K, float)
+        self.blade_radius = float(blade_radius_m)
+        self.ball_radius = float(ball_radius_m)
+        self.hsv_lo = np.asarray(hsv_lo, np.uint8)
+        self.hsv_hi = np.asarray(hsv_hi, np.uint8)
+        self.roi_margin_m = float(roi_margin_m)
+        self.flight_max_m = float(flight_max_m)
+        self.blade_edge_m = float(blade_edge_m)
+        self.min_area_px = int(min_area_px)
+        self.min_fill = float(min_fill)
+        self.max_aspect = float(max_aspect)
+        self.radius_ratio_range = tuple(radius_ratio_range)
+        self.min_area_ratio = float(min_area_ratio)
+        self.depth_range = tuple(depth_range_m)
+        self.height, self.width = shape
+        self.focal = float((self.K[0, 0] + self.K[1, 1]) / 2)
+        self.T = np.eye(4)
+        self.inverse = np.eye(4)
+        self.T_world_optical = None
+        self.roi = np.zeros((self.height, self.width), np.uint8)
+        self.hull = np.zeros((4, 1, 2), np.int32)
+
+    def set_pose(self, T_camera_blade, T_world_optical=None) -> None:
+        """Blade pose in the camera optical frame at the capture time of the next frame.
+
+        ``T_world_optical`` (camera pose in the station world) additionally reports ``world_m``.
+        """
+        T = np.asarray(T_camera_blade, float)
+        if T.shape != (4, 4):
+            raise ValueError("T_camera_blade must be 4x4")
+        self.T = T
+        self.inverse = np.linalg.inv(T)
+        self.T_world_optical = None if T_world_optical is None else np.asarray(T_world_optical, float)
+        ring = []
+        for angle in np.linspace(0, 2 * math.pi, 48, endpoint=False):
+            for lift in (0.0, self.ball_radius, self.flight_max_m):
+                r = self.blade_radius + self.roi_margin_m
+                point = T @ np.array([r * math.cos(angle), r * math.sin(angle), lift, 1.0])
+                if point[2] > 0.02:
+                    ring.append(tuple((self.K @ point[:3])[:2] / point[2]))
+        self.roi[:] = 0
+        if len(ring) >= 3:
+            self.hull = cv2.convexHull(np.round(np.asarray(ring)).astype(np.int32))
+            cv2.fillConvexPoly(self.roi, self.hull, 255)
+        else:
+            self.hull = np.zeros((4, 1, 2), np.int32)
+
+    def view_angle_deg(self) -> float:
+        return view_angle_deg(self.T)
+
+    def detect(self, rgb, depth) -> dict:
+        mask = cv2.inRange(cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV), self.hsv_lo, self.hsv_hi)
+        mask = cv2.morphologyEx(cv2.bitwise_and(mask, self.roi), cv2.MORPH_OPEN, KERNEL)
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+        if count <= 1:
+            return {"status": "not_seen"}
+        best = None
+        for k in range(1, count):
+            area = float(stats[k, cv2.CC_STAT_AREA])
+            width, height = stats[k, cv2.CC_STAT_WIDTH], stats[k, cv2.CC_STAT_HEIGHT]
+            if (area < self.min_area_px or area / (width * height) < self.min_fill
+                    or max(width, height) > self.max_aspect * min(width, height)):
+                continue
+            x0, y0 = stats[k, cv2.CC_STAT_LEFT], stats[k, cv2.CC_STAT_TOP]
+            blob = (labels[y0:y0 + height, x0:x0 + width] == k).astype(np.uint8)
+            contour = max(cv2.findContours(blob, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0], key=len)
+            (cx, cy), radius_px = cv2.minEnclosingCircle(contour)
+            cx, cy = cx + x0, cy + y0
+            if depth is None:
+                continue
+            depth = np.asarray(depth, float)
+            valid = depth[labels == k]
+            valid = valid[(valid > self.depth_range[0]) & (valid < self.depth_range[1])]
+            if valid.size < max(5, int(0.1 * area)):
+                continue
+            # Front-surface depth on the ray through the blob centre: the median over the whole
+            # visible cap is deeper than the centre ray on an oblique sphere view.
+            ix, iy = int(round(cx)), int(round(cy))
+            window = (slice(max(iy - 2, 0), iy + 3), slice(max(ix - 2, 0), ix + 3))
+            local = depth[window][labels[window] == k]
+            local = local[(local > self.depth_range[0]) & (local < self.depth_range[1])]
+            surface = float(np.median(local)) if local.size >= 3 else float(np.median(valid))
+            ray = np.array([(cx - self.K[0, 2]) / self.K[0, 0], (cy - self.K[1, 2]) / self.K[1, 1], 1.0])
+            point = ray * surface
+            norm = float(np.linalg.norm(point))
+            centre_camera = point * ((norm + self.ball_radius) / max(norm, 1e-9))
+            centre = (self.inverse @ np.r_[centre_camera, 1.0])[:3]
+            if (math.hypot(centre[0], centre[1]) > self.blade_radius + self.blade_edge_m
+                    or not self.ball_radius - 0.015 <= centre[2] <= self.flight_max_m):
+                continue
+            expected_px = self.focal * self.ball_radius / max(surface, 0.05)
+            low, high = self.radius_ratio_range
+            if not (low <= radius_px / expected_px <= high and area / (math.pi * expected_px ** 2) >= self.min_area_ratio):
+                continue
+            if best is None or area > best[0]:
+                world = (self.T_world_optical[:3, :3] @ centre_camera + self.T_world_optical[:3, 3]
+                         if self.T_world_optical is not None else None)
+                best = (area, (cx, cy), radius_px, centre, world, surface)
+        if best is None:
+            return {"status": "no_ball_over_blade"}
+        area, (cx, cy), radius_px, centre, world, surface = best
+        expected = math.pi * (self.focal * self.ball_radius / max(surface, 0.05)) ** 2
+        result = {"status": "seen", "pixel": [float(cx), float(cy)], "radius_px": float(radius_px),
+                  "area_px": area, "area_ratio": float(area / expected), "depth_m": surface,
+                  "on_blade_m": [float(v) for v in centre]}
+        if world is not None:
+            result["world_m"] = [float(v) for v in world]
+        return result
+
+    def face_iou(self, rgb, face="red", radius=None) -> float:
+        r = self.blade_radius if radius is None else float(radius)
+        return face_iou(rgb, self.K, self.T, face, ellipse_centre=(0.0, 0.0), ellipse_radii=(r, r),
+                        hsv_lo=self.hsv_lo, hsv_hi=self.hsv_hi, wrist_skin_rows=False)
+
+    def face_coverage(self, rgb, face="red", radius=None) -> float:
+        """Fraction of the projected blade disc covered by the face colour."""
+        r = self.blade_radius if radius is None else float(radius)
+        disc = np.zeros(rgb.shape[:2], np.uint8)
+        points = []
+        for angle in np.linspace(0, 2 * math.pi, 90, endpoint=False):
+            point = self.T @ np.array([r * math.cos(angle), r * math.sin(angle), 0.0, 1.0])
+            if point[2] > 0.02:
+                points.append((self.K @ point[:3])[:2] / point[2])
+        if len(points) < 3:
+            return 0.0
+        cv2.fillPoly(disc, [np.round(np.array(points)).astype(np.int32)], 1)
+        hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+        h, s, v = [hsv[..., i].astype(int) for i in range(3)]
+        if face == "dark":
+            face_mask = (v < 120) & (s < 70)
+        else:
+            redness = rgb[..., 0].astype(int) - np.maximum(rgb[..., 1], rgb[..., 2]).astype(int)
+            face_mask = ((h <= 8) | (h >= 170)) & (redness > 20) & (v >= 60)
+        total = int(np.count_nonzero(disc))
+        return 0.0 if total == 0 else float(np.count_nonzero((disc > 0) & face_mask)) / total
+
+    def hand_pixels(self, rgb) -> int:
+        """Skin-coloured pixels inside the projected blade ROI (a hand placing the ball)."""
+        if not self.roi.any():
+            return 0
+        hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+        ball = cv2.dilate(cv2.inRange(hsv, self.hsv_lo, self.hsv_hi), np.ones((9, 9), np.uint8)) > 0
+        hue, saturation, value = [hsv[..., i].astype(int) for i in range(3)]
+        skin = ((hue >= 6) & (hue <= 25) & (saturation >= 30) & (saturation <= 150) & (value >= 70)
+                & ~ball & (self.roi > 0))
+        return int(np.count_nonzero(cv2.morphologyEx(skin.astype(np.uint8), cv2.MORPH_OPEN,
+                                                     np.ones((5, 5), np.uint8))))
+
+    def overlay(self, rgb, result=None):
+        image = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+        cv2.polylines(image, [self.hull], True, (255, 255, 0), 1)
+        for angle in np.linspace(0, 2 * math.pi, 64, endpoint=False):
+            point = self.T @ np.array([self.blade_radius * math.cos(angle), self.blade_radius * math.sin(angle), 0, 1])
+            if point[2] > 0.02:
+                pixel = np.round((self.K @ point[:3])[:2] / point[2]).astype(int)
+                cv2.circle(image, tuple(int(x) for x in pixel), 1, (0, 255, 0), -1)
+        centre = self.T @ np.array([0.0, 0.0, self.ball_radius, 1.0])
+        if centre[2] > 0.02:
+            cv2.drawMarker(image, tuple(int(round(float(x))) for x in (self.K @ centre[:3])[:2] / centre[2]),
+                           (0, 255, 0), cv2.MARKER_CROSS, 16, 2)
         if result and result.get("status") == "seen":
             cv2.circle(image, tuple(int(x) for x in np.round(result["pixel"])),
                        int(math.sqrt(result["area_px"] / math.pi)), (0, 0, 255), 2)

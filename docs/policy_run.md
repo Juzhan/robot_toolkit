@@ -132,10 +132,11 @@ against the robot_toolkit repo root; absolute paths are allowed.
 
 | field | meaning |
 |---|---|
-| `station_url`, `camera` | station endpoint and wrist camera name (`--url` or `ROBOT_STATION_URL` overrides the URL; the token comes from `ROBOT_STATION_TOKEN`, `UR5_TOKEN` or the station token file) |
-| `calibration` | calibration JSON (`cameras.<camera>.tcp_camera`, `intrinsics`) |
-| `mount` | `mount.json`: `T_camera_blade`, `home_shift_rad`, optional `face`, `mount_iou_ref` |
-| `T_tcp_blade` | alternative to `mount`: `T_camera_blade = inv(tcp_camera) @ T_tcp_blade` |
+| `station_url`, `camera` | station endpoint and camera name (`--url` or `ROBOT_STATION_URL` overrides the URL; the token comes from `ROBOT_STATION_TOKEN`, `UR5_TOKEN` or the station token file). `wrist_camera` is eye-in-hand (fixed camera->blade); any calibrated fixed camera (`external_camera`, `base_camera` without `tcp_camera`) is eye-to-hand: the blade pose comes from FK at the frame's capture time |
+| `calibration` | calibration JSON (`cameras.<camera>.intrinsics`; wrist: `tcp_camera`; external: `base_camera`) |
+| `mount` | wrist only: `mount.json`: `T_camera_blade`, `home_shift_rad`, optional `face`, `mount_iou_ref` |
+| `T_tcp_blade` | control site -> blade. Wrist: `T_camera_blade = inv(tcp_camera) @ T_tcp_blade` (alternative to `mount`). External: mandatory (blade pose = FK(q) @ T_tcp_blade) |
+| `camera_extrinsics_adjust` | external only: 4x4 applied on the left of the calibration's `base_camera` (moves a stale calibration frame onto the station's robot base frame) |
 | `ball` | `hsv_lo`, `hsv_hi` for the orange blob |
 | `gripper` | `mode`: `hold` (clamp with `force`, `width_range`, `held_max_width`, optional `reclamp`), `watch` (record width and stop on drift > `max_drift`), `none` |
 | `mount_check` | object (optional `face` `red`/`dark`, `min_iou`; default `mount_iou_ref - 0.1` else 0.8) or `null` to disable; the red face is segmented by redness, so it survives overexposed and dim wrist images |
@@ -146,10 +147,12 @@ against the robot_toolkit repo root; absolute paths are allowed.
 | `arm_frames` | standby: consecutive seen frames before control |
 | `max_lost_s`, `short_dropout_ticks` | ball-loss handling: hold `short_dropout_ticks`, level at HOME, end the episode after `max_lost_s` |
 | `limit_spare_rad`, `max_refused` | targets stay `limit_spare_rad` inside the station margin; consecutive refused targets stop the run |
-| `max_view_angle_deg` | refuse to start when the blade is more edge-on than this (default 80; the working Piper mount is ~74) |
+| `max_view_angle_deg` | refuse to start when the blade is more edge-on than this (default 80; the working Piper mount is ~74; wrist checked before connecting, external checked on the first frame and at every capture) |
+| `max_blade_lift_m` | safety stop: blade centre height above its HOME height (from `T_world_control @ T_tcp_blade`) beyond this ends the run (`stop_reason: blade_lift ...`); off when null |
+| `max_joint_offset_rad` | safety stop: a measured joint more than this from HOME ends the run (`joint_offset ...`); off when null |
 | `output_root` | run outputs go to `<output_root>/<timestamp>_<live|dryrun>/` |
 | `wait_ball_s`, `notes` | ball wait before engaging; free-form notes |
-| `estimator` | EKF bundles only: `max_blind_s` (0.1), `max_image_age_s` (0.3), `fallback_image_age_s` (1/30) |
+| `estimator` | EKF bundles only: `max_blind_s` (0.1), `max_image_age_s` (0.3), `fallback_image_age_s` (1/33). An external camera over the remote HTTP path can exceed 0.3 s (`ur5e_pingpong_ext.json` uses 0.5 for shadow runs) |
 
 ## Run and check
 
@@ -165,8 +168,9 @@ rtk policy run --checkpoint <run>/<experiment>/checkpoints/global_step_200 --dep
 ```
 
 `python -m robot_toolkit.policy ...` is the same as `rtk policy ...`. Each run writes `run.jsonl`,
-`summary.json` (including the derived `spec`), and overlay PNGs (`wrist_start_overlay.png`,
-`wrist_home_overlay.png`, `wrist_NNNN.png`).
+`summary.json` (including the derived `spec`), and overlay PNGs: `wrist_start_overlay.png`,
+`wrist_home_overlay.png`, `wrist_NNNN.png` for a wrist camera; `camera_start_overlay.png`,
+`camera_home_overlay.png`, `camera_NNNN.png` for an external camera.
 
 ## Safety behaviour
 
@@ -182,6 +186,73 @@ rtk policy run --checkpoint <run>/<experiment>/checkpoints/global_step_200 --dep
   after `max_lost_s` the non-standby run stops; with `--standby` the arm returns home and waits.
 - Stops on time limit, station fault, gripper width drift, Ctrl-C or SIGTERM (recorded as
   `stop_reason` in `summary.json`; `servo_stop` always runs in the live cleanup).
+
+## Switching camera or home pose
+
+Nothing in perception or the deploy runner is tied to the wrist camera or to one blade pose:
+
+- **Wrist camera (eye-in-hand)**: `camera` has `tcp_camera`; the camera and the blade are rigid on the gripper,
+  so `T_camera_blade = inv(tcp_camera) @ T_tcp_blade` is pose-independent (`deploy.mount` or `deploy.T_tcp_blade`).
+  The view angle is checked before connecting and the mount IoU against calibration at HOME.
+- **Any calibrated fixed camera (eye-to-hand)**: set `"camera": "external_camera"` (a calibration entry with
+  `base_camera` and no `tcp_camera`) and give `T_tcp_blade` (and `camera_extrinsics_adjust` if the stored
+  calibration frame does not match the station's base frame). The runner then:
+  1. captures RGB + depth from that camera (stamped by the station) and reads the state;
+  2. maps the frame stamp onto its own clock (`station.clock` when the station has it, the same clock when the
+     station is on this host, otherwise the receipt time minus capture round trip minus read round trip);
+  3. interpolates the joint history at the capture time -> `q_capture`, gets `FK(q_capture)` (`station.control_pose`)
+     and places the blade `T_world_blade = FK(q_capture) @ T_tcp_blade`, with the camera at
+     `T_world_optical = adjust @ base_camera` (`T_world_optical` from the frame when the station sends it);
+  4. detects the orange ball in that frame: the ROI is the projected blade disc plus flight height, the 3-D centre
+     is the blob-centre depth along its ray plus one ball radius, expressed in the blade frame at the capture time
+     (`detector.set_pose(inv(T_world_optical) @ T_world_blade)`), and also reported in the station world (`world_m`);
+  5. feeds the same `EkfJointDeltaController` with the measurement timestamped at capture
+     (`now - image_age_s`); `run.jsonl` records `ball.q_capture_rad`, `ball.capture_lag_s` and `ball.world_m`.
+  The EKF code, the estimator files and the bundle format are unchanged; only the measurement source differs.
+  Mount check / `face_coverage` use the blade pose at HOME (blade projected into the external image) and the
+  detector's disc IoU; `max_view_angle_deg` is checked on the first frame and on every capture.
+
+### Fitting the mount from an external RGB-D frame
+
+`python -m robot_toolkit.examples.ur5_pingpong_fit_mount_external --url http://<station>:8770`
+(read-only; `--from-dir <capture dir>` replays a saved `external_camera.npz` + `state.json`) fits at the current
+pose: red-face plane (iterative trim, rms), rim circle from the face outline (robust circle), the black gripper
+pinch point near the rim (identified with the station's FK control site to get the calibration-frame correction
+`camera_extrinsics_adjust`), blade +z = face normal toward the camera, blade +x = handle direction toward the
+pinch; it reports plane/circle residuals, mount IoU, view angle, ball position, the blade normal tilt from up and
+writes `T_tcp_blade` + `camera_extrinsics_adjust` plus `mount_fit.json`. `configs/policy/ur5e_pingpong_ext.json`
+is the 2026-12-28 fit for the new home pose (see its `notes`): plane rms 1.2 mm, circle residual 3.0 mm, radius
+0.0749 m, face IoU 0.94, view angle 52 deg, blade normal 2.5 deg from up, TCP->blade 0.104 m. The station's stored
+external calibration (2026-10-16) is offset from the current controller base frame (~0.44 m in z, 0.16 m in x/y);
+`camera_extrinsics_adjust` is a pure translation that puts the observed gripper pinch on the FK control site
+(residual uncertainty ~1-2 cm; the blade is 0.104 m from the pinch along the handle).
+
+### Changing the home pose
+
+The bundle's `HOME` is in the training project (`paddle.py`, `scene.yaml`); the deploy config only adds
+`home_shift_rad`: `home = bundle.home_rad + home_shift_rad`. To run the same weights at another pose set the
+shift; to train at a new pose, retrain with `HOME` = that pose and keep `home_shift_rad = [0]*6`
+(`ur5e_pingpong_ext.json`). A different home usually changes which joint tilts/spins the blade, so check the
+blade level at HOME with FK: `T_world_blade = FK(HOME) @ T_tcp_blade`, tilt = angle of its z axis from +z
+(2.5 deg for the new UR5 home). For the same reason a wrist-trained policy is not reusable at a new home.
+
+### External-camera timing (measured 2026-12-28, read-only)
+
+- Rates: `external_camera` RGB 30 fps, its aligned depth ring 10 Hz (the station's aligner); `wrist_camera` 60 fps.
+- Remote HTTP timing (this machine -> station): base RPC RTT 6-8 ms (image_channels/read), `station.capture`
+  round trip 169 ms RGB-only and 284 ms RGB+depth when idle (payload 1.23 MB / 2.05 MB JSON+base64; ~7 MB/s
+  effective), i.e. the extra remote delay vs a local loopback call (~2 ms transport + 5.6 ms encode/decode CPU
+  for RGB+depth) is ~160 / ~280 ms per frame. A loaded station (another client moving the arm) pushed capture
+  RTT to 0.7-1.6 s, while the unlocked routes stayed at 6-25 ms.
+- Frame age at receipt: remote ~0.2-0.3 s (0-33 ms camera buffer + transfer) -> only for shadow/diagnostics;
+  the live runner should run ON the UR5 machine (station on 127.0.0.1:8770, same perf_counter clock): frame age
+  ~0.04-0.08 s (buffer + wire + state read + FK), which is the 1-3 decision capture latency used by the _ekf_ext
+  training measurement model. Depth must be requested with the frame (`station.capture(..., depth=True)`).
+
+Switch checklist: fit the mount -> write a deploy config with the camera name, `T_tcp_blade`,
+`camera_extrinsics_adjust` (if external), `camera`, `home_shift_rad`, `max_view_angle_deg`, safety stops
+(`max_blade_lift_m`, `max_joint_offset_rad`, `max_lost_s`) -> `rtk policy check --bundle <bundle> --deploy <cfg>`
+-> read-only dry run -> shadow (`--standby`) -> live.
 
 ## UR5 notes
 
@@ -207,6 +278,15 @@ is up only where tool y points down (the pose it was measured at); at the policy
 down) the face normal points +y, i.e. the paddle would be held vertically. Re-mount the paddle in the
 jaws (rolled 90 deg about the handle so the face matches the sim mount at HOME) or use a HOME that
 holds the face up, and confirm with `check --image` and the `wrist_home_overlay.png` of a live run.
+
+**New home pose + external camera (2026-12-28).** `configs/policy/ur5e_pingpong_ext.json` is the deploy
+config for the re-mounted paddle at the new home
+`q = [0.76461, -1.42019, 1.96317, -2.09916, -1.45072, -0.87941]` with the fixed `external_camera`:
+`T_tcp_blade` and `camera_extrinsics_adjust` from the external RGB-D fit, `home_shift_rad = [0]*6` (the
+`my_scene_ur5_joint0_ekf_ext` bundle's HOME is that pose), `max_view_angle_deg` 72 (view angle 52 deg at
+HOME), `max_blade_lift_m` 0.05 and `max_joint_offset_rad` 0.40 safety stops. At the new pose j5 tilts the
+blade and j6 spins it, so the old wrist-camera policies cannot be reused. `configs/policy/ur5e_pingpong.json`
+is unchanged.
 
 Older stations (before the rectified-frame change) reject `station.capture(..., depth=False)` and
 return raw driver frames; `policy.runner` falls back to `capture` without the kwarg and undistorts the

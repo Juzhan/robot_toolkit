@@ -656,3 +656,222 @@ def test_deploy_home_shift_with_tcp_blade(tmp_path):
     mount.write_text(json.dumps({"T_camera_blade": T.tolist()}))
     with pytest.raises(DeployError, match="home_shift_rad"):
         DeployConfig.from_dict({"calibration": str(calibration), "mount": str(mount), "home_shift_rad": shift})
+
+
+# --------------------------------------------------------------------------- external camera
+def _external_setup():
+    """K, T_world_optical, T_world_control and T_tcp_blade for a fixed camera looking down at the blade."""
+    K = np.array([[600.0, 0.0, 320.0], [0.0, 600.0, 240.0], [0.0, 0.0, 1.0]])
+    T_world_control = np.eye(4)
+    T_world_control[:3, 3] = [0.0, 0.0, 0.2]
+    T_tcp_blade = np.eye(4)
+    T_tcp_blade[:3, 3] = [0.0, 0.0, 0.1]
+    T_world_optical = np.eye(4)
+    T_world_optical[:3, 3] = [0.22, -0.05, 0.55]
+    view = np.array([0.0, 0.0, 0.3]) - T_world_optical[:3, 3]  # camera looks at the blade
+    z_axis = view / np.linalg.norm(view)
+    x_axis = np.cross([0.0, 1.0, 0.0], z_axis)
+    x_axis /= np.linalg.norm(x_axis)
+    y_axis = np.cross(z_axis, x_axis)
+    T_world_optical[:3, :3] = np.stack([x_axis, y_axis, z_axis], axis=1)
+    return K, T_world_optical, T_world_control, T_tcp_blade
+
+
+def _render_external(K, T_world_optical, T_world_blade, ball_blade, radius=0.02, shape=(480, 640)):
+    """RGB-D frame of a ball sphere (orange) on a blank background, rendered by ray casting."""
+    rgb = np.zeros((*shape, 3), np.uint8)
+    depth = np.full(shape, 1.5, np.float32)
+    hsv = np.uint8([[[20, 220, 235]]])
+    colour = cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB)[0, 0].tolist()
+    world = (T_world_blade @ np.r_[ball_blade, 1.0])[:3]
+    centre = (np.linalg.inv(T_world_optical) @ np.r_[world, 1.0])[:3]
+    X, Y = np.meshgrid(np.arange(shape[1], dtype=float), np.arange(shape[0], dtype=float))
+    rays = np.stack([(X - K[0, 2]) / K[0, 0], (Y - K[1, 2]) / K[1, 1], np.ones_like(X)], axis=-1)
+    a = (rays * rays).sum(-1)
+    b = rays @ centre
+    c = float(centre @ centre - radius * radius)
+    disc = b * b - a * c
+    hit = disc > 0
+    t = np.where(hit, (b - np.sqrt(np.maximum(disc, 0.0))) / a, 0.0)
+    front = hit & (t > 0.05)
+    depth[front] = t[front]
+    rgb[front] = colour
+    return rgb, depth
+
+
+def test_rgbd_detector_geometry_and_world_point():
+    from robot_toolkit.policy.ball import RgbdBallDetector
+
+    K, T_world_optical, T_world_control, T_tcp_blade = _external_setup()
+    T_world_blade = T_world_control @ T_tcp_blade
+    ball = np.array([0.015, -0.012, 0.02])
+    rgb, depth = _render_external(K, T_world_optical, T_world_blade, ball)
+    T_camera_blade = np.linalg.inv(T_world_optical) @ T_world_blade
+    detector = RgbdBallDetector(K, rgb.shape[:2], 0.075, 0.02)
+    detector.set_pose(T_camera_blade, T_world_optical)
+    assert detector.view_angle_deg() < 80.0
+    result = detector.detect(rgb, depth)
+    assert result["status"] == "seen"
+    assert np.linalg.norm(np.asarray(result["on_blade_m"]) - ball) < 0.004
+    expected_world = (T_world_blade @ np.r_[ball, 1.0])[:3]
+    assert np.linalg.norm(np.asarray(result["world_m"]) - expected_world) < 0.004
+    assert detector.overlay(rgb, result).shape == rgb.shape
+    blank_rgb = np.zeros_like(rgb)
+    assert detector.detect(blank_rgb, depth)["status"] == "not_seen"
+    # A ball outside the projected blade ROI is not a ball on the blade.
+    far = np.array([0.4, 0.3, 0.02])
+    rgb_far, depth_far = _render_external(K, T_world_optical, T_world_blade, far)
+    assert detector.detect(rgb_far, depth_far)["status"] != "seen"
+    # Face coverage of a red disc in the blade plane.
+    red = np.full_like(rgb, 0)
+    red[..., 0] = 200
+    coverage = RgbdBallDetector(K, rgb.shape[:2], 0.075, 0.02)
+    coverage.set_pose(T_camera_blade, T_world_optical)
+    assert coverage.face_coverage(red, "red") > 0.8
+    assert coverage.face_coverage(blank_rgb, "red") < 0.05
+
+
+class FakeExternalStation:
+    """Station with one fixed external camera; no motion calls allowed."""
+
+    def __init__(self, K, T_base_camera, T_world_control, T_world_blade, ball_blade, q, fk_pose=None):
+        self.K = K
+        self.T_base_camera = T_base_camera
+        self.T_world_control = T_world_control
+        self.fk_pose = T_world_control if fk_pose is None else fk_pose
+        self.T_world_blade = T_world_blade
+        self.ball_blade = ball_blade
+        self.q = np.asarray(q, float)
+        self.started = time.monotonic()
+        self.calls = []
+
+    def call(self, method, *args, **kwargs):
+        self.calls.append((method, args, kwargs))
+        if method == "station.status":
+            return {"execute": True, "blocked": None}
+        if method == "station.joint_limits":
+            return {"lower": [-3.14] * 6, "upper": [3.14] * 6, "margin_rad": 0.05}
+        if method == "station.capture":
+            rgb, depth = _render_external(self.K, self.T_base_camera, self.T_world_blade, self.ball_blade)
+            frame = {"rgb": rgb, "depth_m": depth, "t": time.monotonic(), "K": self.K,
+                     "T_world_optical": self.T_base_camera}
+            return {"external_camera": frame}
+        raise AssertionError(f"unexpected call {method} {args} {kwargs}")
+
+    def read(self):
+        return {"q": self.q.tolist(), "t": time.monotonic() - self.started, "gripper_width": 0.03,
+                "protective_stop": False, "fault": False, "T_world_control": self.T_world_control.tolist()}
+
+    def control_pose(self, q):
+        return self.fk_pose.copy()
+
+    def servo_start(self, *args, **kwargs):
+        raise AssertionError("dry run must not start the servo")
+
+    def servo_target(self, *args, **kwargs):
+        raise AssertionError("dry run must not send servo targets")
+
+    def servo_stop(self):
+        raise AssertionError("dry run must not stop a servo")
+
+
+def _external_config(tmp_path, T_base_camera, T_tcp_blade, adjust=None, **extra):
+    K, _, _, _ = _external_setup()
+    calibration = tmp_path / "calibration.json"
+    calibration.write_text(json.dumps({"cameras": {"external_camera": {
+        "intrinsics": K.tolist(), "width": 640, "height": 480, "base_camera": T_base_camera.tolist()}}}))
+    data = {"camera": "external_camera", "calibration": str(calibration),
+            "T_tcp_blade": T_tcp_blade.tolist(), "home_shift_rad": [0.0] * 6,
+            "mount_check": None, "gripper": {"mode": "none"},
+            "output_root": str(tmp_path / "runs")}
+    if adjust is not None:
+        data["camera_extrinsics_adjust"] = adjust.tolist()
+    data.update(extra)
+    return DeployConfig.from_dict(data)
+
+
+def test_external_camera_runner_dry_run(tmp_path):
+    from robot_toolkit.policy.runner import external_frame, load_geometry
+
+    K, T_world_optical, T_world_control, T_tcp_blade = _external_setup()
+    T_world_blade = T_world_control @ T_tcp_blade
+    ball = np.array([0.012, -0.015, 0.02])
+    manifest = _manifest(layers=[36, 16, 6])
+    manifest["observation"]["blade_radius_m"] = 0.075
+    manifest["action"]["ema"] = 0.5
+    bundle = PolicyBundle.save(tmp_path / "bundle", manifest, _random_weights([36, 16, 6]))
+    deploy = _external_config(tmp_path, T_world_optical, T_tcp_blade, max_blade_lift_m=0.05,
+                              max_joint_offset_rad=0.4)
+    geometry = load_geometry(deploy, 6)
+    assert geometry.camera_kind == "external"
+    assert np.allclose(geometry.T_control_blade, T_tcp_blade)
+    station = FakeExternalStation(K, T_world_optical, T_world_control, T_world_blade, ball, HOME)
+    summary = run(bundle, deploy, live=False, seconds=0.06, standby=False, station=station,
+                  wait_ball_s=0.2, sleep=time.sleep)
+    assert summary["camera_kind"] == "external" and summary["camera"] == "external_camera"
+    assert summary["first_detection"]["status"] == "seen"
+    assert np.linalg.norm(np.asarray(summary["first_detection"]["on_blade_m"]) - ball) < 0.004
+    assert summary["frame_clock_offset_s"] == 0.0
+    assert summary["view_angle_deg"] < 80.0
+    assert summary["targets_sent"] == 0 and summary["ticks"] >= 2 and summary["ball_seen_ticks"] >= 1
+    called = {method for method, _, _ in station.calls}
+    assert called <= {"station.status", "station.joint_limits", "station.capture", "station.clock"}
+    output = Path(summary["directory"])
+    assert (output / "camera_start_overlay.png").is_file() and (output / "summary.json").is_file()
+    records = [json.loads(line) for line in (output / "run.jsonl").read_text().strip().splitlines()]
+    assert "q_capture_rad" in records[0]["ball"]
+
+    # camera_extrinsics_adjust is applied on the left of the calibration's base_camera pose.
+    adjust = np.eye(4)
+    adjust[:3, 3] = [0.5, -0.25, 0.125]
+    geometry_adjusted = load_geometry(_external_config(tmp_path, T_world_optical, T_tcp_blade, adjust=adjust), 6)
+    frame = external_frame(station, "external_camera", geometry_adjusted)
+    assert np.allclose(frame["T_world_optical"], adjust @ T_world_optical)
+
+    # Simulated captured blade pose equals FK(q) @ T_tcp_blade at the capture time.
+    geometry_plain = load_geometry(_external_config(tmp_path, T_world_optical, T_tcp_blade), 6)
+    frame = external_frame(station, "external_camera", geometry_plain)
+    assert np.allclose(frame["T_world_optical"], T_world_optical)
+
+
+def test_external_camera_safety_stops(tmp_path):
+    K, T_world_optical, T_world_control, T_tcp_blade = _external_setup()
+    T_world_blade = T_world_control @ T_tcp_blade
+    ball = np.array([0.012, -0.015, 0.02])
+    manifest = _manifest(layers=[36, 16, 6])
+    manifest["observation"]["blade_radius_m"] = 0.075
+    manifest["action"]["ema"] = 0.5
+    bundle = PolicyBundle.save(tmp_path / "bundle", manifest, _random_weights([36, 16, 6]))
+    deploy = _external_config(tmp_path, T_world_optical, T_tcp_blade, max_blade_lift_m=0.05,
+                              max_joint_offset_rad=0.4)
+    lifted_control = T_world_control.copy()
+    lifted_control[2, 3] += 0.1
+    station = FakeExternalStation(K, T_world_optical, lifted_control, T_world_blade, ball, HOME,
+                                  fk_pose=T_world_control)
+    summary = run(bundle, deploy, live=False, seconds=0.06, standby=False, station=station,
+                  wait_ball_s=0.2, sleep=time.sleep)
+    assert summary["stop_reason"].startswith("blade_lift")
+    station = FakeExternalStation(K, T_world_optical, T_world_control, T_world_blade, ball,
+                                  np.asarray(HOME) + [0.0, 0.5, 0.0, 0.0, 0.0, 0.0])
+    summary = run(bundle, deploy, live=False, seconds=0.06, standby=False, station=station,
+                  wait_ball_s=0.2, sleep=time.sleep)
+    assert summary["stop_reason"].startswith("joint_offset")
+
+
+def test_external_geometry_requires_tcp_blade_and_rejects_mount(tmp_path):
+    from robot_toolkit.policy.runner import DeployError, load_geometry
+
+    K, T_world_optical, _, T_tcp_blade = _external_setup()
+    calibration = tmp_path / "calibration.json"
+    calibration.write_text(json.dumps({"cameras": {"external_camera": {
+        "intrinsics": K.tolist(), "width": 640, "height": 480, "base_camera": T_world_optical.tolist()}}}))
+    with pytest.raises(DeployError, match="T_tcp_blade"):
+        load_geometry(DeployConfig.from_dict({"camera": "external_camera", "calibration": str(calibration)}), 6)
+    mount = tmp_path / "mount.json"
+    mount.write_text(json.dumps({"T_camera_blade": T_tcp_blade.tolist()}))
+    with pytest.raises(DeployError, match="eye-to-hand"):
+        load_geometry(DeployConfig.from_dict({"camera": "external_camera", "calibration": str(calibration),
+                                              "mount": str(mount)}), 6)
+    with pytest.raises(DeployError, match="camera_extrinsics_adjust"):
+        DeployConfig.from_dict({"calibration": str(calibration), "T_tcp_blade": T_tcp_blade.tolist(),
+                                "camera_extrinsics_adjust": [[1.0, 2.0]]})

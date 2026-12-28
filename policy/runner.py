@@ -24,7 +24,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .ball import (DEFAULT_HSV_HI, DEFAULT_HSV_LO, WristBallDetector, skin_pixels, view_angle_deg)
+from .ball import (DEFAULT_HSV_HI, DEFAULT_HSV_LO, RgbdBallDetector, WristBallDetector,
+                   skin_pixels, view_angle_deg)
 from .bundle import PolicyBundle, resolve_deploy, resolve_repo_path
 from .controller import JointDeltaController
 
@@ -114,6 +115,12 @@ class DeployConfig:
     max_view_angle_deg: float = 80.0
     wait_ball_s: float = 15.0
     estimator: EstimatorDeployConfig = field(default_factory=EstimatorDeployConfig)
+    # 4x4 transform applied on the left of the calibration's base_camera to move a fixed camera's
+    # calibration frame onto the station's robot base frame (e.g. an external calibration's world).
+    camera_extrinsics_adjust: np.ndarray | None = None
+    # Safety stops (None = off): blade centre rising this far above HOME and |q - HOME| in rad.
+    max_blade_lift_m: float | None = None
+    max_joint_offset_rad: float | None = None
     notes: str | None = None
     path: Path | None = None
 
@@ -124,7 +131,8 @@ class DeployConfig:
         known = {"station_url", "camera", "calibration", "mount", "T_tcp_blade", "home_shift_rad", "ball", "gripper",
                  "mount_check", "servo", "target_lpf_s", "max_home_move_rad", "home_speed_rad_s",
                  "arm_frames", "max_lost_s", "short_dropout_ticks", "limit_spare_rad", "max_refused",
-                 "output_root", "max_view_angle_deg", "wait_ball_s", "estimator", "notes"}
+                 "output_root", "max_view_angle_deg", "wait_ball_s", "estimator", "notes",
+                 "camera_extrinsics_adjust", "max_blade_lift_m", "max_joint_offset_rad"}
         extra = sorted(set(data) - known)
         if extra:
             raise DeployError(f"deploy config: unknown keys {extra}")
@@ -211,6 +219,19 @@ class DeployConfig:
         max_refused = data.get("max_refused", 3)
         if isinstance(max_refused, bool) or not isinstance(max_refused, int) or max_refused < 1:
             raise DeployError(f"deploy.max_refused must be a positive integer, got {max_refused!r}")
+        adjust = None
+        if data.get("camera_extrinsics_adjust") is not None:
+            adjust = np.asarray(data["camera_extrinsics_adjust"], float)
+            if adjust.shape != (4, 4) or not np.isfinite(adjust).all():
+                raise DeployError("deploy.camera_extrinsics_adjust must be a finite 4x4 matrix")
+        def _optional_number(key):
+            value = data.get(key)
+            if value is None:
+                return None
+            number = _number(data, key, "deploy")
+            if number < 0:
+                raise DeployError(f"deploy.{key} must be >= 0, got {number}")
+            return number
         return cls(
             station_url=str(data.get("station_url", "http://127.0.0.1:8770")),
             camera=str(data.get("camera", "wrist_camera")),
@@ -235,6 +256,9 @@ class DeployConfig:
             max_view_angle_deg=_number(data, "max_view_angle_deg", "deploy", 80.0),
             wait_ball_s=_number(data, "wait_ball_s", "deploy", 15.0),
             estimator=estimator,
+            camera_extrinsics_adjust=adjust,
+            max_blade_lift_m=_optional_number("max_blade_lift_m"),
+            max_joint_offset_rad=_optional_number("max_joint_offset_rad"),
             notes=data.get("notes"),
             path=path,
         )
@@ -261,10 +285,15 @@ class Geometry:
     shape: tuple[int, int]
     distortion: np.ndarray = field(default_factory=lambda: np.zeros(5))
     T_control_camera: np.ndarray | None = None   # calibration tcp_camera (control site -> camera)
+    camera_kind: str = "wrist"                   # wrist (eye-in-hand) | external (eye-to-hand)
+    T_tcp_blade: np.ndarray | None = None        # control site -> blade (always set for external)
+    adjust: np.ndarray | None = None             # calibration base frame -> station base frame
 
     @property
     def T_control_blade(self) -> np.ndarray | None:
         """Blade pose in the station's control frame (``tcp_camera @ T_camera_blade``)."""
+        if self.camera_kind == "external":
+            return self.T_tcp_blade
         return None if self.T_control_camera is None else self.T_control_camera @ self.T_camera_blade
 
 
@@ -279,6 +308,9 @@ def load_geometry(deploy: DeployConfig, joint_count: int) -> Geometry:
     shape = (int(camera.get("height", 480)), int(camera.get("width", 640)))
     distortion = np.asarray(camera.get("distortion", [0.0] * 5), float)
     tcp_camera = None if camera.get("tcp_camera") is None else np.asarray(camera["tcp_camera"], float)
+    base_camera = None if camera.get("base_camera") is None else np.asarray(camera["base_camera"], float)
+    if base_camera is not None and tcp_camera is None:
+        return _load_external_geometry(deploy, joint_count, K, shape, distortion, base_camera)
     if deploy.mount is not None:
         mount = json.loads(deploy.mount.read_text(encoding="utf-8"))
         T = np.asarray(mount["T_camera_blade"], float)
@@ -297,7 +329,28 @@ def load_geometry(deploy: DeployConfig, joint_count: int) -> Geometry:
         raise DeployError("T_camera_blade must be a finite 4x4 matrix")
     if shift.shape != (joint_count,):
         raise DeployError(f"home_shift_rad must have {joint_count} values, got shape {shift.shape}")
-    return Geometry(T, shift, face, iou_ref, K, shape, distortion, tcp_camera)
+    tcp_blade = None if deploy.T_tcp_blade is None else np.asarray(deploy.T_tcp_blade, float)
+    return Geometry(T, shift, face, iou_ref, K, shape, distortion, tcp_camera, "wrist", tcp_blade,
+                    deploy.camera_extrinsics_adjust)
+
+
+def _load_external_geometry(deploy: DeployConfig, joint_count: int, K: np.ndarray, shape, distortion,
+                            base_camera: np.ndarray) -> Geometry:
+    """Eye-to-hand camera: the blade pose comes from FK(q) @ T_tcp_blade; the camera is fixed."""
+    if deploy.mount is not None:
+        raise DeployError("deploy.mount (T_camera_blade) is a wrist-camera mount; an eye-to-hand camera "
+                          "(base_camera calibration) needs deploy.T_tcp_blade")
+    if deploy.T_tcp_blade is None:
+        raise DeployError(f"deploy.calibration: camera {deploy.camera!r} is eye-to-hand (base_camera); "
+                          "deploy.T_tcp_blade is required to place the blade")
+    T_tcp_blade = np.asarray(deploy.T_tcp_blade, float)
+    if T_tcp_blade.shape != (4, 4) or not np.isfinite(T_tcp_blade).all():
+        raise DeployError("deploy.T_tcp_blade must be a finite 4x4 matrix")
+    shift = np.zeros(joint_count) if deploy.home_shift_rad is None else np.asarray(deploy.home_shift_rad, float)
+    if shift.shape != (joint_count,):
+        raise DeployError(f"home_shift_rad must have {joint_count} values, got shape {shift.shape}")
+    return Geometry(base_camera, shift, "red", None, K, shape, distortion, None, "external", T_tcp_blade,
+                    deploy.camera_extrinsics_adjust)
 
 
 def make_controller(bundle: PolicyBundle, deploy: DeployConfig, geometry: Geometry, lower, upper):
@@ -363,6 +416,75 @@ def wrist_frame(station, camera: str, geometry: Geometry | None = None):
             rgb = rectify_to_calibrated(rgb, geometry)
             K = geometry.K
     return rgb, float(frame["t"]), K
+
+
+def external_frame(station, camera: str, geometry: Geometry, clock=time.perf_counter) -> dict:
+    """RGB-D frame from a fixed station camera plus its world pose (calibration ``base_camera``,
+    moved onto the station base frame by ``deploy.camera_extrinsics_adjust`` when set)."""
+    began = clock()
+    try:
+        frames = station.call("station.capture", [camera], depth=True)
+    except Exception as error:  # noqa: BLE001 - retry only the old capture signature
+        text = str(error)
+        if "depth" not in text and "unexpected keyword" not in text:
+            raise
+        frames = station.call("station.capture", [camera])
+    receipt = clock()
+    frame = frames[camera]
+    rgb = np.asarray(frame["rgb"], np.uint8)
+    depth = frame.get("depth_m")
+    depth = None if depth is None else np.asarray(depth, np.float32)
+    pose = frame.get("T_world_optical")
+    T_world_optical = geometry.T_camera_blade if pose is None else np.asarray(pose, float)
+    if T_world_optical.shape == (4, 4) and geometry.adjust is not None:
+        T_world_optical = geometry.adjust @ T_world_optical
+    return {"rgb": rgb, "depth": depth, "t": float(frame["t"]), "T_world_optical": T_world_optical,
+            "receipt": receipt, "capture_s": receipt - began}
+
+
+def frame_clock_offset(client, clock, read_rtt: float, frame_t: float, receipt: float,
+                       capture_s: float) -> float:
+    """Add to a station frame stamp to get local ``clock`` time.
+
+    A station with a ``station.clock`` route reports the frame stamps' own clock; a station on this
+    host shares the local clock; a remote station without the route is estimated from the frame's
+    round trip minus the measured state-read round trip (the one-way capture delay is unknown, so
+    the frame is placed at its receipt time minus the network+decode time).
+    """
+    try:
+        samples = []
+        for _ in range(3):
+            t0 = clock()
+            reply = client.call("station.clock")
+            t1 = clock()
+            stamp = None
+            if isinstance(reply, dict):
+                for key in ("perf_counter_s", "perf", "perf_counter", "monotonic_s", "t"):
+                    if reply.get(key) is not None:
+                        stamp = float(reply[key])
+                        break
+            if stamp is not None:
+                samples.append(((t0 + t1) / 2.0 - stamp, t1 - t0))
+        if samples:
+            return min(samples, key=lambda item: item[1])[0]
+    except Exception:  # noqa: BLE001 - older stations have no clock route
+        samples = []
+    if abs(frame_t - receipt) < 10.0:
+        return 0.0
+    return receipt - frame_t - max(0.0, capture_s - read_rtt)
+
+
+def joint_at(history, t: float) -> np.ndarray:
+    """Interpolate (and hold at the ends) the station joint history at local time ``t``."""
+    stamps = [item[0] for item in history]
+    if len(history) == 1 or t <= stamps[0]:
+        return np.asarray(history[0][1], float)
+    if t >= stamps[-1]:
+        return np.asarray(history[-1][1], float)
+    index = int(np.searchsorted(stamps, t))
+    (t0, q0), (t1, q1) = history[index - 1], history[index]
+    alpha = 0.0 if t1 <= t0 else (t - t0) / (t1 - t0)
+    return np.asarray(q0, float) + alpha * (np.asarray(q1, float) - np.asarray(q0, float))
 
 
 class HomeRamp:
@@ -452,8 +574,11 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
         raise ValueError(f"seconds must be > 0, got {seconds}")
     wait = deploy.wait_ball_s if wait_ball_s is None else float(wait_ball_s)
     geometry = load_geometry(deploy, bundle.joint_count)
-    angle = view_angle_deg(geometry.T_camera_blade)
-    if angle > deploy.max_view_angle_deg:
+    external = geometry.camera_kind == "external"
+    # The wrist camera rides on the blade, so the view angle is fixed and checkable up front; an
+    # external camera's view of the blade depends on the pose and is checked on the first frame.
+    angle = None if external else view_angle_deg(geometry.T_camera_blade)
+    if angle is not None and angle > deploy.max_view_angle_deg:
         raise RuntimeError(f"blade is edge-on to the wrist camera (view angle {angle:.1f} deg > "
                            f"{deploy.max_view_angle_deg:.1f} deg): the ball cannot be located; fix the "
                            "camera/paddle mount or verify the calibration first")
@@ -467,6 +592,7 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
                "deploy": str(deploy.path) if deploy.path else None, "robot": bundle.robot,
                "layers": bundle.layers, "history_order": bundle.history_order,
                "max_offset_rad": float(bundle.action["max_offset_rad"]),
+               "camera": deploy.camera, "camera_kind": geometry.camera_kind,
                "T_camera_blade": geometry.T_camera_blade.tolist(), "view_angle_deg": angle,
                "home_shift_rad": geometry.home_shift.tolist(), "home_rad": home.tolist(),
                "target_lpf_s": deploy.target_lpf_s}
@@ -501,13 +627,77 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
         estimating = bundle.estimator is not None
         safe_lower = lower + deploy.limit_spare_rad
         safe_upper = upper - deploy.limit_spare_rad
-        rgb, frame_t, K = wrist_frame(client, deploy.camera, geometry)
-        detector = WristBallDetector(K if K is not None else geometry.K, geometry.T_camera_blade, rgb.shape[:2],
-                                     bundle.observation["blade_radius_m"], bundle.observation["ball_radius_m"],
-                                     deploy.hsv_lo, deploy.hsv_hi)
-        first = detector.detect(rgb)
-        cv2.imwrite(str(directory / "wrist_start_overlay.png"), detector.overlay(rgb, first))
-        q_now = np.asarray(client.read()["q"], float)
+        prefix = "camera" if external else "wrist"
+        T_control_blade = geometry.T_control_blade
+        read_rtt = 0.0
+        if external:
+            began = clock()
+            client.read()
+            read_rtt = clock() - began
+        joint_history: list[tuple[float, np.ndarray]] = []
+        clock_offset: float | None = None
+
+        def control_pose(q):
+            """FK of the station's control site at joints ``q`` (falls back to the measured pose)."""
+            try:
+                return np.asarray(client.control_pose(q), float)
+            except Exception:  # noqa: BLE001 - older stations (and test doubles) have no FK route
+                return np.asarray(client.read()["T_world_control"], float)
+
+        def observe():
+            """One state read plus one frame; external frames also carry the blade pose at capture."""
+            nonlocal clock_offset
+            if not external:
+                state = client.read()
+                rgb, t_frame, _ = wrist_frame(client, deploy.camera, geometry)
+                return state, {"rgb": rgb, "t": t_frame, "t_local": t_frame}
+            frame = external_frame(client, deploy.camera, geometry, clock)
+            state = client.read()
+            t_state = clock()
+            joint_history.append((t_state, np.asarray(state["q"], float)))
+            if clock_offset is None:
+                clock_offset = frame_clock_offset(client, clock, read_rtt, frame["t"], frame["receipt"],
+                                                  frame["capture_s"])
+            t_frame = frame["t"] + clock_offset
+            q_capture = joint_at(joint_history, t_frame)
+            T_world_blade = control_pose(q_capture) @ geometry.T_tcp_blade
+            frame.update({"t_local": t_frame, "q_capture": q_capture, "T_world_blade": T_world_blade,
+                          "T_camera_blade": np.linalg.inv(frame["T_world_optical"]) @ T_world_blade})
+            return state, frame
+
+        home_blade_z = None
+        if T_control_blade is not None:
+            try:
+                home_blade_z = float((control_pose(home) @ T_control_blade)[2, 3])
+            except Exception:  # noqa: BLE001 - safety stop disabled when FK is unavailable
+                home_blade_z = None
+        if external:
+            detector = RgbdBallDetector(geometry.K, geometry.shape, bundle.observation["blade_radius_m"],
+                                        bundle.observation["ball_radius_m"], deploy.hsv_lo, deploy.hsv_hi)
+            state0, frame0 = observe()
+            detector.set_pose(frame0["T_camera_blade"], frame0["T_world_optical"])
+            first = detector.detect(frame0["rgb"], frame0["depth"])
+            angle = detector.view_angle_deg()
+            summary.update({"view_angle_deg": angle, "camera_pose_world": frame0["T_world_optical"].tolist(),
+                            "frame_clock_offset_s": clock_offset,
+                            "frame_capture_s": frame0["capture_s"]})
+            if angle > deploy.max_view_angle_deg:
+                cv2.imwrite(str(directory / f"{prefix}_start_overlay.png"),
+                            detector.overlay(frame0["rgb"], first))
+                raise RuntimeError(f"blade is edge-on to {deploy.camera} (view angle {angle:.1f} deg > "
+                                   f"{deploy.max_view_angle_deg:.1f} deg): the ball cannot be located; "
+                                   "check the camera placement or T_tcp_blade")
+            cv2.imwrite(str(directory / f"{prefix}_start_overlay.png"),
+                        detector.overlay(frame0["rgb"], first))
+            q_now = np.asarray(state0["q"], float)
+        else:
+            rgb, frame_t, K = wrist_frame(client, deploy.camera, geometry)
+            detector = WristBallDetector(K if K is not None else geometry.K, geometry.T_camera_blade,
+                                         rgb.shape[:2], bundle.observation["blade_radius_m"],
+                                         bundle.observation["ball_radius_m"], deploy.hsv_lo, deploy.hsv_hi)
+            first = detector.detect(rgb)
+            cv2.imwrite(str(directory / "wrist_start_overlay.png"), detector.overlay(rgb, first))
+            q_now = np.asarray(client.read()["q"], float)
         home_move = float(np.max(np.abs(home - q_now)))
         summary.update({"status": status, "q_start_rad": q_now.tolist(), "first_detection": first,
                         "home_minus_now_rad": (home - q_now).tolist(), "home_move_rad": home_move,
@@ -530,13 +720,26 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
                 raise RuntimeError(f"move to HOME did not complete: {receipt.get('outcome')} {receipt.get('reason')}")
             sleep(0.3)
             deadline = clock() + 10.0
-            home_rgb = wrist_frame(client, deploy.camera, geometry)[0]
-            while True:  # a hand (and its shadow) over the face would read as a moved paddle: wait
-                hand = skin_pixels(home_rgb, deploy.hsv_lo, deploy.hsv_hi)
-                if hand < HAND_CLEAR_PX or clock() > deadline:
-                    break
-                sleep(0.1)
+            if external:
+                home_frame = observe()[1]
+                detector.set_pose(home_frame["T_camera_blade"], home_frame["T_world_optical"])
+                while True:  # a hand over the blade would read as a moved paddle: wait
+                    hand = detector.hand_pixels(home_frame["rgb"])
+                    if hand < HAND_CLEAR_PX or clock() > deadline:
+                        break
+                    sleep(0.1)
+                    home_frame = observe()[1]
+                    detector.set_pose(home_frame["T_camera_blade"], home_frame["T_world_optical"])
+                home_rgb = home_frame["rgb"]
+                summary["home_camera_pose_world"] = home_frame["T_world_optical"].tolist()
+            else:
                 home_rgb = wrist_frame(client, deploy.camera, geometry)[0]
+                while True:  # a hand (and its shadow) over the face would read as a moved paddle: wait
+                    hand = skin_pixels(home_rgb, deploy.hsv_lo, deploy.hsv_hi)
+                    if hand < HAND_CLEAR_PX or clock() > deadline:
+                        break
+                    sleep(0.1)
+                    home_rgb = wrist_frame(client, deploy.camera, geometry)[0]
             threshold = mount_check_threshold(deploy, geometry)
             if threshold is not None:
                 face, min_iou = threshold
@@ -546,23 +749,18 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
                 print(f"paddle face vs calibration: IoU {iou:.2f} (min {min_iou:.2f}"
                       f"{', hand still in view' if hand >= HAND_CLEAR_PX else ''})", flush=True)
                 if iou < min_iou:
-                    cv2.imwrite(str(directory / "wrist_home_overlay.png"), detector.overlay(home_rgb))
+                    cv2.imwrite(str(directory / f"{prefix}_home_overlay.png"), detector.overlay(home_rgb))
                     raise RuntimeError(f"the paddle has moved in the gripper since calibration (IoU {iou:.2f}): "
                                        "fix it and recalibrate, or lower mount_check.min_iou")
             coverage = detector.face_coverage(home_rgb, threshold[0] if threshold is not None else "anything")
             summary["face_coverage"] = coverage
-            cv2.imwrite(str(directory / "wrist_home_overlay.png"), detector.overlay(home_rgb))
+            cv2.imwrite(str(directory / f"{prefix}_home_overlay.png"), detector.overlay(home_rgb))
             if coverage < MIN_FACE_COVERAGE:
-                print(f"WARNING: dark face covers only {coverage:.2f} of the trained blade disc; check that the "
-                      "paddle edge lies on the green ring in wrist_home_overlay.png", flush=True)
+                print(f"WARNING: face colour covers only {coverage:.2f} of the blade disc; check that the "
+                      f"paddle edge lies on the green ring in {prefix}_home_overlay.png", flush=True)
             print("at HOME; waiting for the ball on the blade", flush=True)
         else:
             summary["gripper_width_m"] = client.read()["gripper_width"]
-
-        def observe():
-            state = client.read()
-            frame_rgb, t_frame, _ = wrist_frame(client, deploy.camera, geometry)
-            return state, frame_rgb, t_frame
 
         started = None
         try:
@@ -603,7 +801,8 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
                     sleep(delay)
                 tick += 1
                 began = time.perf_counter()
-                state, rgb, frame_t = observe()
+                state, frame = observe()
+                rgb, frame_t = frame["rgb"], frame["t_local"]
                 observed = time.perf_counter()
                 if state.get("protective_stop") or state.get("fault"):
                     summary["stop_reason"] = "station_fault"
@@ -613,7 +812,25 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
                         and abs(width_now - grip_width) > deploy.gripper.max_drift_m):
                     summary["stop_reason"] = f"gripper_width_changed {width_now:.4f}"
                     break
-                detection = detector.detect(rgb)
+                if deploy.max_joint_offset_rad is not None:
+                    offset = float(np.max(np.abs(np.asarray(state["q"], float) - home)))
+                    if offset > deploy.max_joint_offset_rad:
+                        summary["stop_reason"] = f"joint_offset {offset:.3f} rad from HOME"
+                        break
+                if (deploy.max_blade_lift_m is not None and home_blade_z is not None
+                        and state.get("T_world_control") is not None):
+                    blade_lift = float((np.asarray(state["T_world_control"], float) @ T_control_blade)[2, 3]
+                                       - home_blade_z)
+                    if blade_lift > deploy.max_blade_lift_m:
+                        summary["stop_reason"] = f"blade_lift {blade_lift:.3f} m above HOME"
+                        break
+                if external:
+                    detector.set_pose(frame["T_camera_blade"], frame["T_world_optical"])
+                    detection = detector.detect(rgb, frame["depth"])
+                    detection["q_capture_rad"] = frame["q_capture"].tolist()
+                    detection["capture_lag_s"] = observed - frame["t_local"]
+                else:
+                    detection = detector.detect(rgb)
                 if estimating:
                     now = clock()
                     age = now - frame_t
@@ -627,7 +844,7 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
                 record.update({"t_s": clock() - (engaged or started), "image_age_s": clock() - frame_t,
                                "gripper_width_m": width_now})
                 if saved < 6 and tick % 30 == 1:
-                    cv2.imwrite(str(directory / f"wrist_{tick:04d}.png"), detector.overlay(rgb, detection))
+                    cv2.imwrite(str(directory / f"{prefix}_{tick:04d}.png"), detector.overlay(rgb, detection))
                     saved += 1
                 if engaged is None:
                     seen_run = seen_run + 1 if detection["status"] == "seen" else 0
