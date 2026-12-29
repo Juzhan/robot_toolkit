@@ -198,9 +198,10 @@ def _check(args) -> int:
     print("mount check: " + (f"face={threshold[0]} min_iou={threshold[1]:.2f}" if threshold else "disabled"))
     detector = WristBallDetector(geometry.K, geometry.T_camera_blade, geometry.shape,
                                  bundle.observation["blade_radius_m"], bundle.observation["ball_radius_m"],
-                                 deploy.hsv_lo, deploy.hsv_hi)
+                                 deploy.hsv_lo, deploy.hsv_hi, flight_max_m=deploy.flight_max_m)
     print(f"detector: focal={detector.focal:.1f} px  image {geometry.shape[1]}x{geometry.shape[0]}  "
-          f"blade_radius={detector.blade_radius} m  ball_radius={detector.ball_radius} m")
+          f"blade_radius={detector.blade_radius} m  ball_radius={detector.ball_radius} m  "
+          f"flight_max={detector.flight_max_m} m")
     status = 1 if refused else 0
     if args.image:
         import cv2
@@ -213,7 +214,7 @@ def _check(args) -> int:
         if rgb.shape[:2] != geometry.shape:
             detector = WristBallDetector(geometry.K, geometry.T_camera_blade, rgb.shape[:2],
                                          bundle.observation["blade_radius_m"], bundle.observation["ball_radius_m"],
-                                         deploy.hsv_lo, deploy.hsv_hi)
+                                         deploy.hsv_lo, deploy.hsv_hi, flight_max_m=deploy.flight_max_m)
         detection = detector.detect(rgb)
         print("detection: " + json.dumps(detection))
         print(f"occluders: {detector.occluders(rgb)} px  face_coverage: {detector.face_coverage(rgb):.3f}")

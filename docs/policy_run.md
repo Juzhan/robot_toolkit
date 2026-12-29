@@ -98,7 +98,10 @@ exporting (on a machine with the training workspace).
 
 The robot side (`policy/estimator.py`, `EkfJointDeltaController`) builds the estimator with the
 bundle package's own `ball_estimator_from_scene` (one row, torch CPU float32): the same
-`BallEstimatorConfig` as training's `EstimatorRuntime` (`noise` sets R; no measurement generator). Per tick:
+`BallEstimatorConfig` as training's `EstimatorRuntime` (`noise` sets R; no measurement generator).
+`process: "hybrid"` (flight, impact and rolling on the moving modelled blade) is accepted together with
+`measurement_height: "free"` and `measurement_source: "observation_noise"` (the juggling project
+`my_scene_real_so101_juggle_nb`); export refuses other non-contact combinations. Per tick:
 
 - contact plane = modelled blade pose `T_world_control @ tcp_camera @ T_camera_blade` (station encoders
   and the deploy mount; the station world frame must have +z up, the EKF's gravity is world -z);
@@ -170,6 +173,26 @@ first tick after reset.
 the manifest carries no tool-space offset/velocity scales, and the controller computes the target
 block from the same carried joint target (`self.target`) and the joint blocks from the same
 FD+EMA `qd` as `tcjqfd`. Bundles without `observation.layout` keep the tool-space layout above.
+
+`my_scene_real_so101_juggle_nb` (juggle_nb) sets `observation.layout: "joint_only_ball3d"` on
+`tool_space_ekf_v1` (26 inputs): `ekf_on_blade[u,w]/blade_radius` and `(h - ball_radius)/height_scale`
+(3), `ekf_velocity_blade[u,w]/velocity_scale` and `h/vertical_velocity_scale` (3),
+`joint_target_offset/joint_scale (6)`, `leaky_integral (2)`, `joint_offset/joint_scale (6)` and
+`qd*joint_velocity_scale (6)`. Export reads `HORIZONTAL_VELOCITY_SCALE`, `VERTICAL_VELOCITY_SCALE` and
+`HEIGHT_SCALE` from the snapshot `policy.py` (manifest `observation.velocity_scale`,
+`vertical_velocity_scale`, `height_scale_m`) and validates the same carried-target `TargetIntegrator`,
+FD+EMA velocity and exact feature statements; `ACTION_STEP` is 0.06 rad/decision (30 Hz, HOME +/-0.35).
+The bundle carries the shared hybrid EKF (`process: "hybrid"`, `measurement_height: "free"`,
+`measurement_source: "observation_noise"`), copied hash-verified exactly like the contact estimator.
+The juggle deploy config is `configs/policy/piper_juggle_nb_side.json`: the side-camera geometry of
+`piper_pingpong_side.json`, `target_lpf_s: 0.12` (training target low-pass 0.10-0.14 s), `flight_max_m`
+0.45 m, `arm_frames: 1` with `engage_max_speed_m_s: null` (engage on first sight, the ball starts in
+flight), `short_dropout_ticks: null` (no HOME levelling during flight; the hybrid EKF predicts through
+short gaps), `max_lost_s: 1.5` for bounces and `max_blade_lift_m: 0.15` for the +/-10 cm stroke.
+`tests/test_policy_juggle.py` checks the 26 features and decoded targets against the project's own
+`features()`/`TargetIntegrator`/`decode_action` over 380 decisions with two resets, and the runner's
+bundled hybrid EKF against `shared/estimation` directly on synthetic bouncing measurements with a
+glitch and a 3-tick gap.
 
 `pose_offset` is FK of the measured joints relative to HOME in HOME blade axes; `twist` is
 `J(q) qd` at the blade expressed in HOME axes; the target feature reconstructs the command target
@@ -298,7 +321,8 @@ PYTHONPATH=/home/jz/ws /home/jz/ws/RealSense-Stereo-Trial/.venv-linux/bin/python
 
 ## Deploy config
 
-`configs/policy/piper_pingpong.json` and `configs/policy/ur5e_pingpong.json`. Relative paths resolve
+`configs/policy/piper_pingpong.json` and `configs/policy/ur5e_pingpong.json` (the juggle policy uses
+`configs/policy/piper_juggle_nb_side.json`). Relative paths resolve
 against the robot_toolkit repo root; absolute paths are allowed.
 
 | field | meaning |
@@ -309,6 +333,7 @@ against the robot_toolkit repo root; absolute paths are allowed.
 | `T_tcp_blade` | control site -> blade. Wrist: `T_camera_blade = inv(tcp_camera) @ T_tcp_blade` (alternative to `mount`). External: mandatory (blade pose = FK(q) @ T_tcp_blade) |
 | `camera_extrinsics_adjust` | external only: 4x4 applied on the left of the calibration's `base_camera` (moves a stale calibration frame onto the station's robot base frame) |
 | `ball` | `hsv_lo`, `hsv_hi` for the orange blob |
+| `flight_max_m` | detector search height above the blade face: the ROI is projected to this height and detections above it are rejected (default 0.15 m; `piper_juggle_nb_side.json` uses 0.45 m for the 10-40 cm drop) |
 | `gripper` | `mode`: `hold` (clamp with `force`, `width_range`, `held_max_width`, optional `reclamp`), `watch` (record width and stop on drift > `max_drift`), `none` |
 | `mount_check` | object (optional `face` `red`/`dark`, `min_iou`; default `mount_iou_ref - 0.1` else 0.8) or `null` to disable; the red face is segmented by redness, so it survives overexposed and dim wrist images |
 | `servo` | `rate_hz`, `max_speed_rad_s`, `hold_timeout_s` |
@@ -317,7 +342,8 @@ against the robot_toolkit repo root; absolute paths are allowed.
 | `home_speed_rad_s` | requested max joint speed of returns to HOME after a ball loss (the runner caps returns at 1.0 rad/s and plans them at 2 rad/s²) |
 | `contact_min_threshold_nm` | opt-in per-joint minimum contact thresholds (N·m) for the live servo session; the station clamps them to its `agent.contact_options.policy_max_threshold_nm` and restores its default thresholds when the session ends. `null`/absent keeps the station defaults. Enabled in `piper_pingpong.json` as `[2.5, 4.5, 3.5, 2.0, 1.2, 1.2]` (station max `[3.5, 6, 5, 2.5, 1.5, 1.5]`); `--contact-min-nm` overrides the deploy value |
 | `arm_frames` | standby: consecutive seen frames before control |
-| `max_lost_s`, `short_dropout_ticks` | ball-loss handling: hold `short_dropout_ticks`, level at HOME, end the episode after `max_lost_s` |
+| `engage_max_speed_m_s`, `engage_calm_frames` | standby engage gate: the ball must rest on the face with the filtered in-plane speed at most `engage_max_speed_m_s` for `engage_calm_frames` seen frames; `null` disables the gate (juggle config: `arm_frames: 1`, `engage_max_speed_m_s: null` engages on first sight) |
+| `max_lost_s`, `short_dropout_ticks` | ball-loss handling: hold `short_dropout_ticks`, level at HOME, end the episode after `max_lost_s`; `short_dropout_ticks: null` never levels at HOME during a dropout (the EKF predicts through short gaps, as for juggling) |
 | `limit_spare_rad`, `max_refused` | targets stay `limit_spare_rad` inside the station margin; consecutive refused targets stop the run |
 | `max_view_angle_deg` | refuse to start when the blade is more edge-on than this (default 80; the working Piper mount is ~74; wrist checked before connecting, external checked on the first frame and at every capture) |
 | `max_blade_lift_m` | safety stop: blade centre height above its HOME height (from `T_world_control @ T_tcp_blade`) beyond this ends the run (`stop_reason: blade_lift ...`); off when null |
@@ -358,7 +384,7 @@ rtk policy run --bundle bundles/piper_float500 --deploy piper_pingpong \
 - Targets are clipped to `HOME +/- max_offset_rad` (from the derived spec, as in training) and inside
   the station limits minus `limit_spare_rad`. A refused servo target keeps the previous one; after
   `max_refused` in a row the run stops.
-- Ball loss: after `short_dropout_ticks` the paddle levels at HOME; after `max_lost_s` the
+- Ball loss: after `short_dropout_ticks` (when not null) the paddle levels at HOME; after `max_lost_s` the
   non-standby run stops, and with `--standby` the arm returns home and waits. Returns are planned:
   at most 1.0 rad/s (even if `home_speed_rad_s` asks for more) and 2 rad/s², starting from rest,
   so the dynamic-torque contact stop is not tripped by the return itself.
@@ -413,7 +439,7 @@ Nothing in perception or the deploy runner is tied to the wrist camera or to one
   3. interpolates the joint history at the capture time -> `q_capture`, gets `FK(q_capture)` (`station.control_pose`)
      and places the blade `T_world_blade = FK(q_capture) @ T_tcp_blade`, with the camera at
      `T_world_optical = adjust @ base_camera` (`T_world_optical` from the frame when the station sends it);
-  4. detects the orange ball in that frame: the ROI is the projected blade disc plus flight height, the 3-D centre
+  4. detects the orange ball in that frame: the ROI is the projected blade disc plus `flight_max_m` (default 0.15 m), the 3-D centre
      is the blob-centre depth along its ray plus one ball radius, expressed in the blade frame at the capture time
      (`detector.set_pose(inv(T_world_optical) @ T_world_blade)`), and also reported in the station world (`world_m`);
   5. feeds the same `EkfJointDeltaController` with the measurement timestamped at capture

@@ -28,7 +28,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .ball import (DEFAULT_HSV_HI, DEFAULT_HSV_LO, RgbdBallDetector, WristBallDetector,
+from .ball import (DEFAULT_HSV_HI, DEFAULT_HSV_LO, FLIGHT_MAX_M, RgbdBallDetector, WristBallDetector,
                    skin_pixels, view_angle_deg)
 from .bundle import (FORMAT_TOOL_DELTA, FORMAT_TOOL_JOINT, PolicyBundle, resolve_deploy,
                      resolve_repo_path)
@@ -115,6 +115,8 @@ class DeployConfig:
     home_shift_rad: np.ndarray | None = None
     hsv_lo: tuple = DEFAULT_HSV_LO
     hsv_hi: tuple = DEFAULT_HSV_HI
+    # Detector search height above the blade face (ROI to this height, and the largest accepted ball height).
+    flight_max_m: float = FLIGHT_MAX_M
     gripper: GripperConfig = field(default_factory=GripperConfig)
     mount_check: MountCheckConfig | None = None
     servo: ServoConfig = field(default_factory=ServoConfig)
@@ -135,7 +137,8 @@ class DeployConfig:
     engage_max_speed_m_s: float | None = None
     engage_calm_frames: int = 5
     max_lost_s: float = 0.8
-    short_dropout_ticks: int = 2
+    # None: never level at HOME during a dropout (the estimator predicts through the gap, as in juggling).
+    short_dropout_ticks: int | None = 2
     limit_spare_rad: float = 0.02
     max_refused: int = 3
     output_root: Path = Path("outputs/policy_runs")
@@ -166,7 +169,7 @@ class DeployConfig:
                  "limit_spare_rad", "max_refused",
                  "output_root", "max_view_angle_deg", "wait_ball_s", "estimator", "notes",
                  "camera_extrinsics_adjust", "wrist_mount", "ball_rest_height_m",
-                 "max_blade_lift_m", "max_joint_offset_rad"}
+                 "max_blade_lift_m", "max_joint_offset_rad", "flight_max_m"}
         extra = sorted(set(data) - known)
         if extra:
             raise DeployError(f"deploy config: unknown keys {extra}")
@@ -251,8 +254,11 @@ class DeployConfig:
         if isinstance(arm_frames, bool) or not isinstance(arm_frames, int) or arm_frames < 1:
             raise DeployError(f"deploy.arm_frames must be a positive integer, got {arm_frames!r}")
         drop = data.get("short_dropout_ticks", 2)
-        if isinstance(drop, bool) or not isinstance(drop, int) or drop < 0:
-            raise DeployError(f"deploy.short_dropout_ticks must be a non-negative integer, got {drop!r}")
+        if drop is not None and (isinstance(drop, bool) or not isinstance(drop, int) or drop < 0):
+            raise DeployError(f"deploy.short_dropout_ticks must be a non-negative integer or null, got {drop!r}")
+        flight_max_m = _number(data, "flight_max_m", "deploy", FLIGHT_MAX_M)
+        if flight_max_m <= 0:
+            raise DeployError(f"deploy.flight_max_m must be > 0, got {flight_max_m}")
         max_refused = data.get("max_refused", 3)
         if isinstance(max_refused, bool) or not isinstance(max_refused, int) or max_refused < 1:
             raise DeployError(f"deploy.max_refused must be a positive integer, got {max_refused!r}")
@@ -290,6 +296,7 @@ class DeployConfig:
             home_shift_rad=home_shift,
             hsv_lo=hsv_lo,
             hsv_hi=hsv_hi,
+            flight_max_m=flight_max_m,
             gripper=gripper,
             mount_check=mount_check,
             servo=servo,
@@ -892,6 +899,7 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
         "mount_sha256": _sha256_file(deploy.mount) if deploy.mount else None,
         "home_rad": home.tolist(),
         "home_shift_rad": geometry.home_shift.tolist(),
+        "flight_max_m": deploy.flight_max_m,
         "format": bundle.format,
         "robot_toolkit_version": toolkit_version,
         "station_url": station_url,
@@ -910,6 +918,7 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
                "max_offset_rad": (None if bundle.action.get("max_offset_rad") is None
                                   else float(bundle.action["max_offset_rad"])),
                "camera": deploy.camera, "camera_kind": geometry.camera_kind,
+               "flight_max_m": deploy.flight_max_m,
                "T_camera_blade": geometry.T_camera_blade.tolist(), "view_angle_deg": angle,
                "home_shift_rad": geometry.home_shift.tolist(), "home_rad": home.tolist(),
                "target_lpf_s": target_lpf_s, "action_contract": bundle.action_contract,
@@ -1016,7 +1025,8 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
                 home_blade_z = None
         if external:
             detector = RgbdBallDetector(geometry.K, geometry.shape, bundle.observation["blade_radius_m"],
-                                        bundle.observation["ball_radius_m"], deploy.hsv_lo, deploy.hsv_hi)
+                                        bundle.observation["ball_radius_m"], deploy.hsv_lo, deploy.hsv_hi,
+                                        flight_max_m=deploy.flight_max_m)
             if geometry.T_wrist_camera_blade is not None and geometry.ball_rest_height_m is not None:
                 detector.set_wrist_measurement(geometry.T_wrist_camera_blade, geometry.ball_rest_height_m)
             state0, frame0 = observe()
@@ -1040,6 +1050,7 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
             detector = WristBallDetector(K if K is not None else geometry.K, geometry.T_camera_blade,
                                          rgb.shape[:2], bundle.observation["blade_radius_m"],
                                          bundle.observation["ball_radius_m"], deploy.hsv_lo, deploy.hsv_hi,
+                                         flight_max_m=deploy.flight_max_m,
                                          rest_height_m=deploy.ball_rest_height_m)
             first = detector.detect(rgb)
             cv2.imwrite(str(directory / "wrist_start_overlay.png"), detector.overlay(rgb, first))
@@ -1308,8 +1319,8 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
                             engaged, lost, lost_since, lpf_state, seen_run, calm_run = None, 0, None, None, 0, 0
                             continue
                         # A bounce or a glitch hides the ball for a few frames: after a short dropout
-                        # level the paddle at home until the ball is seen again.
-                        if lost > deploy.short_dropout_ticks:
+                        # level the paddle at home until the ball is seen again (off when null: juggling).
+                        if deploy.short_dropout_ticks is not None and lost > deploy.short_dropout_ticks:
                             client.servo_target(joints=ramp.toward(home, record["q"]))
                             record["sent_home"] = True
                             lpf_state = None
@@ -1357,8 +1368,8 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
                 record["tick_ms"] = (time.perf_counter() - began) * 1000
                 records.append(record)
                 if tick % 33 == 1:
-                    u, w, _ = (record["ekf"] if "ekf" in record else record["ball"])["on_blade_m"]
-                    print(f"{record['t_s']:5.2f}s ball u={u:+.3f} w={w:+.3f} "
+                    u, w, h = (record["ekf"] if "ekf" in record else record["ball"])["on_blade_m"]
+                    print(f"{record['t_s']:5.2f}s ball u={u:+.3f} w={w:+.3f} h={h:+.3f} "
                           f"offset={np.round(target - home, 3).tolist()}", flush=True)
         except KeyboardInterrupt as stop:
             summary["stop_reason"] = f"interrupted ({stop})"

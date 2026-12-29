@@ -1,0 +1,117 @@
+{
+  "station_url": "http://127.0.0.1:8770",
+  "camera": "side_camera",
+  "calibration": "configs/calibration/piper_x_wrist_d435.json",
+  "ball": {
+    "hsv_lo": [
+      10,
+      150,
+      110
+    ],
+    "hsv_hi": [
+      32,
+      255,
+      255
+    ]
+  },
+  "gripper": {
+    "mode": "hold",
+    "force": 3.0,
+    "width_range": [
+      0.015,
+      0.065
+    ],
+    "held_max_width": 0.0345,
+    "max_drift": 0.003
+  },
+  "mount_check": {
+    "face": "red",
+    "min_iou": 0.65
+  },
+  "servo": {
+    "rate_hz": 100,
+    "max_speed_rad_s": 3.0,
+    "hold_timeout_s": 0.15,
+    "contact_stop": false
+  },
+  "target_lpf_s": 0.12,
+  "max_home_move_rad": 1.3,
+  "home_speed_rad_s": 0.8,
+  "arm_frames": 1,
+  "max_lost_s": 1.5,
+  "short_dropout_ticks": null,
+  "limit_spare_rad": 0.02,
+  "max_refused": 3,
+  "max_view_angle_deg": 85,
+  "output_root": "outputs/policy_runs",
+  "T_tcp_blade": [
+    [
+      0.0053889696,
+      -0.9993915688,
+      -0.0344594128,
+      -0.003231
+    ],
+    [
+      0.0509490134,
+      0.0346895609,
+      -0.9980986086,
+      0.002792
+    ],
+    [
+      0.9986867162,
+      0.00362305,
+      0.0511049554,
+      0.115717
+    ],
+    [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "home_shift_rad": [
+    0.0,
+    0.0,
+    0.0,
+    -0.07672952530128682,
+    -0.0010597045641779906,
+    0.0948768163375797
+  ],
+  "estimator": {
+    "max_blind_s": 0.1,
+    "max_image_age_s": 0.5,
+    "fallback_image_age_s": 0.0667
+  },
+  "notes": "Fixed eye-to-hand side_camera (RealSense D435, metric depth) for the Piper juggle_nb policy (26-feature joint_only_ball3d layout: EKF ball (u, w, h) + blade-frame velocity (u, w, h), carried joint target, leaky integral, joint offset, FD+EMA joint velocity; hybrid flight/impact/contact EKF with free measurement height). Same T_tcp_blade / home_shift_rad / camera_extrinsics_adjust as piper_pingpong_side.json (the side base_camera is re-calibrated directly and must restart with that calibration, then camera_extrinsics_adjust -> identity). target_lpf_s 0.12 matches the training target low-pass randomization 0.10-0.14 s; contact_stop false for the fast strokes. Juggle behaviour: arm_frames 1 and engage_max_speed_m_s null engage on first sight without a resting/calm gate (the ball starts in flight); flight_max_m 0.45 covers the 10-40 cm drop and the ~0.2 m bounce apex; short_dropout_ticks null keeps the paddle on the policy target through short detector gaps (the hybrid EKF predicts through them) instead of levelling at HOME; max_lost_s 1.5 tolerates a bounce; max_blade_lift_m 0.15 allows the +/- 10 cm juggling stroke above HOME.",
+  "camera_extrinsics_adjust": [
+    [
+      0.99999845,
+      -0.00164682,
+      -0.00028286,
+      -0.00540977
+    ],
+    [
+      0.00164985,
+      0.99993453,
+      0.01135736,
+      -0.00353985
+    ],
+    [
+      0.00026465,
+      -0.01135792,
+      0.99993563,
+      9.113e-05
+    ],
+    [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "engage_max_speed_m_s": null,
+  "engage_calm_frames": 1,
+  "max_blade_lift_m": 0.15,
+  "flight_max_m": 0.45
+}

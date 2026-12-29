@@ -57,6 +57,10 @@ OBSERVATION_KEYS_TOOL_JOINT_ONLY = ("blade_radius_m", "ball_radius_m", "velocity
                                     "joint_velocity_scale", "joint_velocity_smoothing", "action_history",
                                     "integral_tau_s", "estimate_history", "layout", "joint_features",
                                     "target_source", "joint_velocity_source", "joint_history")
+# Opt-in ``layout: "joint_only_ball3d"`` (juggle_nb): joint_only plus the full 3-D EKF ball position (u, w, h)
+# and blade-frame velocity (u, w, h) with separate height/vertical-velocity scales.
+OBSERVATION_KEYS_TOOL_JOINT_ONLY_BALL3D = OBSERVATION_KEYS_TOOL_JOINT_ONLY + ("height_scale_m",
+                                                                              "vertical_velocity_scale")
 ACTION_KEYS = ("step_rad", "ema", "max_offset_rad")
 ACTION_KEYS_TOOL_DELTA = ("step", "bounds", "ema")
 # Opt-in absolute EMA action (reBot EmaJointTargets style): raw [-1, 1] -> HOME + window * clip(raw) clamped to the
@@ -128,13 +132,18 @@ def has_joint_features(manifest: dict) -> bool:
 
 
 def observation_layout_name(manifest: dict) -> str:
-    """The tool-space feature layout: 'tool_space' (default) or 'joint_only' (no blade-space blocks)."""
+    """The tool-space feature layout: 'tool_space' (default), 'joint_only' or 'joint_only_ball3d'."""
     return str(manifest.get("observation", {}).get("layout", "tool_space"))
 
 
 def uses_joint_only_layout(manifest: dict) -> bool:
     """True for the opt-in joint-only layout: ball, carried joint target, integral and joint offset/velocity."""
     return observation_layout_name(manifest) == "joint_only"
+
+
+def uses_ball3d_layout(manifest: dict) -> bool:
+    """True for the opt-in 26-feature joint-only + 3-D ball layout (juggle_nb)."""
+    return observation_layout_name(manifest) == "joint_only_ball3d"
 
 
 def target_source(manifest: dict) -> str:
@@ -157,6 +166,8 @@ def observation_dim(manifest: dict) -> int:
     """Length of the observation vector implied by ``format``, ``joint_count`` and ``observation``."""
     if is_tool_space(manifest):
         n = int(manifest.get("joint_count", 6))
+        if uses_ball3d_layout(manifest):
+            return 8 + 3 * n
         if uses_joint_only_layout(manifest):
             return 6 + 2 * n if target_source(manifest) == "none" else 6 + 3 * n
         if has_joint_features(manifest):
@@ -175,6 +186,12 @@ def observation_layout(manifest: dict) -> list[tuple[str, int]]:
     """Ordered ``(name, size)`` blocks of the observation vector."""
     if is_tool_space(manifest):
         n = int(manifest.get("joint_count", 6))
+        if uses_ball3d_layout(manifest):
+            return [("ekf_on_blade[uw]/blade_radius", 2), ("ekf_on_blade[h-r]/height_scale", 1),
+                    ("ekf_velocity_blade[uw]/velocity_scale", 2),
+                    ("ekf_velocity_blade[h]/vertical_velocity_scale", 1),
+                    ("joint_target_offset/joint_scale", n), ("leaky_integral", 2),
+                    ("joint_offset/joint_scale", n), ("qd*joint_velocity_scale", n)]
         if uses_joint_only_layout(manifest):
             if target_source(manifest) == "none":
                 return [("ekf_on_blade[uw]/blade_radius", 2), ("ekf_velocity_blade[uw]/velocity_scale", 2),
@@ -359,12 +376,18 @@ def validate_manifest(manifest, *, require_network: bool = True, require_source:
     obs = _require_mapping(manifest["observation"], "manifest.observation")
     if tool:
         layout = obs.get("layout", "tool_space")
-        if layout not in ("tool_space", "joint_only"):
-            raise ManifestError(f"manifest.observation.layout must be 'tool_space' or 'joint_only', got {layout!r}")
+        if layout not in ("tool_space", "joint_only", "joint_only_ball3d"):
+            raise ManifestError("manifest.observation.layout must be 'tool_space', 'joint_only' or "
+                                f"'joint_only_ball3d', got {layout!r}")
         joint_only = layout == "joint_only"
-        if joint_only and delta:
-            raise ManifestError("manifest.observation.layout 'joint_only' is only supported for tool_space_ekf_v1")
-        if joint_only:
+        ball3d = layout == "joint_only_ball3d"
+        if (joint_only or ball3d) and delta:
+            raise ManifestError(f"manifest.observation.layout {layout!r} is only supported for tool_space_ekf_v1")
+        if ball3d:
+            _require_keys(obs, OBSERVATION_KEYS_TOOL_JOINT_ONLY_BALL3D, "manifest.observation")
+            positive = ["blade_radius_m", "ball_radius_m", "velocity_scale", "vertical_velocity_scale",
+                        "height_scale_m", "joint_scale", "joint_velocity_scale"]
+        elif joint_only:
             _require_keys(obs, OBSERVATION_KEYS_TOOL_JOINT_ONLY, "manifest.observation")
             positive = ["blade_radius_m", "ball_radius_m", "velocity_scale", "joint_scale", "joint_velocity_scale"]
         else:
@@ -391,6 +414,11 @@ def validate_manifest(manifest, *, require_network: bool = True, require_source:
                 raise ManifestError("manifest.observation.layout 'joint_only' requires joint_features true")
             if source not in ("state", "none"):
                 raise ManifestError("manifest.observation.layout 'joint_only' requires target_source 'state' or 'none'")
+        if ball3d:
+            if not joint_features:
+                raise ManifestError("manifest.observation.layout 'joint_only_ball3d' requires joint_features true")
+            if source != "state":
+                raise ManifestError("manifest.observation.layout 'joint_only_ball3d' requires target_source 'state'")
         if joint_features:
             if delta:
                 raise ManifestError("manifest.observation.joint_features is only supported for tool_space_ekf_v1")
@@ -407,8 +435,8 @@ def validate_manifest(manifest, *, require_network: bool = True, require_source:
         if velocity_source not in ("default", "finite_difference"):
             raise ManifestError("manifest.observation.joint_velocity_source must be 'default' or "
                                 f"'finite_difference', got {velocity_source!r}")
-        if joint_only and velocity_source != "finite_difference":
-            raise ManifestError("manifest.observation.layout 'joint_only' requires joint_velocity_source "
+        if (joint_only or ball3d) and velocity_source != "finite_difference":
+            raise ManifestError(f"manifest.observation.layout {layout!r} requires joint_velocity_source "
                                 "'finite_difference'")
         if velocity_source == "finite_difference":
             if delta or not joint_features:

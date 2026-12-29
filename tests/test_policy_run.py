@@ -656,6 +656,7 @@ def test_deploy_home_shift_with_tcp_blade(tmp_path):
     deploy = DeployConfig.from_dict({"calibration": str(calibration), "T_tcp_blade": T.tolist(),
                                      "home_shift_rad": shift})
     assert np.allclose(load_geometry(deploy, 6).home_shift, shift)
+    assert deploy.flight_max_m == 0.15 and deploy.short_dropout_ticks == 2
     mount = tmp_path / "mount.json"
     mount.write_text(json.dumps({"T_camera_blade": T.tolist()}))
     with pytest.raises(DeployError, match="home_shift_rad"):
@@ -769,6 +770,29 @@ def test_rgbd_detector_geometry_and_world_point():
     assert detector.overlay(rgb, result).shape == rgb.shape
     blank_rgb = np.zeros_like(rgb)
     assert detector.detect(blank_rgb, depth)["status"] == "not_seen"
+    # The default flight range (0.15 m) rejects a high ball; an explicit flight_max_m widens the ROI to it.
+    high_optical = np.eye(4)
+    high_optical[:3, 3] = [0.28, -0.05, 0.88]
+    view = np.array([0.0, 0.0, 0.30]) - high_optical[:3, 3]
+    z_axis = view / np.linalg.norm(view)
+    x_axis = np.cross([0.0, 1.0, 0.0], z_axis)
+    x_axis /= np.linalg.norm(x_axis)
+    high_optical[:3, :3] = np.stack([x_axis, np.cross(z_axis, x_axis), z_axis], axis=1)
+    high_camera_blade = np.linalg.inv(high_optical) @ T_world_blade
+    high_ball = np.array([0.0, -0.005, 0.30])
+    high_rgb, high_depth = _render_external(K, high_optical, T_world_blade, high_ball)
+    default = RgbdBallDetector(K, rgb.shape[:2], 0.075, 0.02)
+    assert default.flight_max_m == 0.15
+    default.set_pose(high_camera_blade, high_optical)
+    assert default.detect(high_rgb, high_depth)["status"] != "seen"
+    wide = RgbdBallDetector(K, rgb.shape[:2], 0.075, 0.02, flight_max_m=0.45)
+    wide.set_pose(high_camera_blade, high_optical)
+    wide_result = wide.detect(high_rgb, high_depth)
+    assert wide_result["status"] == "seen"
+    assert np.linalg.norm(np.asarray(wide_result["on_blade_m"]) - high_ball) < 0.008
+    camera_point = high_camera_blade @ np.r_[high_ball, 1.0]
+    pixel = np.round((K @ camera_point[:3])[:2] / camera_point[2]).astype(int)
+    assert wide.roi[pixel[1], pixel[0]] > 0 and default.roi[pixel[1], pixel[0]] == 0
     # A ball outside the projected blade ROI is not a ball on the blade.
     far = np.array([0.4, 0.3, 0.02])
     rgb_far, depth_far = _render_external(K, T_world_optical, T_world_blade, far)
