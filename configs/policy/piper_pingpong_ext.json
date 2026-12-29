@@ -46,22 +46,22 @@
   "output_root": "outputs/policy_runs",
   "T_tcp_blade": [
     [
-      0.006246,
-      -0.996266,
-      -0.086112,
-      0.005196
+      0.0053889696,
+      -0.9993915688,
+      -0.0344594128,
+      -0.003231
     ],
     [
-      0.075816,
-      0.086338,
-      -0.993377,
-      0.009929
+      0.0509490134,
+      0.0346895609,
+      -0.9980986086,
+      0.002792
     ],
     [
-      0.997102,
-      -0.000324,
-      0.076072,
-      0.130336
+      0.9986867162,
+      0.00362305,
+      0.0511049554,
+      0.115717
     ],
     [
       0.0,
@@ -83,5 +83,5 @@
     "max_image_age_s": 0.6,
     "fallback_image_age_s": 0.0667
   },
-  "notes": "Fixed eye-to-hand external_camera (overhead) for the Piper ping-pong paddle; same T_tcp_blade as piper_pingpong_side.json. Cross-check at HOME: 2D face IoU 0.96, normal within 1.1 deg, view angle ~60 deg. Note: external_camera is listed in piper_agent.json agent.stereo_depth, so station.capture(depth=True) runs the network stereo depth (~250 ms RTT) and its depth scale is non-metric at the paddle (red disc radius fitted 67.5 mm vs 77.9 mm with side_camera's RealSense depth); use this config for shadow/offline checks or expect ~4 Hz frames."
+  "notes": "Fixed eye-to-hand external_camera (overhead) for the Piper ping-pong paddle; same T_tcp_blade as piper_pingpong_side.json. Cross-check at HOME: 2D face IoU 0.96, normal within 1.1 deg, view angle ~60 deg. Note: external_camera is listed in piper_agent.json agent.stereo_depth, so station.capture(depth=True) runs the network stereo depth (~250 ms RTT) and its depth scale is non-metric at the paddle (red disc radius fitted 67.5 mm vs 77.9 mm with side_camera's RealSense depth); use this config for shadow/offline checks or expect ~4 Hz frames. 2026-12-29: T_tcp_blade follows piper_pingpong_side.json (paddle face fitted from side-camera depth over 9 poses)."
 }
