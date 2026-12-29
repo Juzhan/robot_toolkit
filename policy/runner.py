@@ -730,23 +730,33 @@ def _bundle_digest(bundle: PolicyBundle) -> dict:
 
 
 def _column(values, width=None, dtype=np.float32):
-    array = np.asarray([v for v in values if v is not None], dtype=float)
-    if array.size == 0:
+    rows = [np.asarray(v, dtype=float).ravel() for v in values if v is not None]
+    if not rows:
         return np.full((len(values), width or 0), np.nan, dtype=dtype)
-    width = width or array.shape[1]
+    width = width or max(row.size for row in rows)
     out = np.full((len(values), width), np.nan, dtype=dtype)
     for index, value in enumerate(values):
         if value is not None:
-            out[index, : width] = np.asarray(value, dtype=float).ravel()[:width]
+            row = np.asarray(value, dtype=float).ravel()[:width]
+            out[index, : row.size] = row
     return out
 
 
-def _write_records_npz(directory: Path, records: list[dict], obs_dim: int) -> Path:
-    """Dense per-tick arrays (compact float32/float64 NPZ next to the compact jsonl)."""
+def _write_records_npz(directory: Path, records: list[dict], obs_dim: int,
+                       segment_names: list[str] | None = None) -> Path:
+    """Dense per-tick arrays (compact float32/float64 NPZ next to the compact jsonl).
+
+    A sequence run mixes observation layouts (e.g. 24 and 26 features): the features array is then as wide
+    as the largest layout (shorter rows NaN-padded) and ``segment`` holds the segment index.
+    """
     count = len(records)
     scalars = lambda key, default=np.nan: np.asarray(
         [record.get(key, default) if record.get(key, default) is not None else default for record in records],
         dtype=float)
+    feature_width = obs_dim
+    if segment_names is not None:
+        feature_width = max([obs_dim] + [len(record["features"]) for record in records
+                                         if record.get("features")])
     arrays = {
         "tick": np.arange(count, dtype=np.int64),
         "t_s": scalars("t_s"),
@@ -760,7 +770,7 @@ def _write_records_npz(directory: Path, records: list[dict], obs_dim: int) -> Pa
         "blocked": np.asarray([record.get("would_command") is None for record in records], dtype=bool),
         "ball_seen": np.asarray([record.get("ball", {}).get("status") == "seen" for record in records], dtype=bool),
         "clipped": np.asarray([bool(record.get("clipped", False)) for record in records], dtype=bool),
-        "features": _column([record.get("features") for record in records], obs_dim),
+        "features": _column([record.get("features") for record in records], feature_width),
         "raw_action": _column([record.get("raw_action") for record in records], 6),
         "action": _column([record.get("action") for record in records], 6),
         "would_command": _column([record.get("would_command") for record in records], 6),
@@ -780,6 +790,10 @@ def _write_records_npz(directory: Path, records: list[dict], obs_dim: int) -> Pa
         "ekf_age_s": np.asarray([(record.get("ekf") or {}).get("age_s", np.nan) if record.get("ekf")
                                  else np.nan for record in records], dtype=float),
     }
+    if segment_names is not None:
+        arrays["segment"] = np.asarray(
+            [segment_names.index(record["segment"]) if record.get("segment") in segment_names else -1
+             for record in records], dtype=np.int64)
     path = directory / "records.npz"
     np.savez_compressed(path, **arrays)
     return path
@@ -837,6 +851,146 @@ def install_sigterm() -> None:
         pass
 
 
+SWITCH_HOLD_CONFIRM_S = 2.0      # a sequence switch succeeds when the ball is still held this long after it
+SWITCH_DEFAULT_WAIT_S = 1.0      # ball_low: wait at most this long before switching anyway
+SWITCH_DEFAULT_BALL_LOW_M = 0.08
+
+
+@dataclass
+class PlanSegment:
+    """One policy of a run plan: bundle, per-segment deploy settings and (sequence) switch rule."""
+
+    bundle: PolicyBundle
+    deploy: DeployConfig
+    target_lpf_s: float = 0.0
+    smoothing_override: bool = False
+    smoothing_message: str | None = None
+    bundle_digest: dict | None = None
+    name: str | None = None             # None for a single-bundle run
+    seconds: float | None = None        # sequence: duration before the switch attempt
+    switch_when: str | None = None      # sequence: immediate | ball_low
+    max_wait_s: float = SWITCH_DEFAULT_WAIT_S
+    ball_low_threshold_m: float = SWITCH_DEFAULT_BALL_LOW_M
+    overrides: dict = field(default_factory=dict)
+    controller: object = None           # built in the session once station limits are known
+
+
+@dataclass
+class RunPlan:
+    """What one runner session executes: one bundle (``sequence_mode=False``) or alternating segments."""
+
+    segments: list[PlanSegment]
+    deploy: DeployConfig
+    geometry: Geometry
+    home: np.ndarray
+    sequence_mode: bool = False
+    sequence_metadata: dict | None = None
+    repeat: int | None = None
+    decision_dt_s: float = 0.0
+    joint_count: int = 0
+    obs_dim: int = 0
+    flight_max_m: float = 0.0
+    blade_radius_m: float = 0.0
+    ball_radius_m: float = 0.0
+
+
+def seed_joint_velocity(controller, points, *, max_points: int = 30, max_age_s: float = 1.0) -> np.ndarray:
+    """Joint-velocity state of ``controller`` at the end of recent ``(station time, q)`` samples.
+
+    Replays the controller's own finite-difference + EMA recurrence over the recent history so a
+    handover continues the joint velocity the previous controller observed instead of starting at zero.
+    """
+    qd = np.zeros(controller.n)
+    if not points:
+        return qd
+    last_t = float(points[-1][0])
+    window = [item for item in points if last_t - float(item[0]) <= max_age_s][-max_points:]
+    alpha = float(getattr(controller, "qd_alpha", 0.0))
+    for (t0, q0), (t1, q1) in zip(window, window[1:]):
+        dt = float(t1) - float(t0)
+        if dt <= 0.0:
+            continue
+        raw = (np.asarray(q1, float).reshape(-1)[: controller.n]
+               - np.asarray(q0, float).reshape(-1)[: controller.n]) / dt
+        if alpha > 0.0:
+            qd = (1.0 - alpha) * qd + alpha * raw
+        else:
+            qd = raw
+    return qd
+
+
+def handover_controller(controller, last_sent_target, velocity_points) -> None:
+    """Reset ``controller`` for a sequence switch without a joint jump.
+
+    The carried target starts from the last target actually sent (not the measured joints), the action
+    EMA / action history / leaky integral restart at zero (the training reset rule), the joint-velocity
+    FD/EMA state is seeded from the recent joint history, and the EKF restarts and is initialised by the
+    first detection of the new segment (the switch tick).
+    """
+    controller.reset()
+    if last_sent_target is not None:
+        last = np.asarray(last_sent_target, float).reshape(-1)[: controller.n]
+        controller.target = (last - controller.shift).astype(np.float32)
+    if velocity_points:
+        controller.qd = seed_joint_velocity(controller, velocity_points)
+        last_t, last_q = velocity_points[-1]
+        controller.q_prev = (float(last_t), np.asarray(last_q, float).copy())
+
+
+def _ball_low_state(last_record, prev_record, threshold_m: float):
+    """(low-and-descending, info) for a ``switch_when: ball_low`` handover.
+
+    Uses the outgoing controller's EKF height and blade-frame vertical velocity when the record has an
+    EKF, else the measured detection height and the change from the previous record.
+    """
+    if not last_record:
+        return False, None
+    ball = last_record.get("ball") or {}
+    if ball.get("status") != "seen":
+        return False, None
+    ekf = last_record.get("ekf")
+    if ekf and ekf.get("on_blade_m") is not None and ekf.get("velocity_blade_m_s") is not None:
+        height = float(ekf["on_blade_m"][2])
+        vz = float(ekf["velocity_blade_m_s"][2])
+        info = {"source": "ekf", "height_m": height, "vertical_velocity_m_s": vz}
+        return bool(height <= threshold_m and vz < 0.0), info
+    height = float(ball["on_blade_m"][2])
+    descending = False
+    prev_ball = (prev_record or {}).get("ball") or {}
+    if prev_ball.get("status") == "seen":
+        descending = height < float(prev_ball["on_blade_m"][2])
+    info = {"source": "detector", "height_m": height, "vertical_velocity_m_s": None}
+    return bool(height <= threshold_m and descending), info
+
+
+def _sequence_summary(plan: "RunPlan", visits: list[dict], switch_entries: list[dict]) -> dict:
+    """Per-segment hold times and switch statistics of a multi-segment run (JSON-ready)."""
+    meta = plan.sequence_metadata or {}
+    segments_meta = json.loads(json.dumps(meta.get("segments", [])))
+    clean_visits = [{key: value for key, value in item.items() if not key.startswith("_")}
+                    for item in visits]
+    for item in segments_meta:
+        holds = [float(v["held_s"]) for v in clean_visits
+                 if v["segment"] == item["name"] and v.get("held_s") is not None]
+        item["visits"] = len(holds)
+        item["hold_s"] = holds
+        item["hold_total_s"] = float(sum(holds))
+        item["hold_max_s"] = float(max(holds)) if holds else None
+        item["hold_median_s"] = float(np.median(holds)) if holds else None
+    switches = [{key: value for key, value in entry.items() if not key.startswith("_")}
+                for entry in switch_entries]
+    return {
+        "config": meta.get("config"), "config_sha256": meta.get("config_sha256"),
+        "base": meta.get("base"), "base_sha256": meta.get("base_sha256"),
+        "repeat": plan.repeat, "detector_flight_max_m": plan.flight_max_m,
+        "hold_confirm_s": SWITCH_HOLD_CONFIRM_S,
+        "segments": segments_meta, "visits": clean_visits, "switches": switches,
+        "switches_attempted": len(switches),
+        "switches_executed": int(sum(1 for entry in switches if entry.get("executed"))),
+        "switches_succeeded": int(sum(1 for entry in switches if entry.get("succeeded"))),
+    }
+
+
 def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bool = False,
         station=None, url: str | None = None, wait_ball_s: float | None = None,
         contact_min_threshold_nm=None, clock=time.monotonic, sleep=time.sleep,
@@ -863,12 +1017,40 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
         print("WARNING: " + smoothing_message, flush=True)
     if not math.isfinite(seconds) or seconds <= 0:
         raise ValueError(f"seconds must be > 0, got {seconds}")
-    wait = deploy.wait_ball_s if wait_ball_s is None else float(wait_ball_s)
     geometry = load_geometry(deploy, bundle.joint_count)
+    home = bundle.home_rad + geometry.home_shift
+    plan = RunPlan(
+        segments=[PlanSegment(bundle=bundle, deploy=deploy, target_lpf_s=target_lpf_s,
+                              smoothing_override=smoothing_override, smoothing_message=smoothing_message,
+                              bundle_digest=_bundle_digest(bundle))],
+        deploy=deploy, geometry=geometry, home=home, sequence_mode=False,
+        decision_dt_s=bundle.decision_dt_s, joint_count=bundle.joint_count, obs_dim=bundle.obs_dim,
+        flight_max_m=deploy.flight_max_m, blade_radius_m=float(bundle.observation["blade_radius_m"]),
+        ball_radius_m=float(bundle.observation["ball_radius_m"]))
+    return _run_plan(plan, live=live, seconds=seconds, standby=standby, station=station, url=url,
+                     wait_ball_s=wait_ball_s, contact_min_threshold_nm=contact_min_threshold_nm,
+                     clock=clock, sleep=sleep)
+
+
+def _run_plan(plan: RunPlan, *, live: bool, seconds: float, standby: bool, station, url: str | None,
+              wait_ball_s: float | None, contact_min_threshold_nm, clock, sleep) -> dict:
+    segments = plan.segments
+    deploy = plan.deploy
+    base_segment = segments[0]
+    bundle = base_segment.bundle
+    geometry = plan.geometry
+    home = plan.home
+    joint_count = plan.joint_count
+    target_lpf_s = base_segment.target_lpf_s
+    smoothing_override = base_segment.smoothing_override
+    smoothing_message = base_segment.smoothing_message
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError(f"seconds must be > 0, got {seconds}")
+    wait = deploy.wait_ball_s if wait_ball_s is None else float(wait_ball_s)
     contact_thresholds = (deploy.contact_min_threshold_nm if contact_min_threshold_nm is None
                           else _parse_contact_thresholds(contact_min_threshold_nm, "contact_min_threshold_nm"))
-    if contact_thresholds is not None and len(contact_thresholds) != bundle.joint_count:
-        raise DeployError(f"contact_min_threshold_nm needs {bundle.joint_count} values, "
+    if contact_thresholds is not None and len(contact_thresholds) != joint_count:
+        raise DeployError(f"contact_min_threshold_nm needs {joint_count} values, "
                           f"got {len(contact_thresholds)}")
     external = geometry.camera_kind == "external"
     # The wrist camera rides on the blade, so the view angle is fixed and checkable up front; an
@@ -881,10 +1063,9 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
     directory = deploy.output_root / (datetime.now().strftime("%Y%m%d_%H%M%S_%f") + ("_live" if live else "_dryrun"))
     directory.mkdir(parents=True, exist_ok=True)
     manifest = bundle.manifest
-    home = bundle.home_rad + geometry.home_shift
     from .. import __version__ as toolkit_version
 
-    bundle_digest = _bundle_digest(bundle)
+    bundle_digest = base_segment.bundle_digest or _bundle_digest(bundle)
     station_url = url or os.environ.get("ROBOT_STATION_URL") or deploy.station_url
     metadata = {
         "bundle": str(bundle.path) if bundle.path else None,
@@ -899,7 +1080,7 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
         "mount_sha256": _sha256_file(deploy.mount) if deploy.mount else None,
         "home_rad": home.tolist(),
         "home_shift_rad": geometry.home_shift.tolist(),
-        "flight_max_m": deploy.flight_max_m,
+        "flight_max_m": plan.flight_max_m,
         "format": bundle.format,
         "robot_toolkit_version": toolkit_version,
         "station_url": station_url,
@@ -910,6 +1091,17 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
         "smoothing_override": smoothing_override,
         "smoothing_override_message": smoothing_message,
     }
+    if plan.sequence_mode and plan.sequence_metadata:
+        seq_meta = plan.sequence_metadata
+        metadata.update({
+            "sequence_config": seq_meta.get("config"), "sequence_sha256": seq_meta.get("config_sha256"),
+            "base_deploy": seq_meta.get("base"), "base_deploy_sha256": seq_meta.get("base_sha256"),
+            "segments": [{"name": item["name"], "bundle": item["bundle"],
+                          "bundle_sha256": item["bundle_sha256"], "target_lpf_s": item["target_lpf_s"],
+                          "seconds": item["seconds"], "switch_when": item["switch_when"],
+                          "overrides": item.get("overrides", {})}
+                         for item in seq_meta.get("segments", [])],
+        })
     summary = {"directory": str(directory), "live": bool(live), "standby": bool(standby), "stop_reason": None,
                "targets_sent": 0, "bundle": str(bundle.path) if bundle.path else None,
                "spec": manifest,
@@ -918,7 +1110,7 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
                "max_offset_rad": (None if bundle.action.get("max_offset_rad") is None
                                   else float(bundle.action["max_offset_rad"])),
                "camera": deploy.camera, "camera_kind": geometry.camera_kind,
-               "flight_max_m": deploy.flight_max_m,
+               "flight_max_m": plan.flight_max_m,
                "T_camera_blade": geometry.T_camera_blade.tolist(), "view_angle_deg": angle,
                "home_shift_rad": geometry.home_shift.tolist(), "home_rad": home.tolist(),
                "target_lpf_s": target_lpf_s, "action_contract": bundle.action_contract,
@@ -926,6 +1118,8 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
               "contact_min_threshold_nm": (None if contact_thresholds is None
                                            else list(contact_thresholds)),
               "metadata": metadata}
+    if plan.sequence_mode:
+        summary["sequence"] = None
     if bundle.estimator is not None:
         summary["estimator"] = {"spec": bundle.estimator, "estimation_dir": str(bundle.estimation_dir),
                                 "max_blind_s": deploy.estimator.max_blind_s,
@@ -970,8 +1164,17 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
                                 if isinstance(start_state.get("extra"), dict) else None}
         if problems:
             raise RuntimeError("pre-flight failed: " + "; ".join(problems))
-        controller = make_controller(bundle, deploy, geometry, lower, upper)
-        estimating = bundle.estimator is not None
+        # One controller per bundle, built once; segments that repeat a bundle share it (a handover
+        # resets the controller, so sharing across segments is safe).
+        controllers_by_bundle: dict = {}
+        for seg in segments:
+            key = str(seg.bundle.path) if seg.bundle.path is not None else id(seg.bundle)
+            if key not in controllers_by_bundle:
+                controllers_by_bundle[key] = make_controller(seg.bundle, seg.deploy, geometry, lower, upper)
+            seg.controller = controllers_by_bundle[key]
+        controllers = list(controllers_by_bundle.values())
+        controller = controllers[0]
+        estimating = [seg.bundle.estimator is not None for seg in segments]
         safe_lower = lower + deploy.limit_spare_rad
         safe_upper = upper - deploy.limit_spare_rad
         prefix = "camera" if external else "wrist"
@@ -1013,9 +1216,10 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
             return state, frame
 
         home_blade_z = None
-        if hasattr(controller, "home_blade_matrix"):
+        controller_with_home = next((item for item in controllers if hasattr(item, "home_blade_matrix")), None)
+        if controller_with_home is not None:
             try:
-                home_blade_z = float(controller.home_blade_matrix()[2, 3])
+                home_blade_z = float(controller_with_home.home_blade_matrix()[2, 3])
             except Exception:  # noqa: BLE001 - safety stop disabled when FK is unavailable
                 home_blade_z = None
         elif T_control_blade is not None:
@@ -1024,9 +1228,9 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
             except Exception:  # noqa: BLE001 - safety stop disabled when FK is unavailable
                 home_blade_z = None
         if external:
-            detector = RgbdBallDetector(geometry.K, geometry.shape, bundle.observation["blade_radius_m"],
-                                        bundle.observation["ball_radius_m"], deploy.hsv_lo, deploy.hsv_hi,
-                                        flight_max_m=deploy.flight_max_m)
+            detector = RgbdBallDetector(geometry.K, geometry.shape, plan.blade_radius_m,
+                                        plan.ball_radius_m, deploy.hsv_lo, deploy.hsv_hi,
+                                        flight_max_m=plan.flight_max_m)
             if geometry.T_wrist_camera_blade is not None and geometry.ball_rest_height_m is not None:
                 detector.set_wrist_measurement(geometry.T_wrist_camera_blade, geometry.ball_rest_height_m)
             state0, frame0 = observe()
@@ -1048,9 +1252,9 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
         else:
             rgb, frame_t, K = wrist_frame(client, deploy.camera, geometry)
             detector = WristBallDetector(K if K is not None else geometry.K, geometry.T_camera_blade,
-                                         rgb.shape[:2], bundle.observation["blade_radius_m"],
-                                         bundle.observation["ball_radius_m"], deploy.hsv_lo, deploy.hsv_hi,
-                                         flight_max_m=deploy.flight_max_m,
+                                         rgb.shape[:2], plan.blade_radius_m,
+                                         plan.ball_radius_m, deploy.hsv_lo, deploy.hsv_hi,
+                                         flight_max_m=plan.flight_max_m,
                                          rest_height_m=deploy.ball_rest_height_m)
             first = detector.detect(rgb)
             cv2.imwrite(str(directory / "wrist_start_overlay.png"), detector.overlay(rgb, first))
@@ -1151,8 +1355,19 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
             elif default_nm is not None:
                 print(f"CONTACT THRESHOLDS station default {default_nm} Nm", flush=True)
         started = None
+        segment_index, segment_enter_wall = 0, None
+        episode_no, passes_completed = 0, 0
+        visits: list[dict] = []
+        switch_entries: list[dict] = []
+        pending_confirm: list[tuple[dict, float, int]] = []
+        visit, switch_attempt = None, None
+        last_record, prev_record = None, None
+        last_target_out = None          # last joint target actually sent (or would be in a dry run)
+        velocity_history: list[tuple[float, np.ndarray]] = []
+        repeat_count = plan.repeat
         try:
-            controller.reset()
+            for candidate in controllers:
+                candidate.reset()
             if live:
                 servo_options = {"rate_hz": deploy.servo.rate_hz,
                                  "max_speed_rad_s": deploy.servo.max_speed_rad_s,
@@ -1176,7 +1391,7 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
                 print(f"SERVO ACTIVE {summary['servo']}", flush=True)
             started, tick, lost, refused, lost_since = clock(), 0, 0, 0, None
             lpf_state, lpf_t = None, None
-            ramp = HomeRamp(deploy.home_speed_rad_s, bundle.decision_dt_s, clock)
+            ramp = HomeRamp(deploy.home_speed_rad_s, plan.decision_dt_s, clock)
             engaged = None
             seen_run, calm_run, episodes = 0, 0, []
             first_seen = clock()
@@ -1203,7 +1418,19 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
                     if engaged is not None and now - engaged >= seconds:
                         summary["stop_reason"] = "time_limit"
                         break
-                delay = started + tick * bundle.decision_dt_s - now
+                # A switch attempt whose 2 s hold confirmation is due is resolved with the previous tick's
+                # outcome: the ball must still be held in the same episode (policy acting, not lost).
+                if pending_confirm:
+                    remaining = []
+                    for entry, confirm_at, ep in pending_confirm:
+                        if now >= confirm_at:
+                            held = bool(ep == episode_no and engaged is not None and lost_since is None)
+                            entry["held_2s"] = held
+                            entry["succeeded"] = bool(entry["executed"] and held)
+                        else:
+                            remaining.append((entry, confirm_at, ep))
+                    pending_confirm = remaining
+                delay = started + tick * plan.decision_dt_s - now
                 if delay > 0:
                     sleep(delay)
                 tick += 1
@@ -1211,6 +1438,10 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
                 state, frame = observe()
                 rgb, frame_t = frame["rgb"], frame["t_local"]
                 observed = time.perf_counter()
+                if state.get("t") is not None:
+                    velocity_history.append((float(state["t"]), np.asarray(state["q"], float).copy()))
+                    if len(velocity_history) > 150:
+                        del velocity_history[:-150]
                 if state.get("protective_stop") or state.get("fault"):
                     summary["stop_reason"] = "station_fault"
                     break
@@ -1219,12 +1450,104 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
                         and abs(width_now - grip_width) > deploy.gripper.max_drift_m):
                     summary["stop_reason"] = f"gripper_width_changed {width_now:.4f}"
                     break
+                # ---- sequence switching / completion (multi-segment plans only) ----
+                if plan.sequence_mode and engaged is not None and visit is not None:
+                    seg_now = segments[segment_index]
+                    if seg_now.seconds is not None and now >= segment_enter_wall + seg_now.seconds:
+                        next_index = segment_index + 1
+                        complete = False
+                        if next_index >= len(segments):
+                            passes_completed += 1
+                            if repeat_count is not None and passes_completed >= repeat_count:
+                                complete = True
+                            else:
+                                next_index = 0
+                        if complete:
+                            end_t = clock()
+                            visit["leave_s"] = end_t - visit["_episode_start"]
+                            visit["held_s"] = max(0.0, visit["_last_active"] - visit["_enter"])
+                            visit["end"] = "sequence_complete"
+                            visit = None
+                            switch_attempt = None
+                            episodes.append({"start_s": engaged - started,
+                                             "held_s": end_t - engaged, "end": "sequence_complete"})
+                            for entry, _, ep in pending_confirm:
+                                if ep == episode_no and entry["held_2s"] is None:
+                                    entry["held_2s"] = False
+                                    entry["succeeded"] = False
+                            pending_confirm = [item for item in pending_confirm if item[2] != episode_no]
+                            for candidate in controllers:
+                                candidate.reset()
+                            if live:
+                                home_target = ramp.toward(home, np.asarray(state["q"], float))
+                                client.servo_target(joints=home_target)
+                                last_target_out = np.asarray(home_target, float).copy()
+                            if not standby:
+                                summary["stop_reason"] = "sequence_complete"
+                                break
+                            print(f"sequence complete after {end_t - engaged:.1f} s: back home, waiting for the "
+                                  "next ball", flush=True)
+                            engaged, lost, lost_since, lpf_state, seen_run, calm_run = None, 0, None, None, 0, 0
+                            segment_index, segment_enter_wall = 0, None
+                            last_record, prev_record, last_target_out = None, None, None
+                            passes_completed = 0
+                            continue
+                        if switch_attempt is None:
+                            switch_attempt = {
+                                "from": seg_now.name, "to": segments[next_index].name,
+                                "rule": seg_now.switch_when, "episode": episode_no,
+                                "attempted_at_s": now - engaged, "switched_at_s": None, "waited_s": None,
+                                "reason": None, "executed": False, "first_action_s": None,
+                                "held_2s": None, "succeeded": False, "ball_state": None,
+                                "_attempt_wall": now, "_switch_wall": None, "_to_index": next_index}
+                            switch_entries.append(switch_attempt)
+                        do_switch, reason, ball_state = False, None, None
+                        rule = seg_now.switch_when or "immediate"
+                        if rule == "immediate":
+                            do_switch, reason = True, "elapsed"
+                        else:
+                            low, ball_state = _ball_low_state(last_record, prev_record,
+                                                             seg_now.ball_low_threshold_m)
+                            if low:
+                                do_switch, reason = True, "ball_low"
+                            elif last_record is not None and last_record.get("would_command") is None:
+                                do_switch, reason = True, "ball_lost"
+                            elif now - switch_attempt["_attempt_wall"] >= seg_now.max_wait_s:
+                                do_switch, reason = True, "timeout"
+                        switch_attempt["ball_state"] = ball_state if ball_state is not None else switch_attempt["ball_state"]
+                        if do_switch:
+                            switch_wall = clock()
+                            visit["leave_s"] = switch_wall - visit["_episode_start"]
+                            visit["held_s"] = max(0.0, visit["_last_active"] - visit["_enter"])
+                            visit["end"] = "switch"
+                            switch_attempt["_switch_wall"] = switch_wall
+                            switch_attempt["switched_at_s"] = switch_wall - engaged
+                            switch_attempt["waited_s"] = switch_wall - switch_attempt["_attempt_wall"]
+                            switch_attempt["reason"] = reason
+                            switch_attempt["executed"] = True
+                            pending_confirm.append((switch_attempt, switch_wall + SWITCH_HOLD_CONFIRM_S,
+                                                    episode_no))
+                            new_seg = segments[next_index]
+                            handover_controller(new_seg.controller, last_target_out, velocity_history[:-1])
+                            segment_index = next_index
+                            segment_enter_wall = switch_wall
+                            switch_attempt = None
+                            lost, lost_since, seen_run, calm_run = 0, None, 0, 0
+                            visit = {"episode": episode_no, "segment": new_seg.name, "index": segment_index,
+                                     "start_s": switch_wall - engaged, "leave_s": None, "held_s": None,
+                                     "end": None, "switched_from": switch_entries[-1]["from"],
+                                     "_enter": switch_wall, "_last_active": switch_wall,
+                                     "_episode_start": engaged, "_switch_entry": switch_entries[-1]}
+                            visits.append(visit)
+                seg = segments[segment_index]
+                controller = seg.controller
+                seg_deploy = seg.deploy
                 if deploy.max_joint_offset_rad is not None:
                     offset = float(np.max(np.abs(np.asarray(state["q"], float) - home)))
                     if offset > deploy.max_joint_offset_rad:
                         summary["stop_reason"] = f"joint_offset {offset:.3f} rad from HOME"
                         break
-                if (deploy.max_blade_lift_m is not None and home_blade_z is not None
+                if (seg_deploy.max_blade_lift_m is not None and home_blade_z is not None
                         and (state.get("T_world_control") is not None or hasattr(controller, "blade_pose"))):
                     if hasattr(controller, "blade_pose"):
                         blade_position, _ = controller.blade_pose(state)
@@ -1232,7 +1555,7 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
                     else:
                         blade_z = float((np.asarray(state["T_world_control"], float) @ T_control_blade)[2, 3])
                     blade_lift = blade_z - home_blade_z
-                    if blade_lift > deploy.max_blade_lift_m:
+                    if blade_lift > seg_deploy.max_blade_lift_m:
                         summary["stop_reason"] = f"blade_lift {blade_lift:.3f} m above HOME"
                         break
                 if external:
@@ -1243,70 +1566,92 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
                 else:
                     detection = detector.detect(rgb)
                 sim_clock = state.get("timestamp_clock") == "simulation"
-                if estimating:
+                if estimating[segment_index]:
                     if sim_clock:
                         # A simulated station advances one decision per read on a sim clock; frame
                         # stamps are wall times, so fuse the frame one decision old in sim time.
                         now = float(state["t"])
-                        age = bundle.decision_dt_s
+                        age = plan.decision_dt_s
                     else:
                         now = clock()
                         age = now - frame_t
-                        if not 0.0 <= age <= deploy.estimator.max_image_age_s:
-                            age = deploy.estimator.fallback_image_age_s
+                        if not 0.0 <= age <= seg_deploy.estimator.max_image_age_s:
+                            age = seg_deploy.estimator.fallback_image_age_s
                     record = controller.step(state, frame_t, detection, now=now, image_age_s=age)
+                    step_now = now
                 else:
                     record = controller.step(state, frame_t, detection)
+                    step_now = None
                 record["observe_ms"] = (observed - began) * 1000
                 record["compute_ms"] = (time.perf_counter() - observed) * 1000
                 record.update({"tick": tick, "t_s": clock() - (engaged or started), "state_t": state.get("t"),
                                "frame_t": frame_t,
-                               "image_age_s": (bundle.decision_dt_s if sim_clock else clock() - frame_t),
+                               "image_age_s": (plan.decision_dt_s if sim_clock else clock() - frame_t),
                                "sim_clock": bool(sim_clock), "tick_dt_s": loop_dt_s,
                                "gripper_width_m": width_now, "qd": controller.qd.tolist(),
                                "qd_raw": np.asarray(getattr(controller, "qd_raw", controller.qd), float).tolist(),
                                "qd_source": ("station" if getattr(controller, "qd_from_station", False)
                                              else "finite_difference")})
+                if plan.sequence_mode:
+                    record["segment"] = seg.name
+                    record["segment_index"] = segment_index
+                    if step_now is not None:
+                        # The EKF decision time relative to the same origin as t_s (lets a replay reuse
+                        # the exact estimator dt sequence).
+                        record["decision_t_s"] = float(step_now) - (engaged or started)
                 if state.get("qd") is not None:
                     qd_station = np.asarray(state["qd"], float).ravel()
-                    if qd_station.size >= bundle.joint_count and np.isfinite(qd_station).all():
-                        record["state_qd"] = qd_station[: bundle.joint_count].tolist()
+                    if qd_station.size >= joint_count and np.isfinite(qd_station).all():
+                        record["state_qd"] = qd_station[:joint_count].tolist()
                 if state.get("effort") is not None:
                     effort = np.asarray(state["effort"], float).ravel()
-                    if effort.size >= bundle.joint_count and np.isfinite(effort).all():
-                        record["effort"] = effort[: bundle.joint_count].tolist()
+                    if effort.size >= joint_count and np.isfinite(effort).all():
+                        record["effort"] = effort[:joint_count].tolist()
                 if saved < 6 and tick % 30 == 1:
                     cv2.imwrite(str(directory / f"{prefix}_{tick:04d}.png"), detector.overlay(rgb, detection))
                     saved += 1
                 if engaged is None:
+                    first_deploy = segments[0].deploy
                     seen_run = seen_run + 1 if detection["status"] == "seen" else 0
                     if seen_run == 1:
                         first_seen = clock()
-                    calm_run = calm_run + 1 if seen_run and _ball_calm(record, detection, deploy,
-                                                                        bundle.observation["ball_radius_m"]) else 0
-                    waiting_calm = (deploy.engage_max_speed_m_s is not None
-                                    and calm_run < deploy.engage_calm_frames)
-                    if standby and seen_run > 0 and (seen_run < deploy.arm_frames or waiting_calm):
+                    calm_run = calm_run + 1 if seen_run and _ball_calm(record, detection, first_deploy,
+                                                                        plan.ball_radius_m) else 0
+                    waiting_calm = (first_deploy.engage_max_speed_m_s is not None
+                                    and calm_run < first_deploy.engage_calm_frames)
+                    if standby and seen_run > 0 and (seen_run < first_deploy.arm_frames or waiting_calm):
                         # Armed but not yet sure: the ball filter warms up, no action is taken and nothing integrates.
-                        controller.disarm()
+                        controllers[0].disarm()
                         if live:
                             client.servo_target(joints=ramp.toward(home, record["q"]))
                         continue
                     if detection["status"] != "seen":
-                        controller.reset()
+                        controllers[0].reset()
                         if live:
                             client.servo_target(joints=ramp.toward(home, record["q"]))
                         continue
                     engaged = clock()
+                    episode_no += 1
+                    passes_completed = 0
+                    segment_index = 0
+                    segment_enter_wall = engaged
+                    switch_attempt = None
+                    last_record, prev_record, last_target_out = None, None, None
+                    visit = {"episode": episode_no, "segment": segments[0].name, "index": 0, "start_s": 0.0,
+                             "leave_s": None, "held_s": None, "end": None,
+                             "_enter": engaged, "_last_active": engaged, "_episode_start": engaged,
+                             "_switch_entry": None}
+                    visits.append(visit)
                     summary["engaged_after_s"] = engaged - started
                     print(f"ball seen at {np.round(detection['on_blade_m'], 3).tolist()}: reacting "
                           f"(armed {engaged - first_seen:.2f} s after first sight)", flush=True)
+                prev_record, last_record = last_record, record
                 if record["would_command"] is None:
                     lost += 1
                     lost_since = lost_since or clock()
                     records.append(record)
                     if live:
-                        if clock() - lost_since >= deploy.max_lost_s:
+                        if clock() - lost_since >= seg_deploy.max_lost_s:
                             if not standby:
                                 summary["stop_reason"] = record["blocked"]
                                 break
@@ -1314,39 +1659,61 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
                                              "end": record["blocked"]})
                             print(f"ball lost after {lost_since - engaged:.1f} s ({record['blocked']}): back home, "
                                   "waiting for the next ball", flush=True)
-                            client.servo_target(joints=ramp.toward(home, record["q"]))
-                            controller.reset()
+                            home_target = ramp.toward(home, record["q"])
+                            client.servo_target(joints=home_target)
+                            last_target_out = np.asarray(home_target, float).copy()
+                            for candidate in controllers:
+                                candidate.reset()
+                            for entry, _, ep in pending_confirm:
+                                if ep == episode_no and entry["held_2s"] is None:
+                                    entry["held_2s"] = False
+                                    entry["succeeded"] = False
+                            pending_confirm = [item for item in pending_confirm if item[2] != episode_no]
+                            if visit is not None:
+                                end_t = clock()
+                                visit["leave_s"] = end_t - visit["_episode_start"]
+                                visit["held_s"] = max(0.0, visit["_last_active"] - visit["_enter"])
+                                visit["end"] = "ball_lost"
+                                visit = None
                             engaged, lost, lost_since, lpf_state, seen_run, calm_run = None, 0, None, None, 0, 0
+                            segment_index, segment_enter_wall = 0, None
+                            switch_attempt = None
+                            last_record, prev_record, last_target_out = None, None, None
+                            passes_completed = 0
                             continue
                         # A bounce or a glitch hides the ball for a few frames: after a short dropout
                         # level the paddle at home until the ball is seen again (off when null: juggling).
-                        if deploy.short_dropout_ticks is not None and lost > deploy.short_dropout_ticks:
-                            client.servo_target(joints=ramp.toward(home, record["q"]))
+                        if seg_deploy.short_dropout_ticks is not None and lost > seg_deploy.short_dropout_ticks:
+                            home_target = ramp.toward(home, record["q"])
+                            client.servo_target(joints=home_target)
+                            last_target_out = np.asarray(home_target, float).copy()
                             record["sent_home"] = True
                             lpf_state = None
                             controller.target = None  # restart the integrated target from the measured joints
                     continue
                 lost, lost_since = 0, None
                 target = np.asarray(record["would_command"])
-                contract = bundle.action_contract
+                contract = seg.bundle.action_contract
                 if contract is not None and contract.get("window") is not None:
                     center = np.asarray(contract["window"]["center_rad"], float) + geometry.home_shift
                     half = float(contract["window"]["half_range_rad"])
                     target = np.clip(target, center - half, center + half)
-                elif bundle.action.get("max_offset_rad") is not None:
-                    target = np.clip(target, home - float(bundle.action["max_offset_rad"]),
-                                     home + float(bundle.action["max_offset_rad"]))
+                elif seg.bundle.action.get("max_offset_rad") is not None:
+                    target = np.clip(target, home - float(seg.bundle.action["max_offset_rad"]),
+                                     home + float(seg.bundle.action["max_offset_rad"]))
                 target = np.clip(target, safe_lower, safe_upper)
                 record["clipped"] = bool(np.any(target != np.asarray(record["would_command"])))
-                if target_lpf_s:
+                if seg.target_lpf_s:
                     now_lpf = clock()
                     if lpf_state is None:
                         lpf_state, lpf_t = np.asarray(record["q"], float), now_lpf
-                    gain = 1.0 - math.exp(-max(now_lpf - lpf_t, 1e-3) / target_lpf_s)
+                    gain = 1.0 - math.exp(-max(now_lpf - lpf_t, 1e-3) / seg.target_lpf_s)
                     lpf_state = lpf_state + gain * (target - lpf_state)
                     lpf_t = now_lpf
                     record["target_unfiltered"] = target.tolist()
                     target = np.clip(lpf_state, safe_lower, safe_upper)
+                else:
+                    lpf_state, lpf_t = np.asarray(target, float), clock()
                 if live:
                     try:
                         reply = client.servo_target(joints=target)
@@ -1362,14 +1729,24 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
                     refused = 0
                     summary["targets_sent"] += 1
                     record.update({"sent": target.tolist(), "tracking_rad": reply.get("tracking_rad")})
+                    last_target_out = np.asarray(target, float).copy()
                     if not reply.get("active", True):
                         summary["stop_reason"] = "servo_inactive"
                         break
+                else:
+                    last_target_out = np.asarray(target, float).copy()
+                act_time = clock()
+                if visit is not None:
+                    visit["_last_active"] = act_time
+                    entry = visit.get("_switch_entry")
+                    if entry is not None and entry["first_action_s"] is None:
+                        entry["first_action_s"] = max(0.0, act_time - entry["_switch_wall"])
                 record["tick_ms"] = (time.perf_counter() - began) * 1000
                 records.append(record)
                 if tick % 33 == 1:
                     u, w, h = (record["ekf"] if "ekf" in record else record["ball"])["on_blade_m"]
-                    print(f"{record['t_s']:5.2f}s ball u={u:+.3f} w={w:+.3f} h={h:+.3f} "
+                    label = f"[{record['segment']}] " if plan.sequence_mode else ""
+                    print(f"{label}{record['t_s']:5.2f}s ball u={u:+.3f} w={w:+.3f} h={h:+.3f} "
                           f"offset={np.round(target - home, 3).tolist()}", flush=True)
         except KeyboardInterrupt as stop:
             summary["stop_reason"] = f"interrupted ({stop})"
@@ -1382,6 +1759,14 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
                     summary["servo_stop"] = client.servo_stop()
                 except Exception as error:  # noqa: BLE001 - keep the original failure visible
                     summary["servo_stop_error"] = f"{type(error).__name__}: {error}"
+            if visit is not None:
+                end_t = clock()
+                visit["leave_s"] = end_t - visit["_episode_start"]
+                visit["held_s"] = max(0.0, visit["_last_active"] - visit["_enter"])
+                visit["end"] = summary.get("stop_reason") or "session_end"
+                visit = None
+            if plan.sequence_mode:
+                summary["sequence"] = _sequence_summary(plan, visits, switch_entries)
             summary["ran_s"] = None if started is None else clock() - started
             seen = [r for r in records if r["ball"].get("status") == "seen"]
             summary["ticks"], summary["ball_seen_ticks"] = len(records), len(seen)
@@ -1397,7 +1782,9 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
             with (directory / "run.jsonl").open("x", encoding="utf-8") as output:
                 for record in records:
                     output.write(json.dumps(record, allow_nan=False, default=float) + "\n")
-            summary["records_npz"] = str(_write_records_npz(directory, records, bundle.obs_dim))
+            segment_names = [item.name for item in segments] if plan.sequence_mode else None
+            summary["records_npz"] = str(_write_records_npz(directory, records, plan.obs_dim,
+                                                            segment_names=segment_names))
             (directory / "summary.json").write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
             print(json.dumps({k: v for k, v in summary.items() if k != "T_camera_blade"}, indent=2, default=str),
                   flush=True)

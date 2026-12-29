@@ -10,7 +10,7 @@ import sys
 import numpy as np
 
 from .ball import WristBallDetector, view_angle_deg
-from .bundle import ManifestError
+from .bundle import ManifestError, observation_layout_name
 from .export import export_checkpoint, export_legacy
 from .runner import DeployConfig, DeployError, load_geometry, mount_check_threshold
 from .source import SnapshotError, load_policy
@@ -38,6 +38,28 @@ def _load(args):
                        allow_estimation_change=args.allow_estimation_change)
 
 
+def _parse_segment_selection(values):
+    """``--segment a --segment b,c`` -> ['a', 'b', 'c'] (None when no selection was given)."""
+    if not values:
+        return None
+    names = []
+    for value in values:
+        for part in str(value).split(","):
+            part = part.strip()
+            if part:
+                names.append(part)
+    if not names:
+        raise ValueError("--segment needs one or more segment names")
+    return names
+
+
+def _require_single_source(args, option: str) -> None:
+    sources = [bool(args.checkpoint), bool(args.bundle), bool(args.legacy_controller)]
+    if sum(sources) != 1:
+        raise ValueError(f"{option} needs exactly one of --checkpoint, --bundle or --legacy-controller "
+                         "(or use --sequence <cfg>)")
+
+
 def _run(args) -> int:
     from . import runner
 
@@ -45,9 +67,6 @@ def _run(args) -> int:
     if (not math.isfinite(args.seconds)
             or not 1 <= args.seconds <= (3600 if args.standby else 60)):
         raise ValueError("seconds must be between 1 and 60 (3600 with --standby)")
-    bundle = _load(args)
-    if args.live and not args.standby:
-        print("LIVE: the robot will move (clamp/check, move home, stream servo targets)", flush=True)
     thresholds = None
     if args.contact_min_nm is not None:
         try:
@@ -57,6 +76,28 @@ def _run(args) -> int:
                              "2.5,4.5,3.5,2.0,1.2,1.2") from error
         if not thresholds or any(not math.isfinite(v) or v < 0 for v in thresholds):
             raise ValueError("--contact-min-nm values must be finite and non-negative")
+    if args.live and not args.standby:
+        print("LIVE: the robot will move (clamp/check, move home, stream servo targets)", flush=True)
+    if args.sequence:
+        if args.deploy or args.checkpoint or args.bundle or args.legacy_controller or args.template:
+            raise ValueError("--sequence cannot be combined with --deploy or a bundle/checkpoint source")
+        from .sequence import load_sequence, run_sequence
+
+        selection = _parse_segment_selection(args.segment)
+        sequence = load_sequence(args.sequence, select=selection)
+        names = [seg.name for seg in sequence.segments]
+        print(f"SEQUENCE {sequence.path}: segments {names} (one session, one station, one camera loop)"
+              f"{' - single-bundle run' if len(names) == 1 else ''}", flush=True)
+        run_sequence(sequence, live=args.live, seconds=args.seconds, standby=args.standby,
+                     url=args.url, contact_min_threshold_nm=thresholds,
+                     allow_smoothing_override=getattr(args, "allow_smoothing_override", False))
+        return 0
+    if args.segment:
+        raise ValueError("--segment applies to --sequence")
+    if not args.deploy:
+        raise ValueError("run needs --sequence <cfg> or --deploy <cfg> with --checkpoint/--bundle/--legacy-controller")
+    _require_single_source(args, "run")
+    bundle = _load(args)
     runner.run(bundle, args.deploy, live=args.live, seconds=args.seconds, standby=args.standby,
                url=args.url, contact_min_threshold_nm=thresholds,
                allow_smoothing_override=getattr(args, "allow_smoothing_override", False))
@@ -96,7 +137,88 @@ def _source_line(manifest: dict) -> str:
     return line
 
 
+def _check_sequence(args) -> int:
+    from .sequence import load_sequence, prepare_sequence
+
+    selection = _parse_segment_selection(args.segment)
+    sequence = load_sequence(args.sequence, select=selection)
+    prepared = prepare_sequence(sequence, allow_smoothing_override=getattr(args, "allow_smoothing_override", False))
+    names = [item.name for item in prepared.segments]
+    print(f"sequence: {sequence.path}  segments: {names}  repeat: {sequence.repeat}")
+    for item in prepared.segments:
+        bundle = item.bundle
+        print(f"--- segment {item.name}: bundle={bundle.path} seconds={item.seconds} "
+              f"switch_when={item.switch_when} max_wait_s={item.max_wait_s} "
+              f"ball_low_threshold_m={item.ball_low_threshold_m}")
+        print("  " + _source_line(bundle.manifest))
+        print(f"  format: {bundle.format}  layout: {observation_layout_name(bundle.manifest)}  "
+              f"robot: {bundle.robot}  joints: {bundle.joint_count}  dt: {bundle.decision_dt_s:.6f} s")
+        print(f"  obs: {bundle.describe_obs()}")
+        print(f"  network: activation=tanh layers={bundle.layers}")
+        if bundle.is_tool_delta:
+            print(f"  action: step={np.round(bundle.action['step'], 5).tolist()} "
+                  f"bounds={np.round(bundle.action['bounds'], 5).tolist()} ema={bundle.action['ema']}")
+        elif bundle.action.get("mode") == "absolute_ema":
+            print(f"  action: mode=absolute_ema window_rad={bundle.action['window_rad']} "
+                  f"alpha={bundle.action['alpha']}")
+        else:
+            print(f"  action: step_rad={bundle.action['step_rad']} ema={bundle.action['ema']} "
+                  f"max_offset_rad={bundle.action['max_offset_rad']}")
+        if bundle.action_contract is not None:
+            contract = bundle.action_contract
+            print(f"  action_contract: form={contract['form']} ema={contract['ema']} "
+                  f"step_rad={contract['step_rad']} target_lpf_s={contract['target_lpf_s']}")
+        print(f"  home_rad: {np.round(bundle.home_rad, 6).tolist()}  "
+              f"overrides: {json.dumps(item.overrides, sort_keys=True)}  target_lpf_s: {item.target_lpf_s}")
+        if bundle.estimator is not None:
+            spec = bundle.estimator
+            print(f"  estimator: {spec['entity']} process={spec['process']} frame={spec['frame']} "
+                  f"measurement_height={spec['measurement_height']} estimate_history={spec['estimate_history']} "
+                  f"code={bundle.estimation_dir} (sha256 verified)")
+            if spec["code"].get("modified_after_training_start"):
+                print(f"  WARNING: estimation files changed after the run started: "
+                      f"{spec['code']['modified_after_training_start']}")
+            from .estimator import build_estimator
+
+            build_estimator(spec, bundle.estimation_dir)
+            print("  estimator: built (torch CPU, one row)")
+        print("  controller: built (bundle validated against the shared geometry)")
+    geometry = prepared.geometry
+    base = sequence.base
+    print(f"shared deploy: {sequence.path} (base {base.path})  camera: {base.camera}  "
+          f"calibration: {base.calibration}" + (f"  mount: {base.mount}" if base.mount else "  (T_tcp_blade)"))
+    print("T_camera_blade:\n" + "\n".join("  " + " ".join(f"{v:+.6f}" for v in row)
+                                           for row in geometry.T_camera_blade))
+    if geometry.camera_kind == "external":
+        refused = False
+        print(f"view angle: n/a offline (eye-to-hand {base.camera}; the runner measures the blade view angle "
+              f"on the first frame, max {base.max_view_angle_deg:.2f} deg)")
+    else:
+        angle = view_angle_deg(geometry.T_camera_blade)
+        refused = angle > base.max_view_angle_deg
+        print(f"view angle: {angle:.2f} deg (max {base.max_view_angle_deg:.2f} deg) -> "
+              + ("REFUSED: blade is edge-on to the camera; the ball cannot be located" if refused else "ok"))
+    threshold = mount_check_threshold(base, geometry)
+    print("mount check: " + (f"face={threshold[0]} min_iou={threshold[1]:.2f}" if threshold else "disabled"))
+    print(f"detector: shared, flight_max_m={prepared.flight_max_m} (largest among the segments)  "
+          f"blade_radius={prepared.blade_radius_m} m  ball_radius={prepared.ball_radius_m} m")
+    print(f"home_rad: {np.round(prepared.home, 6).tolist()}  shift: {np.round(geometry.home_shift, 6).tolist()}")
+    print("sequence validated: every bundle matches the shared geometry")
+    return 1 if refused else 0
+
+
 def _check(args) -> int:
+    if args.sequence:
+        if args.deploy or args.checkpoint or args.bundle or args.legacy_controller or args.template:
+            raise ValueError("--sequence cannot be combined with --deploy or a bundle/checkpoint source")
+        if args.image:
+            raise ValueError("--image is not supported with --sequence")
+        return _check_sequence(args)
+    if args.segment:
+        raise ValueError("--segment applies to --sequence")
+    if not args.deploy:
+        raise ValueError("check needs --sequence <cfg> or --deploy <cfg> with --checkpoint/--bundle/--legacy-controller")
+    _require_single_source(args, "check")
     bundle = _load(args)
     deploy = DeployConfig.load(args.deploy)
     from .contract import ContractError, smoothing_from_contract
@@ -235,8 +357,12 @@ def main(argv=None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
 
     run_parser = sub.add_parser("run", help="run a policy on a station (dry run unless --live)")
-    _add_source_arguments(run_parser)
-    run_parser.add_argument("--deploy", required=True, help="deploy config name (configs/policy/) or path")
+    _add_source_arguments(run_parser, required=False)
+    run_parser.add_argument("--deploy", default=None, help="deploy config name (configs/policy/) or path")
+    run_parser.add_argument("--sequence", default=None,
+                            help="sequence config (one or several policies in one session); replaces --deploy")
+    run_parser.add_argument("--segment", action="append", default=None, metavar="NAME[,NAME]",
+                            help="with --sequence: run only the named segment(s) (repeatable or comma list)")
     run_parser.add_argument("--live", action="store_true", help="MOVE THE ROBOT (default: read-only dry run)")
     run_parser.add_argument("--seconds", type=float, default=8.0)
     run_parser.add_argument("--standby", action="store_true",
@@ -258,8 +384,12 @@ def main(argv=None) -> int:
     export_parser.set_defaults(func=_export)
 
     check_parser = sub.add_parser("check", help="offline: derive/validate the policy spec and deploy geometry")
-    _add_source_arguments(check_parser)
-    check_parser.add_argument("--deploy", required=True)
+    _add_source_arguments(check_parser, required=False)
+    check_parser.add_argument("--deploy", default=None)
+    check_parser.add_argument("--sequence", default=None,
+                              help="sequence config: validate every bundle against the shared geometry")
+    check_parser.add_argument("--segment", action="append", default=None, metavar="NAME[,NAME]",
+                              help="with --sequence: check only the named segment(s)")
     check_parser.add_argument("--image", default=None, help="optional wrist image to run the detector on")
     check_parser.add_argument("--allow-smoothing-override", action="store_true",
                               help="accept an explicit deploy target_lpf_s that contradicts the bundle "

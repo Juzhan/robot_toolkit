@@ -369,10 +369,119 @@ rtk policy run --bundle bundles/piper_float500 --deploy piper_pingpong \
   --contact-min-nm 2.5,4.5,3.5,2.0,1.2,1.2 --live --standby --seconds 300
 ```
 
-`python -m robot_toolkit.policy ...` is the same as `rtk policy ...`. Each run writes `run.jsonl`,
-`summary.json` (including the derived `spec`), and overlay PNGs: `wrist_start_overlay.png`,
+`python -m robot_toolkit.policy ...` is the same as `rtk policy ...`. Sequence configs (e.g.
+`configs/policy/piper_balance_juggle_side.json`) are launched with `--sequence` (replace `--deploy`
+and the bundle source; see [Sequence mode](#sequence-mode-unified-launcher-balance--juggle--alternate)).
+Each run writes `run.jsonl`, `summary.json` (including the derived `spec`), and overlay PNGs: `wrist_start_overlay.png`,
 `wrist_home_overlay.png`, `wrist_NNNN.png` for a wrist camera; `camera_start_overlay.png`,
 `camera_home_overlay.png`, `camera_NNNN.png` for an external camera.
+
+## Sequence mode (unified launcher: balance / juggle / alternate)
+
+`configs/policy/piper_balance_juggle_side.json` is a *sequence config*: one file that launches the
+side-camera Piper with a single trained policy (balance only or juggle only) or alternating between
+them every N seconds, all in one process, one station connection and one camera loop. It does not
+change the single-bundle runner: a single selected segment runs through `runner.run` unchanged.
+
+```json
+{
+  "base": "configs/policy/piper_pingpong_side.json",
+  "repeat": null,
+  "segments": [
+    {"name": "balance", "bundle": "../StrangeLoop/data/real-robot/pingpong/policies/piper_noblade_250",
+     "seconds": 15.0, "switch_when": "immediate",
+     "arm_frames": 3, "engage_max_speed_m_s": 0.35, "engage_calm_frames": 3, "flight_max_m": 0.15,
+     "short_dropout_ticks": 2, "max_lost_s": 0.8, "max_blade_lift_m": null},
+    {"name": "juggle", "bundle": "../StrangeLoop/data/real-robot/pingpong/policies/piper_juggle_nb_300",
+     "seconds": 15.0, "switch_when": "ball_low", "max_wait_s": 1.0, "ball_low_threshold_m": 0.08,
+     "arm_frames": 1, "engage_max_speed_m_s": null, "engage_calm_frames": 1, "flight_max_m": 0.45,
+     "short_dropout_ticks": null, "max_lost_s": 1.5, "max_blade_lift_m": 0.15}
+  ]
+}
+```
+
+| field | meaning |
+|---|---|
+| `base` | shared deploy config (name or path): geometry (`calibration`, `T_tcp_blade`, `home_shift_rad`, `camera`, `camera_extrinsics_adjust`), servo, gripper, `target_lpf_s`, mount check, limits, estimator timing and `output_root` |
+| `segments` | ordered list of `{name, bundle, seconds, switch_when?, max_wait_s?, ball_low_threshold_m?}` plus the allowed policy-specific overrides below; `seconds` is the segment duration before the switch attempt |
+| `repeat` | full passes through `segments` per ball episode; `null` (default) cycles until the ball is lost or the session limit, an integer ends the episode with `stop_reason: sequence_complete` after that many passes |
+| segment overrides | only `engage_max_speed_m_s`, `engage_calm_frames`, `arm_frames`, `flight_max_m`, `short_dropout_ticks`, `max_lost_s`, `max_blade_lift_m`; any shared deploy key in a segment is refused |
+| `switch_when` | rule for leaving this segment: `immediate` (at `seconds`) or `ball_low`. Default: `immediate` when the outgoing bundle's observation layout is 24-feature `joint_only` (balance), `ball_low` for `joint_only_ball3d` (juggle) |
+| `max_wait_s`, `ball_low_threshold_m` | `ball_low`: wait at most `max_wait_s` (default 1.0) for the outgoing controller's EKF height (detector height when there is no EKF) to be at most `ball_low_threshold_m` (default 0.08 m) and descending (`velocity_blade_m_s[2] < 0`); the switch reason is then `ball_low`, `timeout`, or `ball_lost` (the ball disappeared while waiting, so the new segment's lost-ball behaviour applies) |
+
+Bundles are validated exactly as single bundles (action contract / legacy / tool-space controller and
+`target_lpf_s` consistency per bundle, plus the same joint count, robot, `decision_dt_s`, HOME and
+blade/ball radius across the segments). The detector is created once with the largest `flight_max_m`
+among the segments, so the balance segment can still see a high juggling ball; each controller sees
+exactly the feature computation it was trained with. `--segment` runs only the chosen segment(s) with
+their overrides; one selected segment delegates to the single-bundle runner, so its records, summary
+and behaviour are the same as `--deploy <base> --bundle <bundle>`.
+
+**Handover at a switch (no joint jump).** On the switch tick the incoming controller is reset and
+re-seeded before it computes its first action:
+
+- carried target: starts from the **last target actually sent** to the servo (after clipping and the
+  target LPF), mapped to the new controller's policy space (`sent - home_shift`), not from the
+  measured joints;
+- action EMA (`filtered`), action history, carried tool/IK target and leaky-integral track restart
+  at zero (the training reset rule);
+- joint-velocity FD/EMA state: the controller's own finite-difference + EMA recurrence is replayed
+  over the recent joint history (last 1 s / 30 samples), and `q_prev` is that last sample, so the
+  first tick continues the velocity the previous controller observed instead of starting at zero;
+- EKF: reset (estimator clock, history window, last measurement) and initialised by the current
+  detection of the switch tick;
+- target LPF state: continuous across the switch (the incoming segment's `target_lpf_s` applies from
+  the last sent filtered target).
+
+What each policy sees on its first tick vs its training reset: identical for ball position (fresh
+EKF measurement, first estimate fills the history window, leaky integral elapsed 0), joint offset
+(measured joints - HOME), action EMA/history (zero) and target physics; the only intentional
+difference is the carried target feature, which is the last sent target instead of the measured
+joints (so the action integrator continues from the command the servo is tracking), and `qd`, which
+is seeded from the real joint history instead of starting from zero. For a non-EKF legacy/joint-delta
+controller the ball filter/velocity also restarts (first tick gated, as at a training reset).
+
+**Lost ball, standby and repeat.** If the ball is lost inside a segment, that segment's
+`short_dropout_ticks` and `max_lost_s` apply (the short dropout levels at HOME unless null).
+With `--standby` the episode ends after `max_lost_s` (or after the last segment of the last `repeat`
+pass), the arm returns home as usual and the next ball restarts the sequence at segment 0, so a test
+can be repeated without relaunching. `--seconds` limits the whole session as before (episode limit
+without `--standby`, session limit with it).
+
+**Logging.** In sequence mode every record in `run.jsonl` has `segment` and `segment_index` (plus
+`decision_t_s`, the EKF decision time relative to `t_s`); `records.npz` has a `segment` index column
+and a `features` array as wide as the largest layout (shorter rows are NaN-padded). `summary.json`
+gains a `sequence` block with the config/base digests, each segment's bundle, overrides, target LPF,
+`flight_max_m`, `visits`, `hold_s` (list per visit), `hold_total_s`/`hold_max_s`/`hold_median_s`;
+the `visits` list (episode, segment, `start_s`, `leave_s`, `held_s`, end = `switch`/`ball_lost`/
+`sequence_complete`/...); and the `switches` list with `attempted_at_s`, `switched_at_s`, `waited_s`,
+`reason`, `executed`, `first_action_s` (time from the switch to the first action of the new policy),
+`held_2s` (ball still held 2 s after the switch), `succeeded`, `ball_state`, aggregated as
+`switches_attempted`, `switches_executed` and `switches_succeeded`.
+
+**How to launch balance only / juggle only / alternate** (add `--live` to move the robot; without it
+the run is read-only):
+
+```bash
+# offline: validate both bundles and their deploy overrides against the shared geometry
+python -m robot_toolkit.cli policy check --sequence configs/policy/piper_balance_juggle_side.json
+
+# balance only (24-feature joint_only, step 0.04, contact-plane EKF, engage gate): exactly a single-bundle run
+python -m robot_toolkit.policy run --sequence configs/policy/piper_balance_juggle_side.json --segment balance --live --standby --seconds 180
+
+# juggle only (26-feature joint_only_ball3d, step 0.06, hybrid EKF, flight_max_m 0.45, no engage gate):
+# the juggle segment's overrides apply, exactly a single-bundle run of piper_juggle_nb_300
+python -m robot_toolkit.policy run --sequence configs/policy/piper_balance_juggle_side.json --segment juggle --live --standby --seconds 180
+
+# alternate 15 s balance / 15 s juggle for the whole session (one process, station and camera loop)
+python -m robot_toolkit.policy run --sequence configs/policy/piper_balance_juggle_side.json --live --standby --seconds 180
+
+# read-only shadow (no motion) with the ball on the paddle
+python -m robot_toolkit.policy run --sequence configs/policy/piper_balance_juggle_side.json --standby --seconds 60
+```
+
+`--segment` is repeatable and also accepts a comma list (`--segment balance,juggle`); it selects
+segments in config order.
 
 ## Safety behaviour
 

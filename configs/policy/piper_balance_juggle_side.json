@@ -1,0 +1,35 @@
+{
+  "base": "configs/policy/piper_pingpong_side.json",
+  "repeat": null,
+  "segments": [
+    {
+      "name": "balance",
+      "bundle": "../StrangeLoop/data/real-robot/pingpong/policies/piper_noblade_250",
+      "seconds": 15.0,
+      "switch_when": "immediate",
+      "arm_frames": 3,
+      "engage_max_speed_m_s": 0.35,
+      "engage_calm_frames": 3,
+      "flight_max_m": 0.15,
+      "short_dropout_ticks": 2,
+      "max_lost_s": 0.8,
+      "max_blade_lift_m": null
+    },
+    {
+      "name": "juggle",
+      "bundle": "../StrangeLoop/data/real-robot/pingpong/policies/piper_juggle_nb_300",
+      "seconds": 15.0,
+      "switch_when": "ball_low",
+      "max_wait_s": 1.0,
+      "ball_low_threshold_m": 0.08,
+      "arm_frames": 1,
+      "engage_max_speed_m_s": null,
+      "engage_calm_frames": 1,
+      "flight_max_m": 0.45,
+      "short_dropout_ticks": null,
+      "max_lost_s": 1.5,
+      "max_blade_lift_m": 0.15
+    }
+  ],
+  "notes": "Unified launcher for the side-camera Piper: shared geometry/camera/servo/safety from piper_pingpong_side.json; balance (24-feature joint_only, step 0.04, contact-plane EKF, engage gate) and juggle (26-feature joint_only_ball3d, step 0.06, hybrid EKF, flight_max 0.45) alternate every 15 s. --segment balance / --segment juggle run one policy alone exactly like a single-bundle run; no --segment alternates them in one process/station/camera loop. The shared detector uses the largest flight_max_m (0.45). balance->juggle switches immediately, juggle->balance waits (max 1 s) for the juggle EKF height <= 0.08 m and descending. repeat null cycles until the ball is lost or the session limit; standby restarts at segment 0 when a new ball arrives."
+}
