@@ -129,6 +129,11 @@ class DeployConfig:
     # Tool-space bundles: where joint velocity comes from ("auto", "station", "finite_difference").
     qd_source: str = "auto"
     arm_frames: int = 3
+    # Standby engage gate (None = off): the ball must rest on the face with the filtered in-plane speed
+    # at most this many m/s for engage_calm_frames consecutive frames, so a hand placement's estimator
+    # transient never becomes the first observation (training starts within +/-0.2 m/s).
+    engage_max_speed_m_s: float | None = None
+    engage_calm_frames: int = 5
     max_lost_s: float = 0.8
     short_dropout_ticks: int = 2
     limit_spare_rad: float = 0.02
@@ -140,6 +145,11 @@ class DeployConfig:
     # 4x4 transform applied on the left of the calibration's base_camera to move a fixed camera's
     # calibration frame onto the station's robot base frame (e.g. an external calibration's world).
     camera_extrinsics_adjust: np.ndarray | None = None
+    # Fixed-camera measurement convention: the wrist mount (camera->blade) and the physical rest
+    # height of a ball centre in the deployed blade frame; when both are set, resting detections
+    # are reported in the wrist detector's z = ball_radius measurement frame.
+    wrist_mount: Path | None = None
+    ball_rest_height_m: float | None = None
     # Safety stops (None = off): blade centre rising this far above HOME and |q - HOME| in rad.
     max_blade_lift_m: float | None = None
     max_joint_offset_rad: float | None = None
@@ -152,10 +162,11 @@ class DeployConfig:
             raise DeployError("deploy config must be a JSON object")
         known = {"station_url", "camera", "calibration", "mount", "T_tcp_blade", "home_shift_rad", "ball", "gripper",
                  "mount_check", "servo", "target_lpf_s", "max_home_move_rad", "home_speed_rad_s",
-                 "contact_min_threshold_nm", "qd_source", "arm_frames", "max_lost_s", "short_dropout_ticks",
+                 "contact_min_threshold_nm", "qd_source", "arm_frames", "engage_max_speed_m_s", "engage_calm_frames", "max_lost_s", "short_dropout_ticks",
                  "limit_spare_rad", "max_refused",
                  "output_root", "max_view_angle_deg", "wait_ball_s", "estimator", "notes",
-                 "camera_extrinsics_adjust", "max_blade_lift_m", "max_joint_offset_rad"}
+                 "camera_extrinsics_adjust", "wrist_mount", "ball_rest_height_m",
+                 "max_blade_lift_m", "max_joint_offset_rad"}
         extra = sorted(set(data) - known)
         if extra:
             raise DeployError(f"deploy config: unknown keys {extra}")
@@ -233,6 +244,9 @@ class DeployConfig:
                 raise DeployError("deploy.T_tcp_blade must be a finite 4x4 matrix")
         if (mount is None) == (tcp_blade is None):
             raise DeployError("deploy needs exactly one of 'mount' (mount.json) or 'T_tcp_blade'")
+        engage_calm_frames = data.get("engage_calm_frames", 5)
+        if isinstance(engage_calm_frames, bool) or not isinstance(engage_calm_frames, int) or engage_calm_frames < 1:
+            raise DeployError(f"deploy.engage_calm_frames must be a positive integer, got {engage_calm_frames!r}")
         arm_frames = data.get("arm_frames", 3)
         if isinstance(arm_frames, bool) or not isinstance(arm_frames, int) or arm_frames < 1:
             raise DeployError(f"deploy.arm_frames must be a positive integer, got {arm_frames!r}")
@@ -247,6 +261,14 @@ class DeployConfig:
             adjust = np.asarray(data["camera_extrinsics_adjust"], float)
             if adjust.shape != (4, 4) or not np.isfinite(adjust).all():
                 raise DeployError("deploy.camera_extrinsics_adjust must be a finite 4x4 matrix")
+        wrist_mount = None if data.get("wrist_mount") is None else resolve_repo_path(str(data["wrist_mount"]))
+        ball_rest_height = None
+        if data.get("ball_rest_height_m") is not None:
+            ball_rest_height = _number(data, "ball_rest_height_m", "deploy")
+            if ball_rest_height <= 0:
+                raise DeployError(f"deploy.ball_rest_height_m must be > 0, got {ball_rest_height}")
+        if wrist_mount is not None and ball_rest_height is None:
+            raise DeployError("deploy.wrist_mount needs deploy.ball_rest_height_m")
         contact_thresholds = data.get("contact_min_threshold_nm")
         if contact_thresholds is not None:
             contact_thresholds = _parse_contact_thresholds(
@@ -278,6 +300,8 @@ class DeployConfig:
             contact_min_threshold_nm=contact_thresholds,
             qd_source=_qd_source(data),
             arm_frames=arm_frames,
+            engage_max_speed_m_s=_optional_number("engage_max_speed_m_s"),
+            engage_calm_frames=engage_calm_frames,
             max_lost_s=_number(data, "max_lost_s", "deploy", 0.8),
             short_dropout_ticks=drop,
             limit_spare_rad=_number(data, "limit_spare_rad", "deploy", 0.02),
@@ -287,6 +311,8 @@ class DeployConfig:
             wait_ball_s=_number(data, "wait_ball_s", "deploy", 15.0),
             estimator=estimator,
             camera_extrinsics_adjust=adjust,
+            wrist_mount=wrist_mount,
+            ball_rest_height_m=ball_rest_height,
             max_blade_lift_m=_optional_number("max_blade_lift_m"),
             max_joint_offset_rad=_optional_number("max_joint_offset_rad"),
             notes=data.get("notes"),
@@ -318,6 +344,8 @@ class Geometry:
     camera_kind: str = "wrist"                   # wrist (eye-in-hand) | external (eye-to-hand)
     T_tcp_blade: np.ndarray | None = None        # control site -> blade (always set for external)
     adjust: np.ndarray | None = None             # calibration base frame -> station base frame
+    T_wrist_camera_blade: np.ndarray | None = None  # wrist mount frame for the fixed-camera measurement convention
+    ball_rest_height_m: float | None = None      # resting ball centre height in the deployed blade frame
 
     @property
     def T_control_blade(self) -> np.ndarray | None:
@@ -379,8 +407,33 @@ def _load_external_geometry(deploy: DeployConfig, joint_count: int, K: np.ndarra
     shift = np.zeros(joint_count) if deploy.home_shift_rad is None else np.asarray(deploy.home_shift_rad, float)
     if shift.shape != (joint_count,):
         raise DeployError(f"home_shift_rad must have {joint_count} values, got shape {shift.shape}")
+    wrist_camera_blade = None
+    if deploy.wrist_mount is not None:
+        try:
+            wrist_mount = json.loads(deploy.wrist_mount.read_text(encoding="utf-8"))
+            wrist_camera_blade = np.asarray(wrist_mount["T_camera_blade"], float)
+        except (OSError, json.JSONDecodeError, KeyError) as error:
+            raise DeployError(f"deploy.wrist_mount: cannot read T_camera_blade: {error}") from error
+        if wrist_camera_blade.shape != (4, 4) or not np.isfinite(wrist_camera_blade).all():
+            raise DeployError("deploy.wrist_mount: T_camera_blade must be a finite 4x4 matrix")
     return Geometry(base_camera, shift, "red", None, K, shape, distortion, None, "external", T_tcp_blade,
-                    deploy.camera_extrinsics_adjust)
+                    deploy.camera_extrinsics_adjust, wrist_camera_blade, deploy.ball_rest_height_m)
+
+
+def _ball_calm(record: dict, detection: dict, deploy: DeployConfig, ball_radius_m: float,
+               resting_margin_m: float = 0.01) -> bool:
+    """Engage gate: the ball rests on the face and its filtered in-plane speed is small."""
+    if deploy.engage_max_speed_m_s is None:
+        return True
+    if detection.get("status") != "seen":
+        return False
+    on_blade = detection.get("on_blade_m")
+    if on_blade is None or float(on_blade[2]) > ball_radius_m + resting_margin_m:
+        return False
+    velocity = (record.get("ekf") or {}).get("velocity_blade_m_s")
+    if velocity is None:
+        return False
+    return math.hypot(float(velocity[0]), float(velocity[1])) <= deploy.engage_max_speed_m_s
 
 
 def _qd_source(data: dict) -> str:
@@ -964,6 +1017,8 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
         if external:
             detector = RgbdBallDetector(geometry.K, geometry.shape, bundle.observation["blade_radius_m"],
                                         bundle.observation["ball_radius_m"], deploy.hsv_lo, deploy.hsv_hi)
+            if geometry.T_wrist_camera_blade is not None and geometry.ball_rest_height_m is not None:
+                detector.set_wrist_measurement(geometry.T_wrist_camera_blade, geometry.ball_rest_height_m)
             state0, frame0 = observe()
             detector.set_pose(frame0["T_camera_blade"], frame0["T_world_optical"])
             first = detector.detect(frame0["rgb"], frame0["depth"])
@@ -984,7 +1039,8 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
             rgb, frame_t, K = wrist_frame(client, deploy.camera, geometry)
             detector = WristBallDetector(K if K is not None else geometry.K, geometry.T_camera_blade,
                                          rgb.shape[:2], bundle.observation["blade_radius_m"],
-                                         bundle.observation["ball_radius_m"], deploy.hsv_lo, deploy.hsv_hi)
+                                         bundle.observation["ball_radius_m"], deploy.hsv_lo, deploy.hsv_hi,
+                                         rest_height_m=deploy.ball_rest_height_m)
             first = detector.detect(rgb)
             cv2.imwrite(str(directory / "wrist_start_overlay.png"), detector.overlay(rgb, first))
             q_now = np.asarray(client.read()["q"], float)
@@ -1111,7 +1167,8 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
             lpf_state, lpf_t = None, None
             ramp = HomeRamp(deploy.home_speed_rad_s, bundle.decision_dt_s, clock)
             engaged = None
-            seen_run, episodes = 0, []
+            seen_run, calm_run, episodes = 0, 0, []
+            first_seen = clock()
             summary["episodes"] = episodes
             saved = 0
             if standby:
@@ -1212,7 +1269,13 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
                     saved += 1
                 if engaged is None:
                     seen_run = seen_run + 1 if detection["status"] == "seen" else 0
-                    if standby and 0 < seen_run < deploy.arm_frames:
+                    if seen_run == 1:
+                        first_seen = clock()
+                    calm_run = calm_run + 1 if seen_run and _ball_calm(record, detection, deploy,
+                                                                        bundle.observation["ball_radius_m"]) else 0
+                    waiting_calm = (deploy.engage_max_speed_m_s is not None
+                                    and calm_run < deploy.engage_calm_frames)
+                    if standby and seen_run > 0 and (seen_run < deploy.arm_frames or waiting_calm):
                         # Armed but not yet sure: the ball filter warms up, no action is taken and nothing integrates.
                         controller.disarm()
                         if live:
@@ -1225,7 +1288,8 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
                         continue
                     engaged = clock()
                     summary["engaged_after_s"] = engaged - started
-                    print(f"ball seen at {np.round(detection['on_blade_m'], 3).tolist()}: reacting", flush=True)
+                    print(f"ball seen at {np.round(detection['on_blade_m'], 3).tolist()}: reacting "
+                          f"(armed {engaged - first_seen:.2f} s after first sight)", flush=True)
                 if record["would_command"] is None:
                     lost += 1
                     lost_since = lost_since or clock()
@@ -1241,7 +1305,7 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
                                   "waiting for the next ball", flush=True)
                             client.servo_target(joints=ramp.toward(home, record["q"]))
                             controller.reset()
-                            engaged, lost, lost_since, lpf_state, seen_run = None, 0, None, None, 0
+                            engaged, lost, lost_since, lpf_state, seen_run, calm_run = None, 0, None, None, 0, 0
                             continue
                         # A bounce or a glitch hides the ball for a few frames: after a short dropout
                         # level the paddle at home until the ball is seen again.

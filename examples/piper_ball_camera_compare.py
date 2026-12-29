@@ -30,6 +30,7 @@ from ..policy.runner import frame_clock_offset, joint_at
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_OUT = ROOT.parent / "StrangeLoop/data/real-robot/pingpong/camera_compare"
 SIDE_CONFIG = ROOT / "configs/policy/piper_pingpong_side.json"
+EXT_CONFIG = ROOT / "configs/policy/piper_pingpong_ext.json"
 WRIST_CONFIG = ROOT / "configs/policy/piper_pingpong.json"
 BLADE_RADIUS_M = 0.08
 BALL_RADIUS_M = 0.02
@@ -113,8 +114,21 @@ def main() -> int:
     wrist_cfg = json.loads(WRIST_CONFIG.read_text(encoding="utf-8"))
     calibration = json.loads((ROOT / side_cfg["calibration"]).read_text(encoding="utf-8"))
     mount = json.loads(Path(wrist_cfg["mount"]).read_text(encoding="utf-8"))
-    T_tcp_blade = np.asarray(side_cfg["T_tcp_blade"], float)
+    ext_cfg = json.loads(EXT_CONFIG.read_text(encoding="utf-8")) if EXT_CONFIG.is_file() else side_cfg
     T_wrist_camera_blade = np.asarray(mount["T_camera_blade"], float)
+    fixed_settings = {}
+    for camera, cfg in (("side_camera", side_cfg), ("external_camera", ext_cfg)):
+        wrist_camera_blade = None
+        if cfg.get("wrist_mount") is not None:
+            wrist_mount = json.loads(Path(cfg["wrist_mount"]).read_text(encoding="utf-8"))
+            wrist_camera_blade = np.asarray(wrist_mount["T_camera_blade"], float)
+        fixed_settings[camera] = {
+            "T_tcp_blade": np.asarray(cfg["T_tcp_blade"], float),
+            "adjust": (None if cfg.get("camera_extrinsics_adjust") is None
+                       else np.asarray(cfg["camera_extrinsics_adjust"], float)),
+            "T_wrist_camera_blade": wrist_camera_blade,
+            "ball_rest_height_m": cfg.get("ball_rest_height_m"),
+        }
     hsv_lo, hsv_hi = wrist_cfg["ball"]["hsv_lo"], wrist_cfg["ball"]["hsv_hi"]
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -141,7 +155,13 @@ def main() -> int:
             else:
                 if entry.get("base_camera") is None:
                     raise ValueError(f"{camera!r} is not eye-to-hand (no base_camera)")
-                detectors[camera] = RgbdBallDetector(K, shape, BLADE_RADIUS_M, BALL_RADIUS_M, hsv_lo, hsv_hi)
+                detector = RgbdBallDetector(K, shape, BLADE_RADIUS_M, BALL_RADIUS_M, hsv_lo, hsv_hi)
+                settings = fixed_settings.get(camera)
+                if (settings is not None and settings["T_wrist_camera_blade"] is not None
+                        and settings["ball_rest_height_m"] is not None):
+                    detector.set_wrist_measurement(settings["T_wrist_camera_blade"],
+                                                   settings["ball_rest_height_m"])
+                detectors[camera] = detector
         started = clock()
         while clock() - started < args.seconds:
             for camera in args.cameras:
@@ -163,9 +183,14 @@ def main() -> int:
                     record["view_angle_deg"] = detector.view_angle_deg()
                 else:
                     q_capture = joint_at(joint_history, t_local)
+                    settings = fixed_settings.get(camera)
                     T_world_optical = frame.get("T_world_optical")
                     T_world_optical = (np.asarray(calibration["cameras"][camera]["base_camera"], float)
                                        if T_world_optical is None else np.asarray(T_world_optical, float))
+                    if settings is not None and settings["adjust"] is not None:
+                        T_world_optical = settings["adjust"] @ T_world_optical
+                    T_tcp_blade = (np.asarray(side_cfg["T_tcp_blade"], float) if settings is None
+                                   else settings["T_tcp_blade"])
                     T_world_blade = np.asarray(station.control_pose(q_capture), float) @ T_tcp_blade
                     T_camera_blade = np.linalg.inv(T_world_optical) @ T_world_blade
                     detector.set_pose(T_camera_blade, T_world_optical)

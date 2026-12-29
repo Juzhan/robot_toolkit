@@ -663,8 +663,8 @@ def test_deploy_home_shift_with_tcp_blade(tmp_path):
 
 
 def test_piper_fixed_camera_deploy_configs_share_the_control_site_blade_transform():
-    """piper_pingpong_side/ext use T_tcp_blade relative to the station control site (0.12 m out of
-    link6), derived from the wrist mount and calibration, and the calibration's base_camera."""
+    """piper_pingpong_side/ext share one T_tcp_blade relative to the station control site (0.12 m out of
+    link6), fitted from side-camera depth of the paddle face, and use the calibration's base_camera."""
     from robot_toolkit.policy.runner import DeployConfig, load_geometry
 
     root = Path(__file__).resolve().parents[1]
@@ -683,6 +683,10 @@ def test_piper_fixed_camera_deploy_configs_share_the_control_site_blade_transfor
     assert 0.10 < np.linalg.norm(side.T_tcp_blade[:3, 3]) < 0.20      # control site -> blade ~0.13 m
     assert side.home_shift_rad is not None and np.linalg.norm(side.home_shift_rad) > 0.1
     calibration = json.loads(side.calibration.read_text(encoding="utf-8"))
+    assert side.camera_extrinsics_adjust is not None and side.camera_extrinsics_adjust.shape == (4, 4)
+    assert np.allclose(side.camera_extrinsics_adjust[:3, :3].T @ side.camera_extrinsics_adjust[:3, :3], np.eye(3), atol=1e-5)
+    # The side path reports the depth-measured ball centre in the fitted face frame (no wrist emulation).
+    assert side.wrist_mount is None and side.ball_rest_height_m is None
     for deploy, camera in ((side, "side_camera"), (ext, "external_camera")):
         geometry = load_geometry(deploy, 6)
         assert geometry.camera_kind == "external"
@@ -698,7 +702,10 @@ def test_piper_fixed_camera_deploy_configs_share_the_control_site_blade_transfor
     tcp_camera = np.asarray(calibration["cameras"]["wrist_camera"]["tcp_camera"], float)
     T_tcp_control = np.asarray(task["agent"]["T_tcp_control"], float)
     derived = np.linalg.inv(T_tcp_control) @ tcp_camera @ np.asarray(mount["T_camera_blade"], float)
-    assert np.allclose(side.T_tcp_blade, derived, atol=1e-6)
+    # The fitted face frame stays within the measured offsets of the wrist-derived frame (2026-12-29:
+    # centre (-15, +8, +7) mm, normal 3.3 deg).
+    assert np.linalg.norm(side.T_tcp_blade[:3, 3] - derived[:3, 3]) < 0.03
+    assert np.degrees(np.arccos(np.clip(side.T_tcp_blade[:3, 2] @ derived[:3, 2], -1, 1))) < 5.0
     assert np.allclose(side.home_shift_rad, np.asarray(mount["home_shift_rad"], float))
 
 
@@ -1147,3 +1154,18 @@ def test_qd_source_is_validated_and_matches_the_finite_difference_deploy_path(tm
     with pytest.raises(ValueError, match="no qd"):
         ToolSpaceEkfController(bundle, lower, upper, np.zeros(6), T_control_blade=np.eye(4),
                                qd_source="station").update_joint_velocity({"q": q0, "t": 1.0})
+
+
+def test_engage_gate_waits_for_a_resting_slow_ball():
+    from types import SimpleNamespace
+
+    from robot_toolkit.policy.runner import _ball_calm
+
+    deploy = SimpleNamespace(engage_max_speed_m_s=0.2)
+    seen = {"status": "seen", "on_blade_m": [0.01, 0.0, 0.02]}
+    assert _ball_calm({"ekf": {"velocity_blade_m_s": [0.05, 0.1, 0.0]}}, seen, deploy, 0.02)
+    assert not _ball_calm({"ekf": {"velocity_blade_m_s": [1.2, -0.8, 0.0]}}, seen, deploy, 0.02)
+    lifted = {"status": "seen", "on_blade_m": [0.01, 0.0, 0.06]}
+    assert not _ball_calm({"ekf": {"velocity_blade_m_s": [0.0, 0.0, 0.0]}}, lifted, deploy, 0.02)
+    assert not _ball_calm({}, seen, deploy, 0.02)
+    assert _ball_calm({}, seen, SimpleNamespace(engage_max_speed_m_s=None), 0.02)

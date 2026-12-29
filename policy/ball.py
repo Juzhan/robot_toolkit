@@ -124,9 +124,13 @@ class WristBallDetector:
                  min_area_px: int = MIN_AREA_PX, min_fill: float = MIN_FILL, max_aspect: float = MAX_ASPECT,
                  radius_ratio_range=(0.7, 1.5), min_area_ratio: float = MIN_AREA_RATIO,
                  min_lift_clearance_m: float = MIN_LIFT_CLEARANCE_M,
-                 ellipse_centre=DEFAULT_ELLIPSE_CENTRE, ellipse_radii=DEFAULT_ELLIPSE_RADII):
+                 ellipse_centre=DEFAULT_ELLIPSE_CENTRE, ellipse_radii=DEFAULT_ELLIPSE_RADII,
+                 rest_height_m: float | None = None):
         self.K = np.asarray(K, float)
         self.T = np.asarray(T_camera_blade, float)
+        # Physical height of a resting ball centre in this blade frame (face offset + ball radius);
+        # None keeps the ball_radius plane. Resting detections are still reported at z = ball_radius.
+        self.rest_height = None if rest_height_m is None else float(rest_height_m)
         self.blade_radius = float(blade_radius_m)
         self.ball_radius = float(ball_radius_m)
         self.hsv_lo = np.asarray(hsv_lo, np.uint8)
@@ -203,9 +207,12 @@ class WristBallDetector:
             # when clearly airborne; the in-plane position always comes from the ray meeting the
             # horizontal plane at that height, which keeps it continuous.
             lift = float(ranged[2]) if ranged[2] > self.ball_radius + self.resting_margin_m else self.ball_radius
-            centre = self.on_blade((cx, cy), lift)
+            resting = lift == self.ball_radius
+            centre = self.on_blade((cx, cy), self.rest_height if resting and self.rest_height else lift)
             if centre is None:
                 continue
+            if resting:
+                centre[2] = self.ball_radius
             if (math.hypot(centre[0], centre[1]) > self.blade_radius + self.blade_edge_m
                     or not self.ball_radius - self.min_lift_clearance_m <= centre[2] <= self.flight_max_m):
                 continue
@@ -329,6 +336,10 @@ class RgbdBallDetector:
         self.T_world_optical = None
         self.roi = np.zeros((self.height, self.width), np.uint8)
         self.hull = np.zeros((4, 1, 2), np.int32)
+        self.wrist_T = None
+        self.wrist_origin = None
+        self.rest_height = None
+        self.wrist_resting_margin_m = RESTING_MARGIN_M
 
     def set_pose(self, T_camera_blade, T_world_optical=None) -> None:
         """Blade pose in the camera optical frame at the capture time of the next frame.
@@ -355,6 +366,47 @@ class RgbdBallDetector:
         else:
             self.hull = np.zeros((4, 1, 2), np.int32)
 
+    def set_wrist_measurement(self, T_camera_blade_wrist, rest_height_m, resting_margin_m: float = RESTING_MARGIN_M):
+        """Report resting balls in the wrist detector's blade measurement convention.
+
+        The wrist detector reports a resting ball on the plane ``ball_radius`` above the deploy blade
+        frame: its pixel ray meets that plane. The fixed camera's depth gives the true 3-D centre;
+        for a resting ball its height is ``rest_height_m`` in the blade frame (physical face plane
+        plus ball radius). Project the fixed camera's pixel ray through that resting plane, then along
+        the wrist camera's ray onto the measurement plane, so both cameras feed the policy the same
+        blade-frame coordinates.
+        """
+        T = np.asarray(T_camera_blade_wrist, float)
+        if T.shape != (4, 4):
+            raise ValueError("T_camera_blade_wrist must be 4x4")
+        self.wrist_T = T
+        self.wrist_origin = np.linalg.inv(T)[:3, 3]
+        self.rest_height = float(rest_height_m)
+        self.wrist_resting_margin_m = float(resting_margin_m)
+
+    def _wrist_convention(self, pixel, depth_centre):
+        """The blade-frame point the wrist detector would report for the ball at ``depth_centre``."""
+        if self.wrist_T is None or self.rest_height is None:
+            return depth_centre
+        if depth_centre[2] > self.ball_radius + self.wrist_resting_margin_m:
+            return depth_centre
+        cx, cy = pixel
+        ray = np.array([(cx - self.K[0, 2]) / self.K[0, 0], (cy - self.K[1, 2]) / self.K[1, 1], 1.0])
+        origin = self.inverse[:3, 3]
+        direction = self.inverse[:3, :3] @ ray
+        if abs(direction[2]) < 1e-6:
+            return depth_centre
+        distance = (self.rest_height - origin[2]) / direction[2]
+        if distance <= 0 or not math.isfinite(distance):
+            return depth_centre
+        resting = origin + distance * direction
+        wrist_origin = self.wrist_origin
+        dz = resting[2] - wrist_origin[2]
+        if abs(dz) < 1e-6:
+            return depth_centre
+        t = (self.ball_radius - wrist_origin[2]) / dz
+        return wrist_origin + t * (resting - wrist_origin)
+
     def view_angle_deg(self) -> float:
         return view_angle_deg(self.T)
 
@@ -362,8 +414,9 @@ class RgbdBallDetector:
         mask = cv2.inRange(cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV), self.hsv_lo, self.hsv_hi)
         mask = cv2.morphologyEx(cv2.bitwise_and(mask, self.roi), cv2.MORPH_OPEN, KERNEL)
         count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
-        if count <= 1:
-            return {"status": "not_seen"}
+        if count <= 1 or depth is None:
+            return {"status": "not_seen" if count <= 1 else "no_ball_over_blade"}
+        depth_array = np.asarray(depth, float)
         best = None
         for k in range(1, count):
             area = float(stats[k, cv2.CC_STAT_AREA])
@@ -372,23 +425,34 @@ class RgbdBallDetector:
                     or max(width, height) > self.max_aspect * min(width, height)):
                 continue
             x0, y0 = stats[k, cv2.CC_STAT_LEFT], stats[k, cv2.CC_STAT_TOP]
-            blob = (labels[y0:y0 + height, x0:x0 + width] == k).astype(np.uint8)
-            contour = max(cv2.findContours(blob, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0], key=len)
+            blob = labels[y0:y0 + height, x0:x0 + width] == k
+            depth_sub = depth_array[y0:y0 + height, x0:x0 + width]
+            valid = blob & (depth_sub > self.depth_range[0]) & (depth_sub < self.depth_range[1])
+            if int(valid.sum()) < max(5, int(0.1 * area)):
+                continue
+            # Drop background pixels of the same colour that touch the ball (an orange reflection or
+            # prop at a very different depth): a sphere's visible cap spans at most its diameter.
+            near = float(np.percentile(depth_sub[valid], 10))
+            kept = valid & (depth_sub <= near + 2.0 * self.ball_radius + 0.005)
+            area = float(kept.sum())
+            if area < self.min_area_px:
+                continue
+            rows, cols = np.nonzero(kept)
+            bbox_w = int(cols.max() - cols.min() + 1)
+            bbox_h = int(rows.max() - rows.min() + 1)
+            if (area / (bbox_w * bbox_h) < self.min_fill
+                    or max(bbox_w, bbox_h) > self.max_aspect * min(bbox_w, bbox_h)):
+                continue
+            sub = kept.astype(np.uint8)
+            contour = max(cv2.findContours(sub, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0], key=len)
             (cx, cy), radius_px = cv2.minEnclosingCircle(contour)
             cx, cy = cx + x0, cy + y0
-            if depth is None:
-                continue
-            depth = np.asarray(depth, float)
-            valid = depth[labels == k]
-            valid = valid[(valid > self.depth_range[0]) & (valid < self.depth_range[1])]
-            if valid.size < max(5, int(0.1 * area)):
-                continue
+            valid = depth_sub[kept]
             # Front-surface depth on the ray through the blob centre: the median over the whole
             # visible cap is deeper than the centre ray on an oblique sphere view.
-            ix, iy = int(round(cx)), int(round(cy))
+            ix, iy = int(round(cx - x0)), int(round(cy - y0))
             window = (slice(max(iy - 2, 0), iy + 3), slice(max(ix - 2, 0), ix + 3))
-            local = depth[window][labels[window] == k]
-            local = local[(local > self.depth_range[0]) & (local < self.depth_range[1])]
+            local = depth_sub[window][kept[window]]
             surface = float(np.median(local)) if local.size >= 3 else float(np.median(valid))
             ray = np.array([(cx - self.K[0, 2]) / self.K[0, 0], (cy - self.K[1, 2]) / self.K[1, 1], 1.0])
             point = ray * surface
@@ -410,9 +474,12 @@ class RgbdBallDetector:
             return {"status": "no_ball_over_blade"}
         area, (cx, cy), radius_px, centre, world, surface = best
         expected = math.pi * (self.focal * self.ball_radius / max(surface, 0.05)) ** 2
+        measured = self._wrist_convention((cx, cy), centre)
         result = {"status": "seen", "pixel": [float(cx), float(cy)], "radius_px": float(radius_px),
                   "area_px": area, "area_ratio": float(area / expected), "depth_m": surface,
-                  "on_blade_m": [float(v) for v in centre]}
+                  "on_blade_m": [float(v) for v in measured]}
+        if measured is not centre:
+            result["on_blade_depth_m"] = [float(v) for v in centre]
         if world is not None:
             result["world_m"] = [float(v) for v in world]
         return result
