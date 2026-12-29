@@ -263,6 +263,88 @@
         "wrist_cross_check": "board pose vs wrist camera 2026-12-16: 4.4 mm / 1.37 deg (previous 11-17 calibration: 12.5 mm / 1.89 deg)",
         "replaces": "ChArUco eye_to_hand 2026-11-17 (backup outside repo)"
       }
+    },
+    "side_camera": {
+      "name": "side_camera",
+      "intrinsics": [
+        [
+          602.931396484375,
+          0.0,
+          315.88018798828125
+        ],
+        [
+          0.0,
+          601.7064208984375,
+          250.82516479492188
+        ],
+        [
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "distortion": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "tcp_camera": null,
+      "base_camera": [
+        [
+          -0.622764872935706,
+          -0.028542319110830272,
+          -0.7818882586771264,
+          0.7121667934952027
+        ],
+        [
+          0.782365951181645,
+          -0.03320561757425898,
+          -0.6219332001052456,
+          0.3221187090629706
+        ],
+        [
+          -0.008211666640412174,
+          -0.9990409015557307,
+          0.043009830849459765,
+          0.40812825841678907
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "width": 640,
+      "height": 480,
+      "updated": "2026-12-28T18:11:05",
+      "meta": {
+        "hand_eye_mode": "eye_to_hand",
+        "method": "chained through external_camera: T_base_side = T_base_external * T_external_board * inv(T_side_board); Hybrid v3 board, 2 static poses x 5 frames, averaged",
+        "reprojection_px": {
+          "external": [
+            0.56,
+            0.36
+          ],
+          "side": [
+            0.34,
+            0.59
+          ]
+        },
+        "independent_verified": false,
+        "serial": "263022076011",
+        "note": "inherits external_camera calibration error; re-run as a direct eye-to-hand calibration if accuracy matters",
+        "poses_agreement": {
+          "translation_mm": [
+            2.0,
+            7.8,
+            5.6
+          ],
+          "rotation_deg": 1.08
+        }
+      }
     }
   }
 }

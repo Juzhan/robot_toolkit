@@ -95,6 +95,16 @@
         "depth": false,
         "infrared": true,
         "serial": "262522071417"
+      },
+      {
+        "kind": "realsense",
+        "name": "side_camera",
+        "width": 640,
+        "height": 480,
+        "fps": 60,
+        "depth": true,
+        "infrared": true,
+        "serial": "263022076011"
       }
     ]
   },

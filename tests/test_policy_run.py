@@ -662,6 +662,46 @@ def test_deploy_home_shift_with_tcp_blade(tmp_path):
         DeployConfig.from_dict({"calibration": str(calibration), "mount": str(mount), "home_shift_rad": shift})
 
 
+def test_piper_fixed_camera_deploy_configs_share_the_control_site_blade_transform():
+    """piper_pingpong_side/ext use T_tcp_blade relative to the station control site (0.12 m out of
+    link6), derived from the wrist mount and calibration, and the calibration's base_camera."""
+    from robot_toolkit.policy.runner import DeployConfig, load_geometry
+
+    root = Path(__file__).resolve().parents[1]
+    side_path = root / "configs" / "policy" / "piper_pingpong_side.json"
+    ext_path = root / "configs" / "policy" / "piper_pingpong_ext.json"
+    if not side_path.is_file() or not ext_path.is_file():
+        pytest.skip("Piper fixed-camera deploy configs not present")
+    side = DeployConfig.load(side_path)
+    ext = DeployConfig.load(ext_path)
+    assert side.camera == "side_camera" and ext.camera == "external_camera"
+    assert np.allclose(side.T_tcp_blade, ext.T_tcp_blade)
+    assert side.T_tcp_blade.shape == (4, 4)
+    rotation = side.T_tcp_blade[:3, :3]
+    assert np.allclose(rotation.T @ rotation, np.eye(3), atol=1e-6)
+    assert abs(np.linalg.det(rotation) - 1.0) < 1e-6
+    assert 0.10 < np.linalg.norm(side.T_tcp_blade[:3, 3]) < 0.20      # control site -> blade ~0.13 m
+    assert side.home_shift_rad is not None and np.linalg.norm(side.home_shift_rad) > 0.1
+    calibration = json.loads(side.calibration.read_text(encoding="utf-8"))
+    for deploy, camera in ((side, "side_camera"), (ext, "external_camera")):
+        geometry = load_geometry(deploy, 6)
+        assert geometry.camera_kind == "external"
+        assert geometry.T_control_blade is not None and np.allclose(geometry.T_control_blade, deploy.T_tcp_blade)
+        assert np.allclose(geometry.T_camera_blade,
+                           np.asarray(calibration["cameras"][camera]["base_camera"], float))
+    mount_path = Path("/home/jz/ws/StrangeLoop/data/real-robot/pingpong/mount.json")
+    task_path = root / "configs" / "tasks" / "piper_agent.json"
+    if not mount_path.is_file() or not task_path.is_file():
+        pytest.skip("Piper wrist mount or task config not available")
+    mount = json.loads(mount_path.read_text(encoding="utf-8"))
+    task = json.loads(task_path.read_text(encoding="utf-8"))
+    tcp_camera = np.asarray(calibration["cameras"]["wrist_camera"]["tcp_camera"], float)
+    T_tcp_control = np.asarray(task["agent"]["T_tcp_control"], float)
+    derived = np.linalg.inv(T_tcp_control) @ tcp_camera @ np.asarray(mount["T_camera_blade"], float)
+    assert np.allclose(side.T_tcp_blade, derived, atol=1e-6)
+    assert np.allclose(side.home_shift_rad, np.asarray(mount["home_shift_rad"], float))
+
+
 # --------------------------------------------------------------------------- external camera
 def _external_setup():
     """K, T_world_optical, T_world_control and T_tcp_blade for a fixed camera looking down at the blade."""

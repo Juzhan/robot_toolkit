@@ -166,9 +166,14 @@ def _check(args) -> int:
           + (f"  mount: {deploy.mount}" if deploy.mount else "  (T_tcp_blade)"))
     print("T_camera_blade:\n" + "\n".join("  " + " ".join(f"{v:+.6f}" for v in row)
                                           for row in geometry.T_camera_blade))
-    refused = angle > deploy.max_view_angle_deg
-    print(f"view angle: {angle:.2f} deg (max {deploy.max_view_angle_deg:.2f} deg) -> "
-          + ("REFUSED: blade is edge-on to the camera; the ball cannot be located" if refused else "ok"))
+    if geometry.camera_kind == "external":
+        refused = False
+        print(f"view angle: n/a offline (eye-to-hand {deploy.camera}; the runner measures the blade view "
+              f"angle on the first frame, max {deploy.max_view_angle_deg:.2f} deg)")
+    else:
+        refused = angle > deploy.max_view_angle_deg
+        print(f"view angle: {angle:.2f} deg (max {deploy.max_view_angle_deg:.2f} deg) -> "
+              + ("REFUSED: blade is edge-on to the camera; the ball cannot be located" if refused else "ok"))
     threshold = mount_check_threshold(deploy, geometry)
     print("mount check: " + (f"face={threshold[0]} min_iou={threshold[1]:.2f}" if threshold else "disabled"))
     detector = WristBallDetector(geometry.K, geometry.T_camera_blade, geometry.shape,
