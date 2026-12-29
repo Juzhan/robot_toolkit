@@ -132,7 +132,7 @@ Two more EKF formats deploy the 24-feature minimal tool-space observations from
 
 | format | action | decode |
 |---|---|---|
-| `tool_space_ekf_v1` (tiltcj) | 6 joint increments | `ACTION_STEP`, action EMA, `HOME +/- MAX_OFFSET`, joint limits (identical to `joint_delta_ekf_v1`) |
+| `tool_space_ekf_v1` (tiltcj, tcjq) | 6 joint increments | `ACTION_STEP`, action EMA, `HOME +/- MAX_OFFSET`, joint limits (identical to `joint_delta_ekf_v1`) |
 | `tool_space_ekf_tooldelta_v1` (float) | 6-DoF tool pose increment (`STEP`, `BOUNDS`, action EMA) | integrate into a target offset clamped to `+/-BOUNDS`, then the L3 damped-least-squares `ToolSpaceController.solve_offset` (joint-speed cap, joint limits, null-space) seeded by the previous joint target |
 
 The 24 inputs (`layers: [24, 256, 256, 6]`) in training order are:
@@ -142,6 +142,12 @@ The 24 inputs (`layers: [24, 256, 256, 6]`) in training order are:
 `tool_twist[lin]/linear_velocity_scale (3)`, `tool_twist[ang]/angular_velocity_scale (3)`,
 `tool_target_offset[pos]/position_scale (3)`, `tool_target_offset[rot]/rotation_scale (3)`,
 `leaky_integral (2)`.
+
+`tool_space_ekf_v1` has an optional 12-value joint block appended after `leaky_integral` for
+`my_scene_real_so101_tilt_c_jointact_q` (tcjq): `joint_offset/joint_scale` (6, `(q-HOME)/0.2 rad`)
+then `qd*joint_velocity_scale` (6, `qd*0.1`), giving 36 inputs (`layers: [36, 256, 256, 6]`). The
+manifest sets `observation.joint_features: true`, `joint_scale`, `joint_velocity_scale`; action
+and decode are identical to tiltcj. Bundles without the flag keep the 24-value layout.
 
 `pose_offset` is FK of the measured joints relative to HOME in HOME blade axes; `twist` is
 `J(q) qd` at the blade expressed in HOME axes; the target feature reconstructs the command target

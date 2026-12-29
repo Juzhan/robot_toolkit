@@ -182,6 +182,9 @@ class ToolSpaceEkfController(EkfJointDeltaController):
         if self.is_delta:
             self.action_step = np.asarray(bundle.action["step"], dtype=np.float32)
             self.action_bounds = np.asarray(bundle.action["bounds"], dtype=np.float32)
+        self.joint_features = bool(bundle.observation.get("joint_features", False))
+        if self.joint_features and self.is_delta:
+            raise ManifestError("joint_features is only supported for tool_space_ekf_v1")
         self.action_history = int(bundle.observation["action_history"])
         np32 = np.float32
         self.tool_t32 = np.asarray(tool_frame[0], dtype=np32).reshape(3)
@@ -312,6 +315,11 @@ class ToolSpaceEkfController(EkfJointDeltaController):
                             target_offset[:, 3:] / self.rotation_scale), -1)
         integral = leaky_integral(on_blade[:, :, :2] / blade_radius, elapsed, self.dt, self.integral_tau)
         parts = [ball_position, ball_velocity, pose, twist_scaled, target, integral]
+        if self.joint_features:
+            q_policy_t = torch.tensor(q_policy[None], dtype=torch.float32)
+            joint_offset = (q_policy_t - q_policy_t.new_tensor(self.home.tolist())) / self.joint_scale
+            joint_velocity = torch.tensor(self.qd[None], dtype=torch.float32) * self.joint_velocity_scale
+            parts.extend([joint_offset, joint_velocity])
         return torch.cat(parts, -1)[0].numpy().astype(np.float32)
 
     def decide(self, obs: np.ndarray, q: np.ndarray, record: dict) -> dict:

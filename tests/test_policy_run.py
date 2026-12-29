@@ -315,6 +315,10 @@ def test_observation_dim_layout():
     assert observation_dim(manifest) == 34
     manifest["observation"]["action_history"] = 1
     assert observation_dim(manifest) == 4 + 12 + 6 == 22
+    tool = {"format": "tool_space_ekf_v1", "joint_count": 6, "observation": {}}
+    assert observation_dim(tool) == 24
+    tool["observation"]["joint_features"] = True
+    assert observation_dim(tool) == 36
 
 
 # --------------------------------------------------------------------------- parity

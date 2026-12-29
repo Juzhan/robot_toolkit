@@ -33,8 +33,10 @@ POLICY_CONSTANTS_EKF = ("ACTION_STEP", "MAX_OFFSET", "ACTION_HISTORY", "ESTIMATE
 TOOL_SCALE_CONSTANTS = ("ACTION_DIM", "ESTIMATE_HISTORY", "ACTION_HISTORY", "INTEGRAL_TAU", "VELOCITY_SCALE",
                         "POSITION_SCALE", "ROTATION_SCALE", "LINEAR_VELOCITY_SCALE", "ANGULAR_VELOCITY_SCALE")
 POLICY_CONSTANTS_TOOL_JOINT = ("ACTION_STEP", "MAX_OFFSET") + TOOL_SCALE_CONSTANTS
+TOOL_JOINT_STATE_CONSTANTS = ("JOINT_POSITION_SCALE", "JOINT_VELOCITY_SCALE")
 POLICY_CONSTANTS_TOOL_DELTA = ("STEP", "BOUNDS") + TOOL_SCALE_CONSTANTS
 TOOL_FEATURES = ["ball_position", "ball_velocity", "pose", "twist_scaled", "target", "integral"]
+TOOL_FEATURES_JOINT_STATE = TOOL_FEATURES + ["joint_offset", "joint_velocity"]
 TOOL_FEATURE_ASSIGNMENTS_COMMON = {
     "on_blade": "ball.estimated_on_blade",
     "ball_position": "on_blade[:, -1, :2] / BLADE_RADIUS",
@@ -55,6 +57,10 @@ TOOL_FEATURE_ASSIGNMENTS_JOINT = {
     "upper": "torch.minimum(home + MAX_OFFSET, limits[..., 1])",
     "target_arm": "integrated_joint_target(history, obs.simulation.time, reset_joints, lower, upper)",
     "target_offset": "tool.measured_offset(target_arm)",
+}
+TOOL_FEATURE_ASSIGNMENTS_JOINT_STATE = {
+    "joint_offset": "(joints - joints.new_tensor(HOME)) / JOINT_POSITION_SCALE",
+    "joint_velocity": "arm.joint_velocity[:, :6] * JOINT_VELOCITY_SCALE",
 }
 TOOL_FEATURE_ASSIGNMENTS_DELTA = {
     "pose_offset": "kinematics.measured_offset(carrier.position, carrier.orientation)",
@@ -569,8 +575,19 @@ class _Resolver:
         raise SnapshotError(f"{self.where}: unsupported constant expression {ast.unparse(node)!r}")
 
 
+def reads_joint_features(policy_path: Path) -> bool:
+    """True when the snapshot's tool-space features append joint_offset and joint_velocity (36 values)."""
+    if not policy_path.is_file():
+        return False
+    try:
+        _, flat_call = _policy_functions(policy_path)
+    except SnapshotError:
+        return False
+    return [ast.unparse(argument) for argument in flat_call.args] == TOOL_FEATURES_JOINT_STATE
+
+
 def reads_tool_space(policy_path: Path) -> str | None:
-    """Detect a 24-feature tool-space policy snapshot; returns its format or None."""
+    """Detect a 24/36-feature tool-space policy snapshot; returns its format or None."""
     if not policy_path.is_file():
         return None
     try:
@@ -578,10 +595,13 @@ def reads_tool_space(policy_path: Path) -> str | None:
     except SnapshotError:
         return None
     args = [ast.unparse(argument) for argument in flat_call.args]
-    if args != TOOL_FEATURES:
+    if args not in (TOOL_FEATURES, TOOL_FEATURES_JOINT_STATE):
         return None
     assignments = _module_assignments(policy_path)
     if "STEP" in assignments and "BOUNDS" in assignments:
+        if args == TOOL_FEATURES_JOINT_STATE:
+            raise SnapshotError(f"{policy_path}: the joint_offset/joint_velocity feature block is only "
+                                "implemented for tool_space_ekf_v1 (joint action), not tool-delta")
         return FORMAT_TOOL_DELTA
     if "ACTION_STEP" in assignments and "MAX_OFFSET" in assignments:
         return FORMAT_TOOL_JOINT
@@ -589,16 +609,19 @@ def reads_tool_space(policy_path: Path) -> str | None:
                         "nor tool-delta (STEP/BOUNDS) action constants were found")
 
 
-def _check_features_tool(policy_path: Path, fmt: str) -> None:
+def _check_features_tool(policy_path: Path, fmt: str, joint_features: bool = False) -> None:
     functions, flat_call = _policy_functions(policy_path)
     args = [ast.unparse(argument) for argument in flat_call.args]
-    if args != TOOL_FEATURES:
-        raise SnapshotError(f"{policy_path}: features() flat(...) order is {args}, expected {TOOL_FEATURES}")
+    expected_args = TOOL_FEATURES_JOINT_STATE if joint_features else TOOL_FEATURES
+    if args != expected_args:
+        raise SnapshotError(f"{policy_path}: features() flat(...) order is {args}, expected {expected_args}")
     expected = dict(TOOL_FEATURE_ASSIGNMENTS_COMMON)
     if fmt == FORMAT_TOOL_DELTA:
         expected.update(TOOL_FEATURE_ASSIGNMENTS_DELTA)
     else:
         expected.update(TOOL_FEATURE_ASSIGNMENTS_JOINT)
+        if joint_features:
+            expected.update(TOOL_FEATURE_ASSIGNMENTS_JOINT_STATE)
     features = functions["features"]
     for name, expression in expected.items():
         value = _assignment(features, name)
@@ -894,9 +917,12 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
     paddle = _module_constants(experiment_dir / "paddle.py", PADDLE_CONSTANTS)
     policy_path = experiment_dir / "policy.py"
     tool_format = reads_tool_space(policy_path)
+    joint_features = tool_format == FORMAT_TOOL_JOINT and reads_joint_features(policy_path)
     ekf = reads_estimator(policy_path)
     if tool_format is not None:
         constants = POLICY_CONSTANTS_TOOL_DELTA if tool_format == FORMAT_TOOL_DELTA else POLICY_CONSTANTS_TOOL_JOINT
+        if joint_features:
+            constants = constants + TOOL_JOINT_STATE_CONSTANTS
         policy = _module_constants(policy_path, constants)
     else:
         policy = _module_constants(policy_path, POLICY_CONSTANTS_EKF if ekf else POLICY_CONSTANTS)
@@ -914,8 +940,11 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
     if tool_format is not None:
         if policy["ACTION_DIM"] != 6:
             raise SnapshotError(f"{policy_path}: ACTION_DIM must be 6, got {policy['ACTION_DIM']!r}")
-        for key in ("VELOCITY_SCALE", "POSITION_SCALE", "ROTATION_SCALE", "LINEAR_VELOCITY_SCALE",
-                    "ANGULAR_VELOCITY_SCALE"):
+        scale_keys = ["VELOCITY_SCALE", "POSITION_SCALE", "ROTATION_SCALE", "LINEAR_VELOCITY_SCALE",
+                      "ANGULAR_VELOCITY_SCALE"]
+        if joint_features:
+            scale_keys += list(TOOL_JOINT_STATE_CONSTANTS)
+        for key in scale_keys:
             value = policy[key]
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) \
                     or float(value) <= 0:
@@ -1006,7 +1035,7 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
                             f"paddle.py DECISION_DT {paddle['DECISION_DT']}")
 
     if tool_format is not None:
-        _check_features_tool(policy_path, tool_format)
+        _check_features_tool(policy_path, tool_format, joint_features)
         tool_space, l3, robot = _derive_tool_space(experiment_dir, run_dir, tool_format, home)
     else:
         obs_attrs = (_check_features_ekf if ekf else _check_features)(policy_path)
@@ -1033,6 +1062,10 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
             "integral_tau_s": float(policy["INTEGRAL_TAU"]),
             "estimate_history": int(policy["ESTIMATE_HISTORY"]),
         }
+        if joint_features:
+            observation["joint_features"] = True
+            observation["joint_scale"] = float(policy["JOINT_POSITION_SCALE"])
+            observation["joint_velocity_scale"] = float(policy["JOINT_VELOCITY_SCALE"])
         if tool_format == FORMAT_TOOL_DELTA:
             action = {"step": [float(v) for v in policy["STEP"]], "bounds": [float(v) for v in policy["BOUNDS"]],
                       "ema": float(action_ema)}

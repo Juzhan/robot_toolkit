@@ -48,6 +48,7 @@ OBSERVATION_KEYS_EKF = ("blade_radius_m", "ball_radius_m", "velocity_scale", "st
 OBSERVATION_KEYS_TOOL = ("blade_radius_m", "ball_radius_m", "velocity_scale", "position_scale",
                          "rotation_scale", "linear_velocity_scale", "angular_velocity_scale",
                          "joint_velocity_smoothing", "action_history", "integral_tau_s", "estimate_history")
+OBSERVATION_KEYS_TOOL_OPTIONAL = ("joint_features", "joint_scale", "joint_velocity_scale")
 ACTION_KEYS = ("step_rad", "ema", "max_offset_rad")
 ACTION_KEYS_TOOL_DELTA = ("step", "bounds", "ema")
 TOOL_SPACE_KEYS = ("chain", "joint_limits", "home_position", "home_rotation")
@@ -109,9 +110,16 @@ def is_tool_delta(manifest: dict) -> bool:
     return manifest.get("format") == FORMAT_TOOL_DELTA
 
 
+def has_joint_features(manifest: dict) -> bool:
+    """True when the tool-space observation appends (q - HOME) / joint_scale and qd * joint_velocity_scale."""
+    return bool(manifest.get("observation", {}).get("joint_features", False))
+
+
 def observation_dim(manifest: dict) -> int:
     """Length of the observation vector implied by ``format``, ``joint_count`` and ``observation``."""
     if is_tool_space(manifest):
+        if has_joint_features(manifest):
+            return TOOL_OBS_DIM + 2 * int(manifest.get("joint_count", 6))
         return TOOL_OBS_DIM
     n = manifest["joint_count"]
     obs = manifest["observation"]
@@ -125,11 +133,15 @@ def observation_dim(manifest: dict) -> int:
 def observation_layout(manifest: dict) -> list[tuple[str, int]]:
     """Ordered ``(name, size)`` blocks of the observation vector."""
     if is_tool_space(manifest):
-        return [("ekf_on_blade[uw]/blade_radius", 2), ("ekf_velocity_blade[uw]/velocity_scale", 2),
-                ("tool_pose_offset[pos]/position_scale", 3), ("tool_pose_offset[rot]/rotation_scale", 3),
-                ("tool_twist[lin]/linear_velocity_scale", 3), ("tool_twist[ang]/angular_velocity_scale", 3),
-                ("tool_target_offset[pos]/position_scale", 3), ("tool_target_offset[rot]/rotation_scale", 3),
-                ("leaky_integral", 2)]
+        blocks = [("ekf_on_blade[uw]/blade_radius", 2), ("ekf_velocity_blade[uw]/velocity_scale", 2),
+                  ("tool_pose_offset[pos]/position_scale", 3), ("tool_pose_offset[rot]/rotation_scale", 3),
+                  ("tool_twist[lin]/linear_velocity_scale", 3), ("tool_twist[ang]/angular_velocity_scale", 3),
+                  ("tool_target_offset[pos]/position_scale", 3), ("tool_target_offset[rot]/rotation_scale", 3),
+                  ("leaky_integral", 2)]
+        if has_joint_features(manifest):
+            n = int(manifest.get("joint_count", 6))
+            blocks += [("joint_offset/joint_scale", n), ("qd*joint_velocity_scale", n)]
+        return blocks
     n = manifest["joint_count"]
     obs = manifest["observation"]
     if is_ekf(manifest):
@@ -295,9 +307,24 @@ def validate_manifest(manifest, *, require_network: bool = True, require_source:
 
     obs = _require_mapping(manifest["observation"], "manifest.observation")
     if tool:
-        _require_keys(obs, OBSERVATION_KEYS_TOOL, "manifest.observation")
+        _require_keys(obs, OBSERVATION_KEYS_TOOL, "manifest.observation", optional=OBSERVATION_KEYS_TOOL_OPTIONAL)
         positive = ["blade_radius_m", "ball_radius_m", "velocity_scale", "position_scale", "rotation_scale",
                     "linear_velocity_scale", "angular_velocity_scale"]
+        joint_features = obs.get("joint_features", False)
+        if not isinstance(joint_features, bool):
+            raise ManifestError(f"manifest.observation.joint_features must be a boolean, got {joint_features!r}")
+        if joint_features:
+            if delta:
+                raise ManifestError("manifest.observation.joint_features is only supported for tool_space_ekf_v1")
+            for key in ("joint_scale", "joint_velocity_scale"):
+                if key not in obs:
+                    raise ManifestError(f"manifest.observation: missing key {key!r} for joint_features")
+                if _number(obs[key], f"manifest.observation.{key}") <= 0:
+                    raise ManifestError(f"manifest.observation.{key} must be > 0, got {obs[key]!r}")
+        else:
+            for key in ("joint_scale", "joint_velocity_scale"):
+                if key in obs and _number(obs[key], f"manifest.observation.{key}") <= 0:
+                    raise ManifestError(f"manifest.observation.{key} must be > 0, got {obs[key]!r}")
         smoothing_keys = ("joint_velocity_smoothing",)
         for key in positive:
             if _number(obs[key], f"manifest.observation.{key}") <= 0:
