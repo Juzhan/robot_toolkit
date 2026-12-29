@@ -7,7 +7,8 @@ so101-format export; the primary source is the training checkpoint itself (see `
 
 Four observation formats exist: ``joint_delta_v1`` (ball position + finite-difference velocity),
 ``joint_delta_ekf_v1`` (the shared ball EKF's position, velocity, standard deviation and age),
-``tool_space_ekf_v1`` (24 tool-space features, joint-increment action) and
+``tool_space_ekf_v1`` (24 tool-space features, joint-increment action; opt-in ``layout: "joint_only"``
+24 or 18 features, and ``action.mode: "absolute_ema"`` absolute joint-target EMA decode) and
 ``tool_space_ekf_tooldelta_v1`` (24 tool-space features, 6-DoF tool pose increment decoded through
 the L3 tool-space IK). All EKF formats share ``estimator.json`` (the training scene's estimator
 settings), ``estimation/`` (the training estimator source, hash-checked, see ``policy.estimator``)
@@ -58,6 +59,10 @@ OBSERVATION_KEYS_TOOL_JOINT_ONLY = ("blade_radius_m", "ball_radius_m", "velocity
                                     "target_source", "joint_velocity_source", "joint_history")
 ACTION_KEYS = ("step_rad", "ema", "max_offset_rad")
 ACTION_KEYS_TOOL_DELTA = ("step", "bounds", "ema")
+# Opt-in absolute EMA action (reBot EmaJointTargets style): raw [-1, 1] -> HOME + window * clip(raw) clamped to the
+# joint limits, then target = alpha * target + (1 - alpha) * previous target (previous = measured joints at reset).
+ACTION_KEYS_ABSOLUTE = ("mode", "window_rad", "alpha")
+ACTION_MODES = ("incremental", "absolute_ema")
 TOOL_SPACE_KEYS = ("chain", "joint_limits", "home_position", "home_rotation")
 CHAIN_KEYS = ("links", "tool")
 L3_KEYS = ("max_joint_step", "damping", "iterations", "null_gain", "max_tilt", "iteration_max_step",
@@ -133,8 +138,19 @@ def uses_joint_only_layout(manifest: dict) -> bool:
 
 
 def target_source(manifest: dict) -> str:
-    """Where the tool target feature comes from: 'history' (default) or 'state' (controller target)."""
+    """Where the tool target feature comes from: 'history' (default), 'state' (controller target) or 'none'
+    (the 18-feature absolute-EMA joint-only layout, no carried target)."""
     return str(manifest.get("observation", {}).get("target_source", "history"))
+
+
+def action_mode(manifest: dict) -> str:
+    """Action decode mode: 'incremental' (default) or 'absolute_ema' (HOME +/- window, EMA target)."""
+    return str(manifest.get("action", {}).get("mode", "incremental"))
+
+
+def uses_absolute_ema_action(manifest: dict) -> bool:
+    """True for the opt-in reBot EmaJointTargets-style absolute joint-target action."""
+    return action_mode(manifest) == "absolute_ema"
 
 
 def observation_dim(manifest: dict) -> int:
@@ -142,7 +158,7 @@ def observation_dim(manifest: dict) -> int:
     if is_tool_space(manifest):
         n = int(manifest.get("joint_count", 6))
         if uses_joint_only_layout(manifest):
-            return 6 + 3 * n
+            return 6 + 2 * n if target_source(manifest) == "none" else 6 + 3 * n
         if has_joint_features(manifest):
             return TOOL_OBS_DIM + 2 * n
         return TOOL_OBS_DIM
@@ -160,6 +176,10 @@ def observation_layout(manifest: dict) -> list[tuple[str, int]]:
     if is_tool_space(manifest):
         n = int(manifest.get("joint_count", 6))
         if uses_joint_only_layout(manifest):
+            if target_source(manifest) == "none":
+                return [("ekf_on_blade[uw]/blade_radius", 2), ("ekf_velocity_blade[uw]/velocity_scale", 2),
+                        ("leaky_integral", 2), ("joint_offset/joint_scale", n),
+                        ("qd*joint_velocity_scale", n)]
             return [("ekf_on_blade[uw]/blade_radius", 2), ("ekf_velocity_blade[uw]/velocity_scale", 2),
                     ("joint_target_offset/joint_scale", n), ("leaky_integral", 2),
                     ("joint_offset/joint_scale", n), ("qd*joint_velocity_scale", n)]
@@ -353,18 +373,22 @@ def validate_manifest(manifest, *, require_network: bool = True, require_source:
         if not isinstance(joint_features, bool):
             raise ManifestError(f"manifest.observation.joint_features must be a boolean, got {joint_features!r}")
         source = obs.get("target_source", "history")
-        if source not in ("history", "state"):
-            raise ManifestError(f"manifest.observation.target_source must be 'history' or 'state', got {source!r}")
+        if source not in ("history", "state", "none"):
+            raise ManifestError(f"manifest.observation.target_source must be 'history', 'state' or 'none', "
+                                f"got {source!r}")
         if source == "state":
             if delta:
                 raise ManifestError("manifest.observation.target_source 'state' is only supported for tool_space_ekf_v1")
             if not joint_features:
                 raise ManifestError("manifest.observation.target_source 'state' requires joint_features")
+        if source == "none" and (delta or not joint_only):
+            raise ManifestError("manifest.observation.target_source 'none' is only supported for the joint_only "
+                                "layout of tool_space_ekf_v1")
         if joint_only:
             if not joint_features:
                 raise ManifestError("manifest.observation.layout 'joint_only' requires joint_features true")
-            if source != "state":
-                raise ManifestError("manifest.observation.layout 'joint_only' requires target_source 'state'")
+            if source not in ("state", "none"):
+                raise ManifestError("manifest.observation.layout 'joint_only' requires target_source 'state' or 'none'")
         if joint_features:
             if delta:
                 raise ManifestError("manifest.observation.joint_features is only supported for tool_space_ekf_v1")
@@ -427,31 +451,50 @@ def validate_manifest(manifest, *, require_network: bool = True, require_source:
         if not 0.0 <= value <= 1.0:
             raise ManifestError(f"manifest.observation.{key} must be in [0, 1], got {value}")
     history = _integer(obs["action_history"], "manifest.observation.action_history")
-    if tool and obs.get("target_source", "history") == "state":
+    if tool and obs.get("target_source", "history") in ("state", "none"):
         if history != 0:
-            raise ManifestError(f"manifest.observation.action_history must be 0 for target_source 'state', got {history}")
+            raise ManifestError(f"manifest.observation.action_history must be 0 for target_source "
+                                f"'{obs.get('target_source')}', got {history}")
     elif history < 1:
         raise ManifestError(f"manifest.observation.action_history must be >= 1, got {history}")
 
     action = _require_mapping(manifest["action"], "manifest.action")
-    if delta:
-        _require_keys(action, ACTION_KEYS_TOOL_DELTA, "manifest.action")
-        for key in ("step", "bounds"):
-            values = action[key]
-            if not isinstance(values, list) or len(values) != 6:
-                raise ManifestError(f"manifest.action.{key} must be a list of 6 numbers")
-            for index, value in enumerate(values):
-                if _number(value, f"manifest.action.{key}[{index}]") <= 0:
-                    raise ManifestError(f"manifest.action.{key}[{index}] must be > 0")
+    mode = action.get("mode", "incremental")
+    if mode not in ACTION_MODES:
+        raise ManifestError(f"manifest.action.mode must be one of {list(ACTION_MODES)}, got {mode!r}")
+    if mode == "absolute_ema":
+        _require_keys(action, ACTION_KEYS_ABSOLUTE, "manifest.action")
+        if _number(action["window_rad"], "manifest.action.window_rad") <= 0:
+            raise ManifestError(f"manifest.action.window_rad must be > 0, got {action['window_rad']!r}")
+        ema = _number(action["alpha"], "manifest.action.alpha")
+        if not 0.0 < ema <= 1.0:
+            raise ManifestError(f"manifest.action.alpha must be in (0, 1], got {ema}")
+        if not tool or delta:
+            raise ManifestError("manifest.action.mode 'absolute_ema' is only supported for tool_space_ekf_v1")
+        if obs.get("layout", "tool_space") != "joint_only" or obs.get("target_source") != "none":
+            raise ManifestError("manifest.action.mode 'absolute_ema' requires observation.layout 'joint_only' and "
+                                "observation.target_source 'none'")
     else:
-        _require_keys(action, ACTION_KEYS, "manifest.action")
-        if _number(action["step_rad"], "manifest.action.step_rad") <= 0:
-            raise ManifestError(f"manifest.action.step_rad must be > 0, got {action['step_rad']!r}")
-        if _number(action["max_offset_rad"], "manifest.action.max_offset_rad") <= 0:
-            raise ManifestError("manifest.action.max_offset_rad must be > 0")
-    ema = _number(action["ema"], "manifest.action.ema")
-    if not 0.0 < ema <= 1.0:
-        raise ManifestError(f"manifest.action.ema must be in (0, 1], got {ema}")
+        if delta:
+            _require_keys(action, ACTION_KEYS_TOOL_DELTA, "manifest.action")
+            for key in ("step", "bounds"):
+                values = action[key]
+                if not isinstance(values, list) or len(values) != 6:
+                    raise ManifestError(f"manifest.action.{key} must be a list of 6 numbers")
+                for index, value in enumerate(values):
+                    if _number(value, f"manifest.action.{key}[{index}]") <= 0:
+                        raise ManifestError(f"manifest.action.{key}[{index}] must be > 0")
+        else:
+            _require_keys(action, ACTION_KEYS, "manifest.action", optional=("mode",))
+            if _number(action["step_rad"], "manifest.action.step_rad") <= 0:
+                raise ManifestError(f"manifest.action.step_rad must be > 0, got {action['step_rad']!r}")
+            if _number(action["max_offset_rad"], "manifest.action.max_offset_rad") <= 0:
+                raise ManifestError("manifest.action.max_offset_rad must be > 0")
+        ema = _number(action["ema"], "manifest.action.ema")
+        if not 0.0 < ema <= 1.0:
+            raise ManifestError(f"manifest.action.ema must be in (0, 1], got {ema}")
+    if tool and not delta and obs.get("target_source") == "none" and mode != "absolute_ema":
+        raise ManifestError("manifest.observation.target_source 'none' requires action.mode 'absolute_ema'")
 
     if tool:
         _validate_tool_space(manifest["tool_space"], n, "manifest.tool_space")

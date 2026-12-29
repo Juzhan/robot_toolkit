@@ -1,0 +1,115 @@
+{
+  "station_url": "http://127.0.0.1:8770",
+  "camera": "side_camera",
+  "calibration": "configs/calibration/piper_x_wrist_d435.json",
+  "ball": {
+    "hsv_lo": [
+      10,
+      150,
+      110
+    ],
+    "hsv_hi": [
+      32,
+      255,
+      255
+    ]
+  },
+  "gripper": {
+    "mode": "hold",
+    "force": 3.0,
+    "width_range": [
+      0.015,
+      0.065
+    ],
+    "held_max_width": 0.0345,
+    "max_drift": 0.003
+  },
+  "mount_check": {
+    "face": "red",
+    "min_iou": 0.65
+  },
+  "servo": {
+    "rate_hz": 100,
+    "max_speed_rad_s": 3.0,
+    "hold_timeout_s": 0.15,
+    "contact_stop": false
+  },
+  "target_lpf_s": 0.0,
+  "max_home_move_rad": 1.3,
+  "home_speed_rad_s": 0.8,
+  "arm_frames": 3,
+  "max_lost_s": 0.8,
+  "short_dropout_ticks": 2,
+  "limit_spare_rad": 0.02,
+  "max_refused": 3,
+  "max_view_angle_deg": 85,
+  "output_root": "outputs/policy_runs",
+  "T_tcp_blade": [
+    [
+      0.005389,
+      -0.999392,
+      -0.034459,
+      -0.003231
+    ],
+    [
+      0.050949,
+      0.03469,
+      -0.998099,
+      0.002792
+    ],
+    [
+      0.998687,
+      0.003623,
+      0.051105,
+      0.115717
+    ],
+    [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "home_shift_rad": [
+    0.0,
+    0.0,
+    0.0,
+    -0.07672952530128682,
+    -0.0010597045641779906,
+    0.0948768163375797
+  ],
+  "estimator": {
+    "max_blind_s": 0.1,
+    "max_image_age_s": 0.5,
+    "fallback_image_age_s": 0.0667
+  },
+  "notes": "Fixed eye-to-hand side_camera (RealSense D435, metric depth, ~15 ms RGB-D capture on this host) for the Piper ping-pong paddle. T_tcp_blade = inv(T_tcp_control) @ tcp_camera @ T_camera_blade: the wrist calibration piper_x_wrist_d435.json stores tcp_camera from link6 flange, while T_world_control sits T_tcp_control (0.12 m along flange +z) out of the flange. 2026-12-29 23:20: side_camera base_camera re-calibrated directly with end-effector tags (0.92 px); the earlier camera_extrinsics_adjust (fitted to the wrist readings) and the wrist-convention emulation were removed: the side path reports the depth-measured ball centre in the FK blade frame. camera_extrinsics_adjust = new base_camera @ inv(the station's loaded base_camera) until the station restarts with the new calibration (then set it to identity/remove). 2026-12-29 23:25: T_tcp_blade re-fitted from side_camera depth of the red face over 9 arm poses in the control frame (plane rms 2.0 mm, rim circle radius 80.7 mm): origin on the face centre, z its normal, x the previous x projected; vs the wrist-derived frame the face centre is (-15.2, +7.8, +6.7) mm and the normal 3.3 deg off.",
+  "camera_extrinsics_adjust": [
+    [
+      0.99999845,
+      -0.00164682,
+      -0.00028286,
+      -0.00540977
+    ],
+    [
+      0.00164985,
+      0.99993453,
+      0.01135736,
+      -0.00353985
+    ],
+    [
+      0.00026465,
+      -0.01135792,
+      0.99993563,
+      9.113e-05
+    ],
+    [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "engage_max_speed_m_s": 0.35,
+  "engage_calm_frames": 3
+}

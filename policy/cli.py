@@ -110,6 +110,8 @@ def _check(args) -> int:
     if bundle.is_tool_delta:
         print(f"action: step={np.round(bundle.action['step'], 5).tolist()} "
               f"bounds={np.round(bundle.action['bounds'], 5).tolist()} ema={bundle.action['ema']}")
+    elif bundle.action.get("mode") == "absolute_ema":
+        print(f"action: mode=absolute_ema window_rad={bundle.action['window_rad']} alpha={bundle.action['alpha']}")
     else:
         print(f"action: step_rad={bundle.action['step_rad']} ema={bundle.action['ema']} "
               f"max_offset_rad={bundle.action['max_offset_rad']}")

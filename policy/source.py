@@ -40,11 +40,16 @@ POLICY_CONSTANTS_TOOL_TARGET_STATE_FD = POLICY_CONSTANTS_TOOL_TARGET_STATE + ("J
 POLICY_CONSTANTS_TOOL_JOINT_ONLY_FD = (("ACTION_STEP", "MAX_OFFSET", "ACTION_DIM", "ESTIMATE_HISTORY",
                                         "INTEGRAL_TAU", "VELOCITY_SCALE") + TOOL_JOINT_STATE_CONSTANTS
                                        + ("JOINT_HISTORY", "QD_ALPHA"))
+# 18-feature absolute-EMA joint-only layout: no carried target, no ACTION_STEP/ACTION_HISTORY.
+POLICY_CONSTANTS_TOOL_JOINT_ONLY_ABS = (("ACTION_MODE", "MAX_OFFSET", "EMA_ALPHA", "ACTION_DIM", "ESTIMATE_HISTORY",
+                                         "INTEGRAL_TAU", "VELOCITY_SCALE") + TOOL_JOINT_STATE_CONSTANTS
+                                        + ("JOINT_HISTORY", "QD_ALPHA"))
 POLICY_CONSTANTS_TOOL_DELTA = ("STEP", "BOUNDS") + TOOL_SCALE_CONSTANTS
 TOOL_FEATURES = ["ball_position", "ball_velocity", "pose", "twist_scaled", "target", "integral"]
 TOOL_FEATURES_JOINT_STATE = TOOL_FEATURES + ["joint_offset", "joint_velocity"]
 TOOL_FEATURES_JOINT_ONLY = ["ball_position", "ball_velocity", "target_joint", "integral", "joint_offset",
                             "joint_velocity"]
+TOOL_FEATURES_JOINT_ONLY_ABS = ["ball_position", "ball_velocity", "integral", "joint_offset", "joint_velocity"]
 TOOL_FEATURE_ASSIGNMENTS_JOINT_ONLY_FD = {
     "on_blade": "ball.estimated_on_blade",
     "ball_position": "on_blade[:, -1, :2] / BLADE_RADIUS",
@@ -55,6 +60,17 @@ TOOL_FEATURE_ASSIGNMENTS_JOINT_ONLY_FD = {
     "reset": "obs.simulation.time[:, 0] <= DECISION_DT / 2",
     "target_arm": "torch.where(reset[:, None], joints, obs.executor.output[:, :6])",
     "target_joint": "(target_arm - joints.new_tensor(HOME)) / JOINT_POSITION_SCALE",
+    "integral": "leaky_integral(on_blade[:, :, :2] / BLADE_RADIUS, obs.simulation.time)",
+    "joint_offset": "(joints - joints.new_tensor(HOME)) / JOINT_POSITION_SCALE",
+    "joint_velocity": "velocity * JOINT_VELOCITY_SCALE",
+}
+TOOL_FEATURE_ASSIGNMENTS_JOINT_ONLY_ABS_FD = {
+    "on_blade": "ball.estimated_on_blade",
+    "ball_position": "on_blade[:, -1, :2] / BLADE_RADIUS",
+    "ball_velocity": "ball.estimated_velocity_blade[:, :2] / VELOCITY_SCALE",
+    "joint_history": "arm.joint_position",
+    "joints": "joint_history[:, -1, :6]",
+    "velocity": "filtered_joint_velocity(joint_history[..., :6])",
     "integral": "leaky_integral(on_blade[:, :, :2] / BLADE_RADIUS, obs.simulation.time)",
     "joint_offset": "(joints - joints.new_tensor(HOME)) / JOINT_POSITION_SCALE",
     "joint_velocity": "velocity * JOINT_VELOCITY_SCALE",
@@ -133,6 +149,29 @@ TARGET_INTEGRATOR_STATEMENTS = (
     "self.targets = target",
     "grip = joints.new_tensor(GRIP).expand(joints.shape[0], -1)",
     "return torch.cat([target, grip], -1)",
+)
+EMA_TARGET_INTEGRATOR_STATEMENTS = (
+    "arm = obs.piper_x",
+    "joints = arm.joint_position",
+    "limits = arm.joint_limits[:, :6]",
+    "time = obs.simulation.time[:, 0]",
+    "action = obs.policy.output.clamp(-1.0, 1.0)",
+    "self.targets = torch.zeros(joints.shape[0], 6, device=joints.device, dtype=joints.dtype)",
+    "self.last_time = torch.full_like(time, float('inf'))",
+    "fresh = time <= self.last_time + 1e-6",
+    "self.last_time = time.clone()",
+    "home = joints.new_tensor(HOME)",
+    "lower = torch.maximum(home - MAX_OFFSET, limits[..., 0])",
+    "upper = torch.minimum(home + MAX_OFFSET, limits[..., 1])",
+    "previous = torch.where(fresh[:, None], joints[:, :6], self.targets)",
+    "previous = torch.minimum(torch.maximum(previous, lower), upper)",
+    "target = home + MAX_OFFSET * action",
+    "target = torch.minimum(torch.maximum(target, lower), upper)",
+    "ema = EMA_ALPHA * target + (1.0 - EMA_ALPHA) * previous",
+    "ema = torch.minimum(torch.maximum(ema, lower), upper)",
+    "self.targets = ema",
+    "grip = joints.new_tensor(GRIP).expand(joints.shape[0], -1)",
+    "return torch.cat([ema, grip], -1)",
 )
 TOOL_FEATURE_ASSIGNMENTS_DELTA = {
     "pose_offset": "kinematics.measured_offset(carrier.position, carrier.orientation)",
@@ -667,12 +706,26 @@ def reads_joint_features(policy_path: Path) -> bool:
     except SnapshotError:
         return False
     return [ast.unparse(argument) for argument in flat_call.args] in (TOOL_FEATURES_JOINT_STATE,
-                                                                     TOOL_FEATURES_JOINT_ONLY)
+                                                                     TOOL_FEATURES_JOINT_ONLY,
+                                                                     TOOL_FEATURES_JOINT_ONLY_ABS)
+
+
+def reads_joint_only_abs(policy_path: Path) -> bool:
+    """True for the 18-feature joint-only layout without the carried target and ACTION_MODE 'absolute_ema'."""
+    if not policy_path.is_file():
+        return False
+    try:
+        _, flat_call = _policy_functions(policy_path)
+        mode = _module_constants(policy_path, ("ACTION_MODE",))["ACTION_MODE"]
+    except SnapshotError:
+        return False
+    return ([ast.unparse(argument) for argument in flat_call.args] == TOOL_FEATURES_JOINT_ONLY_ABS
+            and mode == "absolute_ema")
 
 
 def reads_fd_joint_velocity(policy_path: Path) -> bool:
-    """True when a target-state snapshot computes joint velocity with the FD+EMA feature function."""
-    if not reads_target_state(policy_path):
+    """True when a target-state or absolute-EMA snapshot computes joint velocity with the FD+EMA feature function."""
+    if not (reads_target_state(policy_path) or reads_joint_only_abs(policy_path)):
         return False
     try:
         functions, _ = _policy_functions(policy_path)
@@ -705,14 +758,19 @@ def reads_tool_space(policy_path: Path) -> str | None:
     except SnapshotError:
         return None
     args = [ast.unparse(argument) for argument in flat_call.args]
-    if args not in (TOOL_FEATURES, TOOL_FEATURES_JOINT_STATE, TOOL_FEATURES_JOINT_ONLY):
+    if args not in (TOOL_FEATURES, TOOL_FEATURES_JOINT_STATE, TOOL_FEATURES_JOINT_ONLY, TOOL_FEATURES_JOINT_ONLY_ABS):
         return None
     assignments = _module_assignments(policy_path)
     if "STEP" in assignments and "BOUNDS" in assignments:
-        if args in (TOOL_FEATURES_JOINT_STATE, TOOL_FEATURES_JOINT_ONLY):
+        if args in (TOOL_FEATURES_JOINT_STATE, TOOL_FEATURES_JOINT_ONLY, TOOL_FEATURES_JOINT_ONLY_ABS):
             raise SnapshotError(f"{policy_path}: the joint feature layout is only implemented for "
                                 "tool_space_ekf_v1 (joint action), not tool-delta")
         return FORMAT_TOOL_DELTA
+    if args == TOOL_FEATURES_JOINT_ONLY_ABS:
+        if "MAX_OFFSET" in assignments and "ACTION_MODE" in assignments and "EMA_ALPHA" in assignments:
+            return FORMAT_TOOL_JOINT
+        raise SnapshotError(f"{policy_path}: the 18-feature absolute-EMA layout needs MAX_OFFSET, ACTION_MODE and "
+                            "EMA_ALPHA")
     if "ACTION_STEP" in assignments and "MAX_OFFSET" in assignments:
         return FORMAT_TOOL_JOINT
     raise SnapshotError(f"{policy_path}: tool-space feature layout but neither joint (ACTION_STEP/MAX_OFFSET) "
@@ -751,6 +809,37 @@ def _check_target_integrator(policy_path: Path) -> None:
                             f"semantics: missing {missing}")
 
 
+def _check_ema_target_integrator(policy_path: Path) -> None:
+    """Verify the absolute-EMA executor layer EmaTargetIntegrator's reset, window and EMA semantics."""
+    try:
+        tree = ast.parse(policy_path.read_text(encoding="utf-8"), filename=str(policy_path))
+    except SyntaxError as error:
+        raise SnapshotError(f"{policy_path}: cannot parse: {error}") from error
+    classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
+    integrator = classes.get("EmaTargetIntegrator")
+    if integrator is None:
+        raise SnapshotError(f"{policy_path}: no EmaTargetIntegrator class")
+    methods = {node.name: node for node in integrator.body if isinstance(node, ast.FunctionDef)}
+    forward = methods.get("forward")
+    init = methods.get("__init__")
+    if forward is None or init is None:
+        raise SnapshotError(f"{policy_path}: EmaTargetIntegrator must define __init__ and forward")
+    init_statements = {ast.unparse(node) for node in init.body}
+    for line in ("self.targets = None", "self.last_time = None"):
+        if line not in init_statements:
+            raise SnapshotError(f"{policy_path}: EmaTargetIntegrator.__init__ missing {line!r}")
+    statements = {ast.unparse(node).replace("1e-06", "1e-6") for node in ast.walk(forward)}
+    missing = [line for line in EMA_TARGET_INTEGRATOR_STATEMENTS if line not in statements]
+    forward_text = ast.unparse(forward).replace("1e-06", "1e-6")
+    for fragment in ("self.targets is None", "self.last_time is None",
+                     "self.targets.shape[0] != joints.shape[0]", "self.targets.device != joints.device",
+                     "self.targets.dtype != joints.dtype"):
+        if fragment not in forward_text:
+            missing.append(fragment)
+    if missing:
+        raise SnapshotError(f"{policy_path}: EmaTargetIntegrator differs from the implemented absolute-EMA "
+                            f"semantics: missing {missing}")
+
 def _check_fd_joint_velocity(policy_path: Path) -> None:
     """Verify the FD+EMA joint-velocity feature function matches the runner's finite-difference EMA."""
     functions, _ = _policy_functions(policy_path)
@@ -766,16 +855,20 @@ def _check_fd_joint_velocity(policy_path: Path) -> None:
 
 def _check_features_tool(policy_path: Path, fmt: str, joint_features: bool = False,
                          target_state: bool = False, fd_velocity: bool = False,
-                         joint_only: bool = False) -> None:
+                         joint_only: bool = False, joint_only_abs: bool = False) -> None:
     functions, flat_call = _policy_functions(policy_path)
     args = [ast.unparse(argument) for argument in flat_call.args]
-    if joint_only:
+    if joint_only_abs:
+        expected_args = TOOL_FEATURES_JOINT_ONLY_ABS
+    elif joint_only:
         expected_args = TOOL_FEATURES_JOINT_ONLY
     else:
         expected_args = TOOL_FEATURES_JOINT_STATE if joint_features else TOOL_FEATURES
     if args != expected_args:
         raise SnapshotError(f"{policy_path}: features() flat(...) order is {args}, expected {expected_args}")
-    if joint_only:
+    if joint_only_abs:
+        expected = dict(TOOL_FEATURE_ASSIGNMENTS_JOINT_ONLY_ABS_FD)
+    elif joint_only:
         expected = dict(TOOL_FEATURE_ASSIGNMENTS_JOINT_ONLY_FD)
     else:
         expected = dict(TOOL_FEATURE_ASSIGNMENTS_COMMON)
@@ -798,14 +891,21 @@ def _check_features_tool(policy_path: Path, fmt: str, joint_features: bool = Fal
     decode = functions.get("decode_action")
     if decode is None:
         raise SnapshotError(f"{policy_path}: no decode_action() function")
-    if target_state:
+    if target_state or joint_only_abs:
         decode_statements = [ast.unparse(node) for node in decode.body
                              if not (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)
                                      and isinstance(node.value.value, str))]
         if decode_statements != ["return {kinematics.ROBOT: action}"]:
-            raise SnapshotError(f"{policy_path}: target-state decode_action must forward the executor output "
+            label = "absolute-EMA" if joint_only_abs else "target-state"
+            raise SnapshotError(f"{policy_path}: {label} decode_action must forward the executor output "
                                 f"unchanged, got {decode_statements}")
-        _check_target_integrator(policy_path)
+        if joint_only_abs:
+            if any(isinstance(node, ast.Attribute) and node.attr == "executor" for node in ast.walk(features)):
+                raise SnapshotError(f"{policy_path}: the absolute-EMA layout has no carried target feature; "
+                                    "features() must not read executor")
+            _check_ema_target_integrator(policy_path)
+        else:
+            _check_target_integrator(policy_path)
         if fd_velocity:
             _check_fd_joint_velocity(policy_path)
     else:
@@ -1098,18 +1198,25 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
     policy_path = experiment_dir / "policy.py"
     tool_format = reads_tool_space(policy_path)
     joint_features = tool_format == FORMAT_TOOL_JOINT and reads_joint_features(policy_path)
-    joint_only = tool_format == FORMAT_TOOL_JOINT and reads_joint_only(policy_path)
-    target_state = tool_format == FORMAT_TOOL_JOINT and reads_target_state(policy_path)
-    fd_velocity = target_state and reads_fd_joint_velocity(policy_path)
+    joint_only_abs = tool_format == FORMAT_TOOL_JOINT and reads_joint_only_abs(policy_path)
+    joint_only = tool_format == FORMAT_TOOL_JOINT and not joint_only_abs and reads_joint_only(policy_path)
+    target_state = (tool_format == FORMAT_TOOL_JOINT and not joint_only_abs
+                    and reads_target_state(policy_path))
+    fd_velocity = (target_state or joint_only_abs) and reads_fd_joint_velocity(policy_path)
     if target_state and not joint_features:
         raise SnapshotError(f"{policy_path}: target-state tool-space layout must include joint features")
     if joint_only and not (joint_features and target_state and fd_velocity):
         raise SnapshotError(f"{policy_path}: the joint-only layout requires the carried target state and the "
                             "finite-difference EMA joint velocity")
+    if joint_only_abs and not (joint_features and fd_velocity):
+        raise SnapshotError(f"{policy_path}: the 18-feature absolute-EMA joint-only layout requires the "
+                            "finite-difference EMA joint velocity")
     ekf = reads_estimator(policy_path)
     if tool_format is not None:
         if tool_format == FORMAT_TOOL_DELTA:
             constants = POLICY_CONSTANTS_TOOL_DELTA
+        elif joint_only_abs:
+            constants = POLICY_CONSTANTS_TOOL_JOINT_ONLY_ABS
         elif joint_only:
             constants = POLICY_CONSTANTS_TOOL_JOINT_ONLY_FD
         elif fd_velocity:
@@ -1137,7 +1244,7 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
     if tool_format is not None:
         if policy["ACTION_DIM"] != 6:
             raise SnapshotError(f"{policy_path}: ACTION_DIM must be 6, got {policy['ACTION_DIM']!r}")
-        if joint_only:
+        if joint_only or joint_only_abs:
             scale_keys = ["VELOCITY_SCALE"] + list(TOOL_JOINT_STATE_CONSTANTS)
         else:
             scale_keys = ["VELOCITY_SCALE", "POSITION_SCALE", "ROTATION_SCALE", "LINEAR_VELOCITY_SCALE",
@@ -1171,6 +1278,17 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
                     raise SnapshotError(f"{policy_path}: {key} must be six positive numbers, got {values!r}")
             if any(float(step) > float(bound) for step, bound in zip(policy["STEP"], policy["BOUNDS"])):
                 raise SnapshotError(f"{policy_path}: STEP must not exceed BOUNDS on any axis")
+        elif joint_only_abs:
+            if policy["ACTION_MODE"] != "absolute_ema":
+                raise SnapshotError(f"{policy_path}: ACTION_MODE must be 'absolute_ema', got {policy['ACTION_MODE']!r}")
+            value = policy["MAX_OFFSET"]
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) \
+                    or float(value) <= 0:
+                raise SnapshotError(f"{policy_path}: MAX_OFFSET must be a positive number, got {value!r}")
+            alpha = policy["EMA_ALPHA"]
+            if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not math.isfinite(float(alpha)) \
+                    or not 0.0 < float(alpha) <= 1.0:
+                raise SnapshotError(f"{policy_path}: EMA_ALPHA must be in (0, 1], got {alpha!r}")
         else:
             for key in ("ACTION_STEP", "MAX_OFFSET"):
                 value = policy[key]
@@ -1202,7 +1320,7 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
         if policy["INTEGRAL_FROM_START"] is not True:
             raise SnapshotError(f"{experiment_dir / 'policy.py'}: INTEGRAL_FROM_START={policy['INTEGRAL_FROM_START']!r} "
                                 "is not supported (the controller integrates from the reset)")
-    if target_state:
+    if target_state or joint_only_abs:
         history = 0
     else:
         history = policy["ACTION_HISTORY"]
@@ -1245,14 +1363,23 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
                                                              rel_tol=1e-9, abs_tol=1e-12):
         raise SnapshotError(f"{experiment_dir / 'scene.yaml'}: policy period {period} != "
                             f"paddle.py DECISION_DT {paddle['DECISION_DT']}")
-    if target_state:
+    if target_state or joint_only_abs:
+        label = "absolute-EMA" if joint_only_abs else "target-state"
+        integrator_name = ".policy:EmaTargetIntegrator" if joint_only_abs else ".policy:TargetIntegrator"
         if policy_scene.get("decode") != ".policy:decode_action":
-            raise SnapshotError(f"{experiment_dir / 'scene.yaml'}: target-state policy.decode must be "
+            raise SnapshotError(f"{experiment_dir / 'scene.yaml'}: {label} policy.decode must be "
                                 f".policy:decode_action, got {policy_scene.get('decode')!r}")
         executor_layer = layers.get("executor")
-        if not isinstance(executor_layer, dict) or executor_layer.get("model") != ".policy:TargetIntegrator":
-            raise SnapshotError(f"{experiment_dir / 'scene.yaml'}: target-state policy.layers.executor must "
-                                f"use .policy:TargetIntegrator")
+        if not isinstance(executor_layer, dict) or executor_layer.get("model") != integrator_name:
+            raise SnapshotError(f"{experiment_dir / 'scene.yaml'}: {label} policy.layers.executor must "
+                                f"use {integrator_name}")
+        if joint_only_abs:
+            if "executor" in (layer.get("inputs") or []):
+                raise SnapshotError(f"{experiment_dir / 'scene.yaml'}: the absolute-EMA layout has no carried "
+                                    "target feature; policy.layers.policy.inputs must not include 'executor'")
+            if abs(float(action_ema) - 1.0) > 1e-12:
+                raise SnapshotError(f"{experiment_dir / 'scene.yaml'}: the absolute-EMA decode carries the EMA; "
+                                    "policy.layers.policy.action_ema must be 1 (absent)")
         executor_period = executor_layer.get("period")
         if not isinstance(executor_period, (int, float)) or not math.isclose(
                 float(executor_period), float(paddle["DECISION_DT"]), rel_tol=1e-9, abs_tol=1e-12):
@@ -1262,7 +1389,7 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
         if fd_velocity:
             allowed_history.add("piper_x.joint_position")
         if not isinstance(scene_history, dict) or set(scene_history) != allowed_history:
-            raise SnapshotError(f"{experiment_dir / 'scene.yaml'}: target-state policy history must be "
+            raise SnapshotError(f"{experiment_dir / 'scene.yaml'}: {label} policy history must be "
                                 f"{sorted(allowed_history)}, got {scene_history!r}")
         if fd_velocity:
             declared_joint = scene_history.get("piper_x.joint_position")
@@ -1271,7 +1398,8 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
                                     f"{declared_joint!r} != policy.py JOINT_HISTORY {policy['JOINT_HISTORY']!r}")
 
     if tool_format is not None:
-        _check_features_tool(policy_path, tool_format, joint_features, target_state, fd_velocity, joint_only)
+        _check_features_tool(policy_path, tool_format, joint_features, target_state, fd_velocity, joint_only,
+                             joint_only_abs)
         tool_space, l3, robot = _derive_tool_space(experiment_dir, run_dir, tool_format, home)
     else:
         obs_attrs = (_check_features_ekf if ekf else _check_features)(policy_path)
@@ -1294,7 +1422,7 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
             "integral_tau_s": float(policy["INTEGRAL_TAU"]),
             "estimate_history": int(policy["ESTIMATE_HISTORY"]),
         }
-        if joint_only:
+        if joint_only or joint_only_abs:
             observation["layout"] = "joint_only"
         else:
             observation["position_scale"] = float(policy["POSITION_SCALE"])
@@ -1305,7 +1433,9 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
             observation["joint_features"] = True
             observation["joint_scale"] = float(policy["JOINT_POSITION_SCALE"])
             observation["joint_velocity_scale"] = float(policy["JOINT_VELOCITY_SCALE"])
-        if target_state:
+        if joint_only_abs:
+            observation["target_source"] = "none"
+        elif target_state:
             observation["target_source"] = "state"
         if fd_velocity:
             observation["joint_velocity_source"] = "finite_difference"
@@ -1313,6 +1443,9 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
         if tool_format == FORMAT_TOOL_DELTA:
             action = {"step": [float(v) for v in policy["STEP"]], "bounds": [float(v) for v in policy["BOUNDS"]],
                       "ema": float(action_ema)}
+        elif joint_only_abs:
+            action = {"mode": "absolute_ema", "window_rad": float(policy["MAX_OFFSET"]),
+                      "alpha": float(policy["EMA_ALPHA"])}
         else:
             action = {"step_rad": float(policy["ACTION_STEP"]), "ema": float(action_ema),
                       "max_offset_rad": float(policy["MAX_OFFSET"])}

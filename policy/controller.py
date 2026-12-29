@@ -40,9 +40,12 @@ class JointDeltaController:
         self.history = int(self.obs.get("action_history", 0))
         self.history_order = bundle.history_order
         self.integral_tau = float(self.obs["integral_tau_s"])
+        self.action_mode = str(self.act.get("mode", "incremental"))
         self.step_rad = float(self.act.get("step_rad", 0.0))
-        self.action_ema = float(self.act["ema"])
-        self.max_offset = float(self.act.get("max_offset_rad", 0.0))
+        self.action_ema = float(self.act.get("ema", 1.0))
+        self.max_offset = float(self.act.get("max_offset_rad", self.act.get("window_rad", 0.0)))
+        self.action_window = float(self.act.get("window_rad", self.max_offset))
+        self.action_alpha = float(self.act.get("alpha", self.action_ema))
         self.shift = np.zeros(self.n) if shift is None else np.asarray(shift, float)
         if self.shift.shape != (self.n,):
             raise ValueError(f"shift must have {self.n} values, got shape {self.shift.shape}")

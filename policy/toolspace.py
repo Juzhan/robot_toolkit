@@ -22,10 +22,19 @@ omits blocks 3-5 and emits 24 inputs in the order ``ekf_on_blade[uw] / blade_rad
 ``ekf_velocity_blade[uw] / velocity_scale`` (2), ``joint_target_offset / joint_scale`` (6, carried
 joint target from the state, no FK), ``leaky_integral`` (2), ``joint_offset / joint_scale`` (6) and
 ``qd * joint_velocity_scale`` (6); it requires the carried target state and FD+EMA joint velocity.
+With ``observation.target_source: "none"`` and ``action.mode: "absolute_ema"``
+(``my_scene_real_so101_tilt_c_jointact_q_fd_nb_white_edge_abs``) the carried target block is dropped
+and the layout is 18 inputs: ``ekf_on_blade[uw] / blade_radius`` (2),
+``ekf_velocity_blade[uw] / velocity_scale`` (2), ``leaky_integral`` (2),
+``joint_offset / joint_scale`` (6) and ``qd * joint_velocity_scale`` (6), with FD+EMA joint velocity.
 
 The action decode:
 - ``tool_space_ekf_v1``: 6 joint increments, identical to ``joint_delta_ekf_v1`` (ACTION_STEP,
   action EMA, HOME +/- MAX_OFFSET and joint limits);
+- ``tool_space_ekf_v1`` with ``action.mode: "absolute_ema"``: raw in [-1, 1] -> absolute target
+  HOME + window_rad * clip(raw), clamped to HOME +/- window_rad and the joint limits, then
+  target = alpha * target + (1 - alpha) * previous target with the previous target initialised to
+  the measured joints (minus shift) at reset/disarm (reBot ``EmaJointTargets`` semantics);
 - ``tool_space_ekf_tooldelta_v1``: 6-DoF tool pose increment (STEP/BOUNDS) integrated into a target
   offset, then the exported L3 damped-least-squares IK (``ToolSpaceController.solve_offset`` from
   ``policy.kinematics``, numeric port of ``shared.tool_control``) seeded by the previous joint target,
@@ -204,6 +213,14 @@ class ToolSpaceEkfController(EkfJointDeltaController):
         if self.joint_features and self.is_delta:
             raise ManifestError("joint_features is only supported for tool_space_ekf_v1")
         self.target_source = str(bundle.observation.get("target_source", "history"))
+        if str(bundle.action.get("mode", "incremental")) == "absolute_ema":
+            if self.is_delta or not self.joint_only or self.target_source != "none":
+                raise ManifestError("action.mode 'absolute_ema' requires the tool_space_ekf_v1 joint_only layout "
+                                    "with target_source 'none'")
+            if float(bundle.action["window_rad"]) <= 0:
+                raise ManifestError("action.window_rad must be > 0")
+            if not 0.0 < float(bundle.action["alpha"]) <= 1.0:
+                raise ManifestError("action.alpha must be in (0, 1]")
         self.action_history = int(bundle.observation.get("action_history", 0))
         np32 = np.float32
         self.tool_t32 = np.asarray(tool_frame[0], dtype=np32).reshape(3)
@@ -313,6 +330,9 @@ class ToolSpaceEkfController(EkfJointDeltaController):
         joint_offset = (q_policy_t - home_t) / self.joint_scale
         joint_velocity = torch.tensor(self.qd[None], dtype=torch.float32) * self.joint_velocity_scale
         if self.joint_only:
+            if self.target_source == "none":
+                return torch.cat([ball_position, ball_velocity, integral, joint_offset,
+                                  joint_velocity], -1)[0].numpy().astype(np.float32)
             target_arm = q_policy if self.target is None else np.asarray(self.target, float).reshape(-1)[: self.n]
             target_arm_t = torch.tensor(np.asarray(target_arm, dtype=np.float32)[None], dtype=torch.float32)
             target_joint = (target_arm_t - home_t) / self.joint_scale
@@ -383,8 +403,40 @@ class ToolSpaceEkfController(EkfJointDeltaController):
                        "max_step_rad": float(np.max(np.abs(command - q)))})
         return record
 
+    def _decide_absolute_ema(self, obs: np.ndarray, q: np.ndarray, record: dict) -> dict:
+        """Absolute joint-target decode with the reBot EmaJointTargets EMA in the training float32 arithmetic.
+
+        raw in [-1, 1] -> target = HOME + window * clip(raw), clamped to HOME +/- window and the joint limits;
+        ema = alpha * target + (1 - alpha) * previous target, where the previous target is the measured joints
+        (minus shift) after a reset/disarm (``self.target is None``) and the last commanded target otherwise.
+        """
+        q_policy = (np.asarray(q, float).reshape(-1)[: self.n] - self.shift).astype(np.float32)
+        raw_net = self.bundle.forward(obs).astype(np.float32)
+        raw = np.clip(raw_net, -1.0, 1.0).astype(np.float32)
+        home = self.home.astype(np.float32)
+        window = np.float32(self.action_window)
+        lower = np.maximum(home - window, (self.lower - self.shift).astype(np.float32)).astype(np.float32)
+        upper = np.minimum(home + window, (self.upper - self.shift).astype(np.float32)).astype(np.float32)
+        previous = q_policy if self.target is None else np.asarray(
+            self.target, dtype=np.float32).reshape(-1)[: self.n]
+        previous = np.clip(previous, lower, upper).astype(np.float32)
+        target = np.clip(home + window * raw, lower, upper).astype(np.float32)
+        alpha = np.float32(self.action_alpha)
+        ema = (alpha * target + (np.float32(1.0) - alpha) * previous).astype(np.float32)
+        ema = np.clip(ema, lower, upper).astype(np.float32)
+        self.target = ema
+        command = ema.astype(self.dtype) + self.shift
+        if not np.isfinite(command).all():
+            raise ValueError("policy produced non-finite values")
+        record.update({"features": obs.tolist(), "raw_action": raw_net.tolist(), "action": ema.tolist(),
+                       "would_command": command.tolist(),
+                       "max_step_rad": float(np.max(np.abs(command - q)))})
+        return record
+
     def decide(self, obs: np.ndarray, q: np.ndarray, record: dict) -> dict:
         if not self.is_delta:
+            if self.action_mode == "absolute_ema":
+                return self._decide_absolute_ema(obs, q, record)
             if self.target_source == "state":
                 return self._decide_target_state(obs, q, record)
             return super().decide(obs, q, record)
