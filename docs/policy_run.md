@@ -152,7 +152,13 @@ and decode are identical to tiltcj. Bundles without the flag keep the 24-value l
 `observation.target_source: "state"` and `action_history: 0`: the target feature is FK of the
 controller's carried target (`self.target`, reset to measured joints) instead of the reconstructed
 action history, and export verifies the `executor` layer (`TargetIntegrator` step/reset/`MAX_OFFSET`
-semantics) in the snapshot AST and scene layers.
+semantics) in the snapshot AST and scene layers. `my_scene_real_so101_tilt_c_jointact_q_fd`
+(tcjqfd) additionally sets `observation.joint_velocity_source: "finite_difference"` and
+`joint_history: 64` (alpha `joint_velocity_smoothing: 0.3`): export verifies the snapshot's
+`filtered_joint_velocity` FD+EMA function and constants (`QD_ALPHA=0.3`, `JOINT_HISTORY` matching
+the scene history) against `update_joint_velocity`; the controller forces finite-difference EMA
+(`auto`/`finite_difference`), refuses `qd_source: "station"`, and uses zero raw velocity on the
+first tick after reset.
 
 `pose_offset` is FK of the measured joints relative to HOME in HOME blade axes; `twist` is
 `J(q) qd` at the blade expressed in HOME axes; the target feature reconstructs the command target

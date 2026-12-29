@@ -130,6 +130,11 @@ class ToolSpaceEkfController(EkfJointDeltaController):
         if qd_source not in ("auto", "station", "finite_difference"):
             raise ValueError(f"qd_source must be auto, station or finite_difference, got {qd_source!r}")
         self.is_delta = is_tool_delta(bundle.manifest)
+        self.joint_velocity_source = str(bundle.observation.get("joint_velocity_source", "default"))
+        self.require_finite_difference = self.joint_velocity_source == "finite_difference"
+        if self.require_finite_difference and qd_source == "station":
+            raise ValueError("bundle was trained with finite-difference EMA joint velocity; "
+                             "qd_source 'station' is refused (use 'finite_difference' or 'auto')")
         self.qd_source = qd_source
         # "auto" keeps the finite-difference velocity every bundle was validated with; only an
         # explicit "station" reads the (noisier) driver qd.
@@ -235,7 +240,10 @@ class ToolSpaceEkfController(EkfJointDeltaController):
         return matrix
 
     def update_joint_velocity(self, state: dict) -> np.ndarray:
-        if self.qd_source == "finite_difference":
+        if self.require_finite_difference and self.qd_source == "station":
+            raise ValueError("bundle was trained with finite-difference EMA joint velocity; "
+                             "qd_source 'station' is refused (use 'finite_difference' or 'auto')")
+        if self.qd_source == "finite_difference" or self.require_finite_difference:
             filtered_state = dict(state)
             filtered_state.pop("qd", None)
             q = JointDeltaController.update_joint_velocity(self, filtered_state)

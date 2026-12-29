@@ -49,7 +49,7 @@ OBSERVATION_KEYS_TOOL = ("blade_radius_m", "ball_radius_m", "velocity_scale", "p
                          "rotation_scale", "linear_velocity_scale", "angular_velocity_scale",
                          "joint_velocity_smoothing", "action_history", "integral_tau_s", "estimate_history")
 OBSERVATION_KEYS_TOOL_OPTIONAL = ("joint_features", "joint_scale", "joint_velocity_scale",
-                                   "target_source")
+                                   "target_source", "joint_velocity_source", "joint_history")
 ACTION_KEYS = ("step_rad", "ema", "max_offset_rad")
 ACTION_KEYS_TOOL_DELTA = ("step", "bounds", "ema")
 TOOL_SPACE_KEYS = ("chain", "joint_limits", "home_position", "home_rotation")
@@ -339,6 +339,24 @@ def validate_manifest(manifest, *, require_network: bool = True, require_source:
             for key in ("joint_scale", "joint_velocity_scale"):
                 if key in obs and _number(obs[key], f"manifest.observation.{key}") <= 0:
                     raise ManifestError(f"manifest.observation.{key} must be > 0, got {obs[key]!r}")
+        velocity_source = obs.get("joint_velocity_source", "default")
+        if velocity_source not in ("default", "finite_difference"):
+            raise ManifestError("manifest.observation.joint_velocity_source must be 'default' or "
+                                f"'finite_difference', got {velocity_source!r}")
+        if velocity_source == "finite_difference":
+            if delta or not joint_features:
+                raise ManifestError("manifest.observation.joint_velocity_source 'finite_difference' requires "
+                                    "a tool_space_ekf_v1 joint-feature bundle")
+            if "joint_history" not in obs:
+                raise ManifestError("manifest.observation: missing key 'joint_history' for finite-difference velocity")
+            if _integer(obs["joint_history"], "manifest.observation.joint_history") < 2:
+                raise ManifestError("manifest.observation.joint_history must be >= 2")
+            if _number(obs["joint_velocity_smoothing"], "manifest.observation.joint_velocity_smoothing") <= 0:
+                raise ManifestError("manifest.observation.joint_velocity_smoothing must be > 0 for "
+                                    "finite-difference velocity")
+        elif "joint_history" in obs:
+            if _integer(obs["joint_history"], "manifest.observation.joint_history") < 2:
+                raise ManifestError("manifest.observation.joint_history must be >= 2")
         smoothing_keys = ("joint_velocity_smoothing",)
         for key in positive:
             if _number(obs[key], f"manifest.observation.{key}") <= 0:
