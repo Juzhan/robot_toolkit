@@ -708,6 +708,7 @@ def _write_records_npz(directory: Path, records: list[dict], obs_dim: int) -> Pa
         "qd": _column([record.get("qd") for record in records], 6),
         "qd_raw": _column([record.get("qd_raw") for record in records], 6),
         "qd_station": _column([record.get("state_qd") for record in records], 6),
+        "effort": _column([record.get("effort") for record in records], 6),
         "ball_on_blade_m": _column([record.get("ball", {}).get("on_blade_m") for record in records], 3),
         "ekf_on_blade_m": _column([(record.get("ekf") or {}).get("on_blade_m") for record in records], 3),
         "ekf_velocity_blade_m_s": _column([(record.get("ekf") or {}).get("velocity_blade_m_s")
@@ -1182,6 +1183,10 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
                     qd_station = np.asarray(state["qd"], float).ravel()
                     if qd_station.size >= bundle.joint_count and np.isfinite(qd_station).all():
                         record["state_qd"] = qd_station[: bundle.joint_count].tolist()
+                if state.get("effort") is not None:
+                    effort = np.asarray(state["effort"], float).ravel()
+                    if effort.size >= bundle.joint_count and np.isfinite(effort).all():
+                        record["effort"] = effort[: bundle.joint_count].tolist()
                 if saved < 6 and tick % 30 == 1:
                     cv2.imwrite(str(directory / f"{prefix}_{tick:04d}.png"), detector.overlay(rgb, detection))
                     saved += 1

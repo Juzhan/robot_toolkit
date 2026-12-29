@@ -1188,13 +1188,17 @@ class Station:
         """Validated motion profile and contact settings of ``options``; changes nothing."""
         tunables = {'contact_model': None, 'contact_monitor': {}, 'contact_policy_max_nm': None}
         if options.contact_calibration:
-            from ..control.contact import ContactModel
+            from ..control.contact import ContactModel, accel_filter_settings
             model = ContactModel.load(_resolve(options.contact_calibration))
             settings = dict(options.contact_options)
             unknown = set(settings) - {'scale', 'min_threshold_nm', 'consecutive', 'rate_hz',
-                                       'policy_max_threshold_nm'}
+                                       'policy_max_threshold_nm', 'dynamics', 'payload', 'accel_filter'}
             if unknown:
                 raise ConfigurationError(f'agent.contact_options does not accept {sorted(unknown)}')
+            try:
+                model.configure(dynamics=settings.get('dynamics'), payload=settings.get('payload'))
+            except ValueError as exc:
+                raise ConfigurationError(f'agent.contact_options: {exc}') from exc
             model.thresholds = np.maximum(float(settings.get('scale', 1.0)) * model.thresholds,
                                           np.asarray(settings.get('min_threshold_nm', 0.0), float))
             policy_max = settings.get('policy_max_threshold_nm')
@@ -1206,9 +1210,17 @@ class Station:
                         'agent.contact_options.policy_max_threshold_nm must be one non-negative number '
                         'per joint')
                 tunables['contact_policy_max_nm'] = values
+            monitor = {'consecutive': int(settings.get('consecutive', 3)),
+                       'rate_hz': float(settings.get('rate_hz', 100.0))}
+            if settings.get('accel_filter') is not None:
+                if not isinstance(settings['accel_filter'], dict):
+                    raise ConfigurationError('agent.contact_options.accel_filter must be an object')
+                try:
+                    monitor['accel_filter'] = accel_filter_settings(settings['accel_filter'])
+                except ValueError as exc:
+                    raise ConfigurationError(f'agent.contact_options.accel_filter: {exc}') from exc
             tunables['contact_model'] = model
-            tunables['contact_monitor'] = {'consecutive': int(settings.get('consecutive', 3)),
-                                           'rate_hz': float(settings.get('rate_hz', 100.0))}
+            tunables['contact_monitor'] = monitor
         # The one motion profile: every station move peaks at this joint speed and accel.
         speed = float(options.move_options.get('speed', 0.5))
         accel = float(options.move_options.get('accel', 1.0))
@@ -1344,6 +1356,7 @@ class Station:
         watching = monitor is not None and monitor.active
         latest = (monitor.latest if watching else None) or {}
         return {'watching': watching, 'ratio': latest.get('ratio'), 'joint': latest.get('joint'),
+                'dynamics': self.contact_model.dynamics,
                 'thresholds_nm': (None if not watching
                                   else np.round(monitor.model.thresholds, 3).tolist()),
                 'default_thresholds_nm': np.round(self.contact_model.thresholds, 3).tolist(),

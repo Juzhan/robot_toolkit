@@ -180,12 +180,13 @@ Bundles are self-contained (`policy.json`, `actor.npz`, `estimator.json`, `estim
 
 - `run.jsonl`: compact per-tick record with the 24 features, `raw_action`, filtered `action`,
   `would_command`, (tool-delta) `tool_target_offset`, `l3_joint_targets`, `l3` errors/flags,
-  measured `q`/`qd`/`qd_raw`/`state_qd`/`qd_source`, ball detection and `ekf` state, frame/state
+  measured `q`/`qd`/`qd_raw`/`state_qd`/`effort`/`qd_source`, ball detection and `ekf` state, frame/state
   timestamps, `image_age_s`, `tick_dt_s`, `observe_ms`/`compute_ms`/`tick_ms`, blocked/clipped flags;
+  `effort` is the station's measured joint torque (N·m, from motor current) when the arm reports it;
 - `records.npz`: the same dense per-tick arrays as float32/float64 (`features`, `raw_action`,
   `action`, `would_command`, `sent`, `tool_target_offset`, `l3_joint_targets`, `q`, `qd`, `qd_raw`,
-  `qd_station`, `ball_on_blade_m`, `ekf_on_blade_m`, `ekf_velocity_blade_m_s`, `ekf_std_blade_m`,
-  `ekf_age_s`, timing/timestamps);
+  `qd_station`, `effort`, `ball_on_blade_m`, `ekf_on_blade_m`, `ekf_velocity_blade_m_s`, `ekf_std_blade_m`,
+  `ekf_age_s`, timing/timestamps; `effort` is NaN when the station reports no torque);
 - `summary.json` `metadata`: bundle hash and per-file hashes, deploy config hash (file or canonical
   config hash), calibration and mount hashes, HOME and shift, format, toolkit/station version/status.
 

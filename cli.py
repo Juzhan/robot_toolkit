@@ -584,7 +584,8 @@ def cmd_calib_contact(args) -> int:
     if args.action == 'fit':
         fixed = {name: float(value) for name, value in (item.split('=', 1) for item in args.fixed)}
         fit(args.samples, args.out, urdf=args.urdf, joint_names=args.joints, fixed_joints=fixed,
-            margin=args.margin, floor_nm=args.floor)
+            margin=args.margin, floor_nm=args.floor, dynamics=args.dynamics, payload=args.payload,
+            accel_window=args.accel_window)
         return 0
     if not args.yes:
         print('collect moves the arm through free space: keep its workspace clear and pass --yes')
@@ -935,6 +936,13 @@ def build_parser() -> argparse.ArgumentParser:
     make.add_argument('--floor', type=float, default=0.3, help='smallest threshold (N·m)')
     make.add_argument('--fixed', nargs='*', default=[], metavar='JOINT=VALUE',
                       help='positions of URDF joints outside the sample, e.g. gripper fingers')
+    make.add_argument('--dynamics', choices=('gravity', 'rnea'), default='gravity',
+                      help='rigid-body torque term: quasi-static gravity (default) or full RNEA')
+    make.add_argument('--payload', metavar='JSON', default=None,
+                      help='additional payload bodies on the URDF, JSON dict or list '
+                           '(e.g. \'{"link":"link6","mass_kg":0.09,"com_m":[0,-0.004,0.22]}\')')
+    make.add_argument('--accel-window', type=float, default=0.05,
+                      help='centred quadratic-fit window (s) for qdd from recorded positions (rnea)')
     contact.set_defaults(func=cmd_calib_contact)
 
     show = subparsers.add_parser('calib-show', help='summarize a calibration store')

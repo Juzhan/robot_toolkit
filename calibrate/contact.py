@@ -118,8 +118,9 @@ def collect(station, out, read=None, rate_hz=50.0, offsets=None, min_height=0.2)
     return len(rows)
 
 
-def fit(samples, out, urdf=None, joint_names=None, fixed_joints=None, margin=1.5, floor_nm=0.3):
-    from ..control.contact import ContactModel
+def fit(samples, out, urdf=None, joint_names=None, fixed_joints=None, margin=1.5, floor_nm=0.3,
+        dynamics='gravity', payload=None, accel_window=0.05):
+    from ..control.contact import ContactModel, offline_acceleration
 
     data = np.load(samples)
     signal = str(data['signal']) if 'signal' in data else 'effort'
@@ -128,11 +129,23 @@ def fit(samples, out, urdf=None, joint_names=None, fixed_joints=None, margin=1.5
     if signal == 'effort':
         urdf = urdf or package / 'assets' / 'piperx_assets' / 'assets' / 'piper_x.urdf'
         recorded = []                    # these must be the URDF's names, not the station's
+    if isinstance(payload, str):
+        payload = json.loads(payload)
     names = list(joint_names or recorded or [f'joint{i + 1}' for i in range(data['q'].shape[1])])
-    model = ContactModel(urdf, names, fixed_joints=fixed_joints, signal=signal)
+    model = ContactModel(urdf, names, fixed_joints=fixed_joints, signal=signal,
+                         dynamics=dynamics, payload=payload)
     # Drop samples where the finite-difference speed is implausible (sampling jitter).
     keep = np.all(np.abs(data['qd']) < 3.0, axis=1)
-    report = model.fit(data['q'][keep], data['qd'][keep], data['effort'][keep],
+    qdd = None
+    if dynamics == 'rnea':
+        if 'qdd' in data:
+            qdd = np.asarray(data['qdd'], float)
+        else:
+            if 't' not in data:
+                raise ValueError('fitting rnea dynamics needs sample timestamps (t) or qdd')
+            qdd = offline_acceleration(data['t'], data['q'], window_s=accel_window)
+        qdd = qdd[keep]
+    report = model.fit(data['q'][keep], data['qd'][keep], data['effort'][keep], qdd=qdd,
                        margin=margin, floor_nm=floor_nm)
     relative = None if urdf is None else Path(urdf)
     try:

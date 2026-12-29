@@ -501,6 +501,7 @@ class FakeToolStation:
     def __init__(self, K, T_camera_blade, ball, home):
         self.K, self.T, self.ball = K, T_camera_blade, ball
         self.q = np.asarray(home, float)
+        self.effort = None
         self.calls = []
         self.started = time.monotonic()
 
@@ -521,9 +522,12 @@ class FakeToolStation:
         raise AssertionError(f"unexpected call {method}")
 
     def read(self):
-        return {"q": self.q.tolist(), "t": time.monotonic(), "gripper_width": 0.03,
-                "protective_stop": False, "fault": False, "T_world_control": np.eye(4).tolist(),
-                "timestamp_clock": "sdk_or_host_elapsed"}
+        state = {"q": self.q.tolist(), "t": time.monotonic(), "gripper_width": 0.03,
+                 "protective_stop": False, "fault": False, "T_world_control": np.eye(4).tolist(),
+                 "timestamp_clock": "sdk_or_host_elapsed"}
+        if self.effort is not None:
+            state["effort"] = np.asarray(self.effort, float).tolist()
+        return state
 
     def servo_start(self, *args, **kwargs):
         raise AssertionError("dry run must not start the servo")
@@ -550,6 +554,7 @@ def test_runner_dry_run_tool_space_bundle_logs(tmp_path):
         "estimator": {"max_blind_s": 0.1},
     })
     station = FakeToolStation(K, T_camera_blade, np.array([0.01, -0.01, 0.02]), bundle.home_rad)
+    station.effort = np.array([0.1, -0.2, -7.0, -1.9, 0.0, 0.05])
     summary = run(bundle, deploy, live=False, seconds=0.3, station=station, wait_ball_s=0.5, sleep=time.sleep)
     assert summary["spec"]["format"] == "tool_space_ekf_tooldelta_v1"
     records = [json.loads(line) for line in (Path(summary["directory"]) / "run.jsonl").read_text().splitlines()]
@@ -563,6 +568,9 @@ def test_runner_dry_run_tool_space_bundle_logs(tmp_path):
     assert npz["features"].shape == (len(records), 24)
     assert npz["tool_target_offset"].shape == (len(records), 6) and npz["l3_joint_targets"].shape == (len(records), 6)
     assert npz["q"].shape == (len(records), 6) and npz["qd"].shape == (len(records), 6)
+    assert npz["effort"].shape == (len(records), 6)
+    np.testing.assert_allclose(npz["effort"], np.tile(station.effort, (len(records), 1)), atol=1e-5)
+    assert records[0]["effort"] == pytest.approx(station.effort.tolist())
     metadata = summary["metadata"]
     assert metadata["bundle_sha256"] and metadata["calibration_sha256"] and metadata["deploy_sha256"]
     assert metadata["home_rad"] == summary["home_rad"] and metadata["station"]["status"]["execute"] is True

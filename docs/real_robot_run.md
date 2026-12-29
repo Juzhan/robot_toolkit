@@ -381,6 +381,42 @@ UR5 用另一种信号，不需要 URDF 和 Drake：控制器会给出它按自�
 "consecutive": 5}`：手腕两个关节的残差很小，按标定只有 0.3 N·m，相当于夹爪处约 3 N 就会停下，推一下碗这类动作
 都会被打断，所以下限放到 0.6 N·m（约 6 N）。重新拟合时也可以用 `calib-contact fit --margin --floor` 改变规则。
 
+快速运动（例如乒乓平衡时约 1–2 Hz 的小幅摆动）下准静态重力模型不够：关节惯性/科里奥利力矩本身
+就可能超过阈值。可在 `agent.contact_options` 里显式换成完整逆动力学（默认仍为准静态，不改现有行为）：
+
+```json
+"contact_options": {
+  "scale": 1.0, "min_threshold_nm": [2.5, 4.5, 3.5, 1.0, 0.6, 0.6], "consecutive": 5,
+  "dynamics": "rnea",
+  "payload": [{"link": "link6", "mass_kg": 0.09, "com_m": [0.0, -0.004, 0.22]}],
+  "accel_filter": {"window_s": 0.05, "cutoff_hz": 0.0}
+}
+```
+
+此时模型是 `k·(M(q)q̈ + C(q,q̇)q̇ + g(q)) + c·tanh(q̇/0.02) + v·q̇ + b`，刚体项由 Drake 的
+Newton-Euler 逆动力学（`CalcInverseDynamics` 减重力广义力）按 URDF 计算。`q̈` 由监测线程根据状态时间戳
+和关节角做**因果二次拟合**（默认 `window_s=0.05` s，在 100 Hz 采样下对 1.5 Hz 信号约 25 ms 滞后、幅值
+衰减 <2%；可选一阶低通 `cutoff_hz`，0 为关闭），估计时刻与同一采样读到的 `q`/`qd`/`effort` 对齐。
+`payload` 是 URDF 中缺少的附加质量（Piper X 的 URDF 已含夹爪本体 0.45 kg 和两根手指，拍子按仿真的
+0.09 kg、link6 坐标系 `[0, -0.004, 0.22]` 配；腕部相机可另列一条），每条给 `link`、`mass_kg`，
+可选 `com_m`（link 坐标系）和 `inertia_kg_m2`（`[ixx, iyy, izz]` 或 3x3，默认点质量）。
+`station.status.contact.dynamics` 显示当前模式。
+
+**现有的 `configs/calibration/piper_x_contact.json` 不能直接当 rnea 标定用**：它只按重力拟合，
+joint1/joint6 的 `k` 被置 0（会让这两轴惯性项消失），其它关节的 `k` 是把重力力矩缩放到实测得到的
+（约 1.2–1.9），快速运动的摩擦和电机电流响应也没在空载快速数据上验证。启用前需要新的快速空载数据并重新拟合
+（以下步骤涉及机械臂运动，未在本改动中执行，须由操作者监督）：
+
+1. 清空工作区；在任务配置里临时提高 `agent.move_options.speed/accel`（或使用受监督的低幅正弦伺服）
+   以产生约 2–5 rad/s² 的加速度，确认全程不会碰到任何物体。
+2. 采集空载样本（`--rate 100` 或更高）：
+   `rtk calib-contact collect --url http://HOST:8770 --out data/contact_rnea_samples.npz --rate 100 --yes`
+3. 拟合（`fit` 会用时间戳做居中二次拟合求 `qdd`，阈值仍按从静止出发的残差变化 99.9 分位统计）：
+   `rtk calib-contact fit data/contact_rnea_samples.npz --out configs/calibration/piper_x_contact_rnea.json --dynamics rnea --payload '{"link":"link6","mass_kg":0.09,"com_m":[0,-0.004,0.22]}' --fixed gripper_joint1=0.038 gripper_joint2=-0.038`
+4. 将 `agent.contact_calibration` 指向新文件、`contact_options` 加入 `"dynamics": "rnea"`（`payload` 可省略，
+   若已写进标定文件），用 `rtk station-reload --url ...` 热加载。先在同一空载姿态用 `station.status.contact.ratio`
+   和写入 runner 记录的 `effort` 对比重力/rnea 残差，再由慢到快做小幅空载摆动确认不误停，最后轻推确认仍会停。
+
 用 Drake 碰撞检查时，工作站的单目标运动由 `control/drake_planner.py` 规划：
 Drake 的 `KinematicTrajectoryOptimization` 先从起点到终点的直线出发优化一条 B 样条路径，
 约束条件与碰撞检查一致：连杆和障碍物保持 `margin_m` 加 1 cm 规划缓冲，连杆之间保持自碰撞余量。

@@ -6,10 +6,42 @@ import pytest
 
 pytest.importorskip('pydrake')
 
-from robot_toolkit.control.contact import ContactModel  # noqa: E402
+from robot_toolkit.control.contact import (AccelerationEstimator, ContactModel,  # noqa: E402
+                                           ContactMonitor, offline_acceleration)
 
 URDF = Path(__file__).resolve().parents[1] / 'assets' / 'piperx_assets' / 'assets' / 'piper_x.urdf'
 JOINTS = ['joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'joint6']
+FIXED = {'gripper_joint1': 0.038, 'gripper_joint2': -0.038}
+PADDLE = [{'link': 'link6', 'mass_kg': 0.09, 'com_m': [0.0, -0.004, 0.22]}]
+HOME_Q = np.array([-0.04766494, 0.53199381, -0.32789501, -0.19456931, -0.1070585, 0.0954346])
+
+
+def _fast_trajectory(rate=100.0, duration=1.4, start=0.15, burst=0.6, frequency=1.5,
+                     amplitudes=(0.15, 0.12, 0.10, 0.12, 0.15, 0.20)):
+    """Smooth rest -> fast sinusoid burst -> rest, with exact qd/qdd."""
+    t = np.arange(0.0, duration, 1.0 / rate)
+    s = np.clip((t - start) / burst, 0.0, 1.0)
+    envelope = s ** 3 * (10.0 - 15.0 * s + 6.0 * s * s)
+    d1 = 30.0 * s * s * (1.0 - s) ** 2 / burst
+    d2 = 60.0 * s * (1.0 - s) * (1.0 - 2.0 * s) / (burst * burst)
+    omega = 2.0 * np.pi * frequency
+    phase = (omega * (t - start))[:, None] + np.arange(6)[None, :] * 0.3
+    amp = np.asarray(amplitudes, float)
+    signal = amp[None, :] * np.sin(phase)
+    first = amp[None, :] * omega * np.cos(phase)
+    second = -amp[None, :] * omega * omega * np.sin(phase)
+    q = HOME_Q[None, :] + envelope[:, None] * signal
+    qd = d1[:, None] * signal + envelope[:, None] * first
+    qdd = (d2[:, None] * signal + 2.0 * d1[:, None] * first + envelope[:, None] * second)
+    return t, q, qd, qdd
+
+
+def _synthetic_effort(model, q, qd, qdd, truth, rng=None, noise=0.0):
+    torques = np.array([model.dynamics_torque(a, b, c) for a, b, c in zip(q, qd, qdd)])
+    effort = np.einsum('njk,jk->nj', model._regressors(torques, qd), truth)
+    if rng is not None and noise:
+        effort = effort + rng.normal(0.0, noise, effort.shape)
+    return effort
 
 
 def _free_motion(model, truth, rng, count=400):
@@ -271,3 +303,186 @@ def test_reload_applies_live_options_and_rejects_a_bad_edit(tmp_path):
         station.reload_options()
     assert station.speed > 0 and station.options.move_options != {'speed': -1.0}
     station.close()
+
+
+def test_rnea_model_matches_gravity_at_rest_and_payload_adds_load():
+    rnea = ContactModel(URDF, JOINTS, fixed_joints=FIXED, dynamics='rnea')
+    gravity = ContactModel(URDF, JOINTS, fixed_joints=FIXED)
+    zero = np.zeros(6)
+    np.testing.assert_allclose(rnea.dynamics_torque(HOME_Q, zero, zero), gravity.gravity(HOME_Q),
+                               atol=1e-9)
+    loaded = ContactModel(URDF, JOINTS, fixed_joints=FIXED, dynamics='rnea', payload=PADDLE)
+    change = loaded.gravity(HOME_Q) - rnea.gravity(HOME_Q)
+    assert np.linalg.norm(change) > 0.1               # 0.09 kg paddle at 0.22 m on link6
+    with pytest.raises(ValueError):
+        ContactModel(URDF, JOINTS, dynamics='rnea', payload=[{'link': 'link6', 'mass_kg': -1.0}])
+    with pytest.raises(ValueError):
+        ContactModel(URDF, JOINTS, dynamics='unknown')
+
+
+def test_rnea_fit_removes_inertial_torque_on_fast_motion():
+    _, q, qd, qdd = _fast_trajectory()
+    truth = np.tile([1.1, 0.15, 0.3, 0.05], (6, 1))
+    rnea = ContactModel(URDF, JOINTS, fixed_joints=FIXED, dynamics='rnea', payload=PADDLE)
+    rng = np.random.default_rng(10)
+    effort = _synthetic_effort(rnea, q, qd, qdd, truth, rng, 0.02)
+    report = rnea.fit(q, qd, effort, qdd=qdd)
+    assert all(row['residual_rms_nm'] < 0.03 for row in report.values())
+    assert report['joint3']['k'] == pytest.approx(1.1, abs=0.05)
+    residuals = np.array([rnea.residual(a, b, c, d) for a, b, c, d in zip(q, qd, effort, qdd)])
+    assert np.max(np.abs(residuals)) < 0.12
+
+    # The quasi-static model cannot explain the inertial torque of the same fast motion.
+    gravity = ContactModel(URDF, JOINTS, fixed_joints=FIXED, payload=PADDLE)
+    gravity.fit(q, qd, effort)
+    static_residuals = np.array([gravity.residual(a, b, c) for a, b, c in zip(q, qd, effort)])
+    assert np.max(np.abs(static_residuals)) > 1.0
+    assert np.sqrt(np.mean(static_residuals ** 2)) > 5 * np.sqrt(np.mean(residuals ** 2))
+
+
+def test_acceleration_estimator_tracks_fast_motion_with_bounded_lag():
+    peak = 0.15 * (2 * np.pi * 1.5) ** 2
+    for rate in (100.0, 70.0):
+        t = np.arange(0.0, 1.2, 1.0 / rate)
+        omega = 2 * np.pi * 1.5
+        q = HOME_Q[None, :] + (0.15 * np.sin(omega * t))[:, None] * np.ones(6)
+        qdd = (-0.15 * omega * omega * np.sin(omega * t))[:, None] * np.ones(6)
+        estimator = AccelerationEstimator(window_s=0.05)
+        estimates = np.array([estimator.update(a, b) for a, b in zip(t, q)])
+        start = int(0.2 * rate)
+        error = np.sqrt(np.mean((estimates[start:, 2] - qdd[start:, 2]) ** 2))
+        assert error < 0.25 * peak
+        assert np.max(np.abs(estimates[start:, 2])) <= 1.1 * peak
+        assert 0.02 <= estimator.lag_s() <= 0.03
+        np.testing.assert_allclose(estimator.update(t[-1], q[-1]), estimates[-1])  # duplicate t
+        np.testing.assert_allclose(estimator.update(t[-1] + 1.0, q[-1]), 0.0, atol=1e-9)
+        centred = offline_acceleration(t, q, window_s=0.05)
+        error = np.sqrt(np.mean((centred[start:-5, 2] - qdd[start:-5, 2]) ** 2))
+        assert error < 0.1 * peak
+
+
+class _TrajectoryArm:
+    """Replays pre-generated (t, q, qd, effort) samples as a robot state stream."""
+
+    def __init__(self, samples):
+        self.samples, self.index = samples, 0
+
+    def state(self):
+        from robot_toolkit.robot.base import RobotState
+        sample = self.samples[min(self.index, len(self.samples) - 1)]
+        self.index += 1
+        return RobotState(t=float(sample['t']), q=sample['q'], qd=sample['qd'], effort=sample['effort'])
+
+
+def test_contact_monitor_does_not_false_stop_fast_motion_with_rnea():
+    import time as _time
+
+    t, q, qd, qdd = _fast_trajectory(duration=1.4)
+    truth = np.tile([1.1, 0.15, 0.3, 0.05], (6, 1))
+    true_model = ContactModel(URDF, JOINTS, fixed_joints=FIXED, dynamics='rnea')
+    effort = _synthetic_effort(true_model, q, qd, qdd, truth)
+    thresholds = np.array([2.5, 4.5, 3.5, 1.0, 0.6, 0.6])
+    rnea = ContactModel(URDF, JOINTS, fixed_joints=FIXED, dynamics='rnea',
+                        parameters=truth, thresholds=thresholds)
+    gravity = ContactModel(URDF, JOINTS, fixed_joints=FIXED,
+                           parameters=truth, thresholds=thresholds)
+
+    # Offline: the same causal estimator the monitor uses.
+    estimator = AccelerationEstimator(window_s=0.05)
+    rnea_residuals, gravity_residuals = [], []
+    for ti, qi, qdi, ei in zip(t, q, qd, effort):
+        rnea_residuals.append(rnea.residual(qi, qdi, ei, estimator.update(ti, qi)))
+        gravity_residuals.append(gravity.residual(qi, qdi, ei))
+    rnea_residuals = np.array(rnea_residuals)
+    gravity_residuals = np.array(gravity_residuals)
+    base_r = rnea_residuals[0]
+    base_g = gravity_residuals[0]
+    rnea_ratio = np.maximum(np.abs(rnea_residuals) - np.abs(base_r), 0.0) / thresholds
+    gravity_ratio = np.maximum(np.abs(gravity_residuals) - np.abs(base_g), 0.0) / thresholds
+    assert rnea_ratio.max() < 0.8
+    assert gravity_ratio.max() > 1.0
+
+    samples = [{'t': float(ti), 'q': qi, 'qd': qdi, 'effort': ei}
+               for ti, qi, qdi, ei in zip(t, q, qd, effort)]
+    arm = _TrajectoryArm(samples)
+    hits = []
+    with ContactMonitor(rnea, arm, hits.append, rate_hz=1000, consecutive=3,
+                        accel_filter={'window_s': 0.05}) as monitor:
+        deadline = _time.monotonic() + 2.0
+        while arm.index < len(samples) - 5 and _time.monotonic() < deadline:
+            _time.sleep(0.002)
+        _time.sleep(0.02)
+        peak = monitor.peak
+    assert hits == []
+    assert peak is not None and peak['ratio'] < 1.0
+
+
+def test_contact_options_select_rnea_payload_and_accel_filter(tmp_path):
+    import json
+
+    from robot_toolkit.agent.options import AgentOptions
+    from robot_toolkit.agent.station import Station
+    from robot_toolkit.errors import ConfigurationError
+    from .station_support import make_station
+
+    rng = np.random.default_rng(11)
+    model = ContactModel(URDF, JOINTS, fixed_joints=FIXED)
+    model.fit(*_free_motion(model, np.tile([1., 0., 0., 0.], (6, 1)), rng))
+    path = tmp_path / 'contact.json'
+    path.write_text(json.dumps(model.to_dict()))
+    base = make_station()
+
+    def build(options):
+        return Station(base.platform, AgentOptions(contact_calibration=str(path), contact_options=options))
+
+    station = build({'dynamics': 'rnea', 'payload': PADDLE,
+                     'accel_filter': {'window_s': 0.04, 'cutoff_hz': 8.0}})
+    assert station.contact_model.dynamics == 'rnea'
+    assert station.contact_model.payload[0]['mass_kg'] == pytest.approx(0.09)
+    monitor = station._contact_watch()
+    assert monitor._accel is not None
+    assert monitor._accel.window_s == pytest.approx(0.04)
+    assert monitor._accel.cutoff_hz == pytest.approx(8.0)
+    assert station.contact_status()['dynamics'] == 'rnea'
+    default = build({})
+    assert default.contact_model.dynamics == 'gravity'
+    assert default._contact_watch()._accel is None
+    for bad in ({'dynamics': 'inertial'},
+                {'accel_filter': {'window_s': 0.0}},
+                {'accel_filter': {'foo': 1}},
+                {'payload': [{'link': 'missing_link', 'mass_kg': 0.1}]},
+                {'payload': [{'link': 'link6', 'mass_kg': -1.0}]}):
+        with pytest.raises(ConfigurationError):
+            build(bad)
+    station.close()
+    default.close()
+    base.close()
+
+
+def test_rnea_calibration_reloads_and_cli_fits_with_payload(tmp_path):
+    import json
+
+    t, q, qd, qdd = _fast_trajectory(rate=100.0, duration=1.4)
+    truth = np.tile([1.1, 0.15, 0.3, 0.05], (6, 1))
+    rnea = ContactModel(URDF, JOINTS, fixed_joints=FIXED, dynamics='rnea', payload=PADDLE)
+    effort = _synthetic_effort(rnea, q, qd, qdd, truth, np.random.default_rng(12), 0.01)
+    report = rnea.fit(q, qd, effort, qdd=qdd)
+    assert all(row['residual_rms_nm'] < 0.03 for row in report.values())
+    path = tmp_path / 'contact_rnea.json'
+    path.write_text(json.dumps(rnea.to_dict()))
+    again = ContactModel.load(path)
+    assert again.dynamics == 'rnea' and again.payload == rnea.payload
+    probe = (q[40], qd[40], qdd[40])
+    np.testing.assert_allclose(again.predict(*probe), rnea.predict(*probe), atol=1e-4)
+
+    samples = tmp_path / 'samples.npz'
+    np.savez(samples, t=t, q=q, qd=qd, effort=effort)
+    out = tmp_path / 'fit.json'
+    from robot_toolkit.cli import main
+    assert main(['calib-contact', 'fit', str(samples), '--out', str(out), '--dynamics', 'rnea',
+                 '--payload', json.dumps(PADDLE[0]),
+                 '--fixed', 'gripper_joint1=0.038', 'gripper_joint2=-0.038']) == 0
+    loaded = ContactModel.load(out)
+    assert loaded.dynamics == 'rnea' and loaded.payload[0]['mass_kg'] == pytest.approx(0.09)
+    residuals = np.array([loaded.residual(a, b, c, d) for a, b, c, d in zip(q, qd, effort, qdd)])
+    assert np.sqrt(np.mean(residuals[10:-10] ** 2)) < 0.1
