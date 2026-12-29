@@ -1361,3 +1361,154 @@ def test_ur5_joint_only_bundle_runs_with_ur5_deploy_configs(tmp_path):
     records = [json.loads(line) for line in (Path(summary["directory"]) / "run.jsonl").read_text().splitlines()]
     acted = [record for record in records if record["would_command"] is not None]
     assert acted and all(len(record["features"]) == 24 and len(record["would_command"]) == 6 for record in acted)
+
+
+# --------------------------------------------------------------------------- generic action contract
+TMP_ACTION_PROJECT = (RLINF / "projects" /
+                      "my_scene_real_so101_tilt_c_jointact_q_fd_noblade_edge_tmp_actionmode")
+TMP_ACTION_ABS_PROJECT = (RLINF / "projects" /
+                          "my_scene_real_so101_tilt_c_jointact_q_fd_noblade_edge_tmp_actionmode_abs")
+
+
+def _bundle_contract(bundle, form):
+    action = bundle.action
+    limits = bundle.manifest["tool_space"]["joint_limits"]
+    n = bundle.joint_count
+    if form == "absolute":
+        window_rad = float(action["window_rad"])
+        ema = float(action["alpha"])
+        step_rad = None
+    else:
+        window_rad = float(action["max_offset_rad"])
+        ema = float(action["ema"])
+        step_rad = float(action["step_rad"])
+    return {
+        "version": 1, "space": "joint", "form": form, "robot": bundle.robot,
+        "joint_names": [f"joint{i + 1}" for i in range(n)], "hold": {},
+        "window": {"center_rad": [float(v) for v in bundle.home_rad], "half_range_rad": window_rad},
+        "step_rad": step_rad, "ema": ema, "rate_limit_rad": None,
+        "limits": {"lower_rad": [float(a) for a, _ in limits], "upper_rad": [float(b) for _, b in limits]},
+        "decision_dt_s": bundle.decision_dt_s, "target_lpf_s": 0.0, "target_lpf_range_s": None,
+        "reset": {"previous_target": "measured_joints",
+                  "action_ema_previous": 0.0 if form == "incremental" else None},
+    }
+
+
+def _with_contract(bundle, contract):
+    manifest = json.loads(json.dumps(bundle.manifest))
+    manifest["action_contract"] = contract
+    validate_manifest(manifest)
+    return PolicyBundle(manifest, bundle.weights, bundle.path, bundle.estimator, bundle.estimation_dir)
+
+
+def _decode_sequence(bundle, lower, upper, ticks=70, reset_tick=30):
+    controller = ToolSpaceEkfController(bundle, lower, upper, np.zeros(6),
+                                        T_control_blade=np.eye(4), qd_source="finite_difference",
+                                        max_blind_s=0.2)
+    controller.reset()
+    rng = np.random.default_rng(20261230)
+    home = np.asarray(bundle.home_rad, float)
+    trace = []
+    for k in range(ticks):
+        if k == reset_tick:
+            controller.reset()
+        q = home + 0.05 * np.sin(0.4 * k + np.arange(6))
+        obs = rng.normal(0.0, 0.6, bundle.obs_dim).astype(np.float32)
+        record = controller.decide(obs, q, {})
+        trace.append((np.asarray(record["action"], float), np.asarray(record["would_command"], float)))
+    return trace
+
+
+@pytest.mark.parametrize("project,name,form,obs_dim,qd_source", [
+    (TILT_PROJECT, "tilt_contract", "incremental", 24, "finite_difference"),
+    (TILT_NOBLADE_PROJECT, "noblade_contract", "incremental", 24, "finite_difference"),
+    (TILT_ABS_PROJECT, "abs_contract", "absolute", 18, "finite_difference"),
+])
+def test_action_contract_decode_matches_legacy_controllers(tmp_path, project, name, form, obs_dim, qd_source):
+    if form == "absolute":
+        run, checkpoint, _ = _make_run(tmp_path, project, name, seed=43, hidden=16, obs_dim=obs_dim, out_gain=0.01)
+    else:
+        run, checkpoint, _ = _make_run(tmp_path, project, name, seed=41, hidden=16, obs_dim=obs_dim, out_gain=0.05)
+    bundle = export_checkpoint(checkpoint, tmp_path / f"bundle_{name}")
+    assert bundle.action_contract is None  # existing bundles keep the legacy decode
+    from shared.tool_control.robots import PIPER_X_JOINT_LIMITS
+
+    lower = np.asarray([a for a, _ in PIPER_X_JOINT_LIMITS], float)
+    upper = np.asarray([b for _, b in PIPER_X_JOINT_LIMITS], float)
+    legacy = _decode_sequence(bundle, lower, upper)
+    contract_bundle = _with_contract(bundle, _bundle_contract(bundle, form))
+    contracted = _decode_sequence(contract_bundle, lower, upper)
+    worst_action = max(float(np.abs(a[0] - b[0]).max()) for a, b in zip(legacy, contracted))
+    worst_target = max(float(np.abs(a[1] - b[1]).max()) for a, b in zip(legacy, contracted))
+    assert worst_action < 1e-6 and worst_target < 1e-6, (worst_action, worst_target)
+
+
+def test_action_contract_validation_and_smoothing_override():
+    from robot_toolkit.policy.contract import (ContractError, smoothing_from_contract,
+                                               validate_action_contract)
+
+    contract = {
+        "version": 1, "space": "joint", "form": "incremental", "robot": "piper_x",
+        "joint_names": ["joint1", "joint2"], "hold": {},
+        "window": {"center_rad": [0.0, 0.0], "half_range_rad": 0.35},
+        "step_rad": 0.04, "ema": 0.5, "rate_limit_rad": None,
+        "limits": {"lower_rad": [-1.0, -1.0], "upper_rad": [1.0, 1.0]},
+        "decision_dt_s": 1.0 / 30.0, "target_lpf_s": 0.12, "target_lpf_range_s": [0.10, 0.14],
+        "reset": {"previous_target": "measured_joints", "action_ema_previous": 0.0},
+    }
+    validate_action_contract(contract, 2)
+    for mutation in ({"form": "velocity"}, {"space": "tool"}, {"joint_names": ["joint1"]},
+                     {"ema": 0.0}, {"step_rad": -0.1}):
+        bad = dict(contract, **mutation)
+        with pytest.raises(ContractError):
+            validate_action_contract(bad, 2)
+    # bundle contract wins when the deploy config has no explicit smoothing
+    assert smoothing_from_contract(contract, 0.0, False) == (0.12, False, None)
+    # a contradicting explicit deploy value is rejected unless explicitly overridden (and logged)
+    with pytest.raises(ContractError):
+        smoothing_from_contract(contract, 0.0, True)
+    value, override, message = smoothing_from_contract(contract, 0.0, True, allow_override=True)
+    assert (value, override) == (0.0, True) and "override" in message
+    # legacy bundles without a contract keep the deploy value unchanged
+    assert smoothing_from_contract(None, 0.0, True) == (0.0, False, None)
+
+
+@pytest.mark.skipif(not (TMP_ACTION_PROJECT / "policy.py").is_file()
+                    or not (TMP_ACTION_ABS_PROJECT / "policy.py").is_file(),
+                    reason="needs the temporary framework-action project copies")
+def test_framework_action_export_emits_contract(tmp_path):
+    for project, name, form, expected_lpf in ((TMP_ACTION_PROJECT, "tmp_action", "incremental", 0.12),
+                                              (TMP_ACTION_ABS_PROJECT, "tmp_action_abs", "absolute", 0.12)):
+        if str(RLINF) not in sys.path:
+            sys.path.insert(0, str(RLINF))
+        policy = importlib.import_module(f"projects.{project.name}.policy")
+        run = tmp_path / f"run_{name}"
+        experiment = run / "snapshot" / "source" / "_experiment_test"
+        experiment.mkdir(parents=True)
+        for filename in PROJECT_FILES:
+            if (project / filename).is_file():
+                shutil.copy2(project / filename, experiment / filename)
+        torch.manual_seed(5)
+        obs_dim = 24 if form == "incremental" else 18
+
+        class Config:
+            hidden_dims = [16, 16]
+
+        model = policy.Policy(Config())
+        with torch.no_grad():
+            model.net(torch.zeros(1, obs_dim))
+            model.value_head(torch.zeros(1, obs_dim + 10))
+        weights = run / project.name / "checkpoints" / "global_step_50" / "actor" / "model_state_dict"
+        weights.mkdir(parents=True)
+        torch.save({f"model.{key}": value for key, value in model.state_dict().items()}, weights / "full_weights.pt")
+        spec, _, _ = derive_spec(weights.parents[1])
+        contract = spec["action_contract"]
+        assert contract["form"] == form and contract["space"] == "joint"
+        assert contract["target_lpf_s"] == pytest.approx(expected_lpf)
+        assert contract["target_lpf_range_s"] == [0.10, 0.14]
+        assert len(contract["joint_names"]) == 6
+        assert contract["decision_dt_s"] == pytest.approx(DT)
+        if form == "incremental":
+            assert contract["step_rad"] == pytest.approx(0.04)
+        else:
+            assert contract["step_rad"] is None and contract["window"]["half_range_rad"] == pytest.approx(0.35)

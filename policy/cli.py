@@ -58,7 +58,8 @@ def _run(args) -> int:
         if not thresholds or any(not math.isfinite(v) or v < 0 for v in thresholds):
             raise ValueError("--contact-min-nm values must be finite and non-negative")
     runner.run(bundle, args.deploy, live=args.live, seconds=args.seconds, standby=args.standby,
-               url=args.url, contact_min_threshold_nm=thresholds)
+               url=args.url, contact_min_threshold_nm=thresholds,
+               allow_smoothing_override=getattr(args, "allow_smoothing_override", False))
     return 0
 
 
@@ -98,6 +99,18 @@ def _source_line(manifest: dict) -> str:
 def _check(args) -> int:
     bundle = _load(args)
     deploy = DeployConfig.load(args.deploy)
+    from .contract import ContractError, smoothing_from_contract
+
+    explicit_lpf = (deploy.target_lpf_explicit if deploy.target_lpf_explicit is not None
+                    else deploy.target_lpf_s != 0.0)
+    try:
+        _, smoothing_override, smoothing_message = smoothing_from_contract(
+            bundle.action_contract, deploy.target_lpf_s, explicit_lpf,
+            allow_override=getattr(args, "allow_smoothing_override", False))
+    except ContractError as error:
+        raise DeployError(str(error)) from error
+    if smoothing_message:
+        print("WARNING: " + smoothing_message, flush=True)
     geometry = load_geometry(deploy, bundle.joint_count)
     angle = view_angle_deg(geometry.T_camera_blade)
     print(_source_line(bundle.manifest))
@@ -115,6 +128,11 @@ def _check(args) -> int:
     else:
         print(f"action: step_rad={bundle.action['step_rad']} ema={bundle.action['ema']} "
               f"max_offset_rad={bundle.action['max_offset_rad']}")
+    if bundle.action_contract is not None:
+        contract = bundle.action_contract
+        print(f"action_contract: form={contract['form']} ema={contract['ema']} step_rad={contract['step_rad']} "
+              f"window_half_rad={None if contract['window'] is None else contract['window']['half_range_rad']} "
+              f"target_lpf_s={contract['target_lpf_s']}")
     print(f"home_rad: {np.round(bundle.home_rad, 6).tolist()}  shift: {np.round(geometry.home_shift, 6).tolist()}")
     if bundle.estimator is None:
         print(f"observation: blade_radius_m={bundle.observation['blade_radius_m']} "
@@ -226,6 +244,9 @@ def main(argv=None) -> int:
     run_parser.add_argument("--contact-min-nm", default=None, metavar="T1,T2,...",
                             help="opt-in per-joint minimum contact thresholds in N·m for this servo "
                                  "session (clamped by the station's policy_max_threshold_nm)")
+    run_parser.add_argument("--allow-smoothing-override", action="store_true",
+                            help="use an explicit deploy target_lpf_s that contradicts the bundle action_contract "
+                                 "(logged)")
     run_parser.set_defaults(func=_run)
 
     export_parser = sub.add_parser("export", help="write a policy.json + actor.npz bundle cache (estimator "
@@ -239,6 +260,9 @@ def main(argv=None) -> int:
     _add_source_arguments(check_parser)
     check_parser.add_argument("--deploy", required=True)
     check_parser.add_argument("--image", default=None, help="optional wrist image to run the detector on")
+    check_parser.add_argument("--allow-smoothing-override", action="store_true",
+                              help="accept an explicit deploy target_lpf_s that contradicts the bundle "
+                                   "action_contract (logged)")
     check_parser.set_defaults(func=_check)
 
     args = parser.parse_args(argv)

@@ -119,6 +119,8 @@ class DeployConfig:
     mount_check: MountCheckConfig | None = None
     servo: ServoConfig = field(default_factory=ServoConfig)
     target_lpf_s: float = 0.0
+    # None: infer from target_lpf_s != 0; from_dict sets it from key presence so an explicit 0.0 is known.
+    target_lpf_explicit: bool | None = None
     max_home_move_rad: float = 0.4
     home_speed_rad_s: float = 0.8
     # Opt-in per-session minimum contact thresholds (N·m per joint); the station clamps them to
@@ -270,6 +272,7 @@ class DeployConfig:
             mount_check=mount_check,
             servo=servo,
             target_lpf_s=_number(data, "target_lpf_s", "deploy", 0.0),
+            target_lpf_explicit="target_lpf_s" in data,
             max_home_move_rad=_number(data, "max_home_move_rad", "deploy", 0.4),
             home_speed_rad_s=_number(data, "home_speed_rad_s", "deploy", 0.8),
             contact_min_threshold_nm=contact_thresholds,
@@ -776,7 +779,8 @@ def install_sigterm() -> None:
 
 def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bool = False,
         station=None, url: str | None = None, wait_ball_s: float | None = None,
-        contact_min_threshold_nm=None, clock=time.monotonic, sleep=time.sleep) -> dict:
+        contact_min_threshold_nm=None, clock=time.monotonic, sleep=time.sleep,
+        allow_smoothing_override: bool = False) -> dict:
     """Run one policy session; returns the summary dict (also written to the output directory).
 
     ``bundle``: ``PolicyBundle`` (from a checkpoint, legacy controller or cache); ``deploy``: ``DeployConfig`` or
@@ -786,6 +790,17 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
     """
     bundle = bundle if isinstance(bundle, PolicyBundle) else PolicyBundle.load(bundle)
     deploy = deploy if isinstance(deploy, DeployConfig) else DeployConfig.load(deploy)
+    from .contract import ContractError, smoothing_from_contract
+
+    explicit_lpf = (deploy.target_lpf_explicit if deploy.target_lpf_explicit is not None
+                    else deploy.target_lpf_s != 0.0)
+    try:
+        target_lpf_s, smoothing_override, smoothing_message = smoothing_from_contract(
+            bundle.action_contract, deploy.target_lpf_s, explicit_lpf, allow_override=allow_smoothing_override)
+    except ContractError as error:
+        raise DeployError(str(error)) from error
+    if smoothing_message:
+        print("WARNING: " + smoothing_message, flush=True)
     if not math.isfinite(seconds) or seconds <= 0:
         raise ValueError(f"seconds must be > 0, got {seconds}")
     wait = deploy.wait_ball_s if wait_ball_s is None else float(wait_ball_s)
@@ -829,6 +844,10 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
         "station_url": station_url,
         "contact_min_threshold_nm": (None if contact_thresholds is None
                                      else list(contact_thresholds)),
+        "action_contract": bundle.action_contract,
+        "target_lpf_s": target_lpf_s,
+        "smoothing_override": smoothing_override,
+        "smoothing_override_message": smoothing_message,
     }
     summary = {"directory": str(directory), "live": bool(live), "standby": bool(standby), "stop_reason": None,
                "targets_sent": 0, "bundle": str(bundle.path) if bundle.path else None,
@@ -840,7 +859,8 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
                "camera": deploy.camera, "camera_kind": geometry.camera_kind,
                "T_camera_blade": geometry.T_camera_blade.tolist(), "view_angle_deg": angle,
                "home_shift_rad": geometry.home_shift.tolist(), "home_rad": home.tolist(),
-               "target_lpf_s": deploy.target_lpf_s,
+               "target_lpf_s": target_lpf_s, "action_contract": bundle.action_contract,
+               "smoothing_override": smoothing_override,
               "contact_min_threshold_nm": (None if contact_thresholds is None
                                            else list(contact_thresholds)),
               "metadata": metadata}
@@ -1233,16 +1253,21 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
                     continue
                 lost, lost_since = 0, None
                 target = np.asarray(record["would_command"])
-                if bundle.action.get("max_offset_rad") is not None:
+                contract = bundle.action_contract
+                if contract is not None and contract.get("window") is not None:
+                    center = np.asarray(contract["window"]["center_rad"], float) + geometry.home_shift
+                    half = float(contract["window"]["half_range_rad"])
+                    target = np.clip(target, center - half, center + half)
+                elif bundle.action.get("max_offset_rad") is not None:
                     target = np.clip(target, home - float(bundle.action["max_offset_rad"]),
                                      home + float(bundle.action["max_offset_rad"]))
                 target = np.clip(target, safe_lower, safe_upper)
                 record["clipped"] = bool(np.any(target != np.asarray(record["would_command"])))
-                if deploy.target_lpf_s:
+                if target_lpf_s:
                     now_lpf = clock()
                     if lpf_state is None:
                         lpf_state, lpf_t = np.asarray(record["q"], float), now_lpf
-                    gain = 1.0 - math.exp(-max(now_lpf - lpf_t, 1e-3) / deploy.target_lpf_s)
+                    gain = 1.0 - math.exp(-max(now_lpf - lpf_t, 1e-3) / target_lpf_s)
                     lpf_state = lpf_state + gain * (target - lpf_state)
                     lpf_t = now_lpf
                     record["target_unfiltered"] = target.tolist()

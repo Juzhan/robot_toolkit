@@ -24,6 +24,7 @@ import numpy as np
 
 from .bundle import (FORMAT, FORMAT_EKF, FORMAT_TOOL_DELTA, FORMAT_TOOL_JOINT, PolicyBundle, is_ekf,
                      observation_dim, validate_manifest)
+from .contract import ContractError, discover_action, validate_action_contract
 
 PADDLE_CONSTANTS = ("HOME", "BLADE_RADIUS", "BALL_RADIUS", "DECISION_DT")
 POLICY_CONSTANTS = ("ACTION_STEP", "MAX_OFFSET", "ACTION_HISTORY", "FD_ALPHA", "INTEGRAL_TAU",
@@ -689,6 +690,24 @@ class _Resolver:
         raise SnapshotError(f"{self.where}: unsupported constant expression {ast.unparse(node)!r}")
 
 
+def _framework_action(policy_path: Path) -> dict | None:
+    """The policy.py ``ACTION = JointAction(...)`` declaration, or None for legacy projects."""
+    try:
+        return discover_action(policy_path)
+    except ValueError as error:
+        raise SnapshotError(str(error)) from error
+
+
+def _features_fd_velocity(policy_path: Path) -> bool:
+    try:
+        functions, _ = _policy_functions(policy_path)
+    except SnapshotError:
+        return False
+    features = functions.get("features")
+    value = None if features is None else _assignment(features, "velocity")
+    return value is not None and ast.unparse(value) == TOOL_FEATURE_ASSIGNMENTS_JOINT_ONLY_FD["velocity"]
+
+
 def reads_joint_only(policy_path: Path) -> bool:
     """True when the snapshot's tool-space features use the 24-value joint-only layout (no blade-space blocks)."""
     if not policy_path.is_file():
@@ -728,6 +747,8 @@ def reads_joint_only_abs(policy_path: Path) -> bool:
 
 def reads_fd_joint_velocity(policy_path: Path) -> bool:
     """True when a target-state or absolute-EMA snapshot computes joint velocity with the FD+EMA feature function."""
+    if _framework_action(policy_path) is not None:
+        return _features_fd_velocity(policy_path)
     if not (reads_target_state(policy_path) or reads_joint_only_abs(policy_path)):
         return False
     try:
@@ -772,9 +793,13 @@ def reads_tool_space(policy_path: Path) -> str | None:
     if args == TOOL_FEATURES_JOINT_ONLY_ABS:
         if "MAX_OFFSET" in assignments and "ACTION_MODE" in assignments and "EMA_ALPHA" in assignments:
             return FORMAT_TOOL_JOINT
+        if _framework_action(policy_path) is not None:
+            return FORMAT_TOOL_JOINT
         raise SnapshotError(f"{policy_path}: the 18-feature absolute-EMA layout needs MAX_OFFSET, ACTION_MODE and "
                             "EMA_ALPHA")
     if "ACTION_STEP" in assignments and "MAX_OFFSET" in assignments:
+        return FORMAT_TOOL_JOINT
+    if _framework_action(policy_path) is not None:
         return FORMAT_TOOL_JOINT
     raise SnapshotError(f"{policy_path}: tool-space feature layout but neither joint (ACTION_STEP/MAX_OFFSET) "
                         "nor tool-delta (STEP/BOUNDS) action constants were found")
@@ -865,6 +890,75 @@ def _check_fd_joint_velocity(policy_path: Path) -> None:
     if missing:
         raise SnapshotError(f"{policy_path}: filtered_joint_velocity() differs from the finite-difference EMA "
                             f"feature: missing {missing}")
+
+
+def _check_features_tool_framework(policy_path: Path, fmt: str, action_spec: dict,
+                                   joint_features: bool = False, fd_velocity: bool = False,
+                                   joint_only: bool = False, joint_only_abs: bool = False) -> None:
+    """Validate a policy.py that declares the framework ``ACTION`` (no project executor/decode layer)."""
+    functions, flat_call = _policy_functions(policy_path)
+    args = [ast.unparse(argument) for argument in flat_call.args]
+    if joint_only_abs:
+        expected_args = TOOL_FEATURES_JOINT_ONLY_ABS
+        expected = dict(TOOL_FEATURE_ASSIGNMENTS_JOINT_ONLY_ABS_FD)
+    elif joint_only:
+        expected_args = TOOL_FEATURES_JOINT_ONLY
+        expected = dict(TOOL_FEATURE_ASSIGNMENTS_JOINT_ONLY_FD)
+    else:
+        expected_args = TOOL_FEATURES_JOINT_STATE if joint_features else TOOL_FEATURES
+        expected = dict(TOOL_FEATURE_ASSIGNMENTS_COMMON)
+        if fd_velocity:
+            expected.update(TOOL_FEATURE_ASSIGNMENTS_TARGET_STATE_FD)
+        elif joint_features:
+            expected.update(TOOL_FEATURE_ASSIGNMENTS_JOINT_STATE)
+        else:
+            expected.update(TOOL_FEATURE_ASSIGNMENTS_JOINT)
+    if args != expected_args:
+        raise SnapshotError(f"{policy_path}: features() flat(...) order is {args}, expected {expected_args}")
+    features = functions["features"]
+    for name, expression in expected.items():
+        value = _assignment(features, name)
+        actual = None if value is None else ast.unparse(value)
+        if name == "target_arm":
+            if action_spec["form"] == "incremental":
+                if actual is None or ("action.target" not in actual and actual != expression):
+                    raise SnapshotError(f"{policy_path}: features() target_arm must read obs.action.target, "
+                                        f"got {actual!r}")
+            elif actual is not None:
+                raise SnapshotError(f"{policy_path}: absolute ACTION has no carried target; features() must not "
+                                    f"assign target_arm (got {actual!r})")
+            continue
+        if name in ("target_joint",) and action_spec["form"] == "absolute":
+            if actual is not None:
+                raise SnapshotError(f"{policy_path}: absolute ACTION has no carried target; features() must not "
+                                    f"assign target_joint")
+            continue
+        if name == "reset" and action_spec is not None:
+            continue  # framework action.target already returns the measured joints on the reset decision
+        if actual != expression:
+            raise SnapshotError(f"{policy_path}: features() {name} = {actual!r}, expected {expression!r}")
+    if action_spec["form"] == "incremental" and not any(
+            isinstance(node, ast.Attribute) and node.attr == "target" for node in ast.walk(features)):
+        raise SnapshotError(f"{policy_path}: incremental ACTION requires features() to read obs.action.target")
+    if action_spec["form"] == "absolute":
+        if any(isinstance(node, ast.Attribute) and node.attr in ("executor", "target")
+               for node in ast.walk(features)):
+            # only reject obs.action.target / obs.executor; ordinary attribute names like target_joint are Name
+            for node in ast.walk(features):
+                if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Attribute) \
+                        and node.value.attr in ("action", "executor") and node.attr == "target":
+                    raise SnapshotError(f"{policy_path}: absolute ACTION has no carried target feature")
+    if fd_velocity:
+        value = _assignment(features, "velocity")
+        if value is None or ast.unparse(value) != TOOL_FEATURE_ASSIGNMENTS_JOINT_ONLY_FD["velocity"]:
+            raise SnapshotError(f"{policy_path}: features() velocity must use filtered_joint_velocity(joint_history[..., :6])")
+    integral = functions.get("leaky_integral")
+    if integral is None:
+        raise SnapshotError(f"{policy_path}: no leaky_integral() function")
+    statements = {ast.unparse(node) for node in integral.body}
+    missing = [line for line in EKF_INTEGRAL_STATEMENTS if line not in statements]
+    if missing:
+        raise SnapshotError(f"{policy_path}: leaky_integral() differs from the implemented IIR: missing {missing}")
 
 
 def _check_features_tool(policy_path: Path, fmt: str, joint_features: bool = False,
@@ -1219,13 +1313,37 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
     run_dir, experiment_dir = find_snapshot(weights_path)
     paddle = _module_constants(experiment_dir / "paddle.py", PADDLE_CONSTANTS)
     policy_path = experiment_dir / "policy.py"
+    action_spec = _framework_action(policy_path)
     tool_format = reads_tool_space(policy_path)
     joint_features = tool_format == FORMAT_TOOL_JOINT and reads_joint_features(policy_path)
-    joint_only_abs = tool_format == FORMAT_TOOL_JOINT and reads_joint_only_abs(policy_path)
-    joint_only = tool_format == FORMAT_TOOL_JOINT and not joint_only_abs and reads_joint_only(policy_path)
-    target_state = (tool_format == FORMAT_TOOL_JOINT and not joint_only_abs
-                    and reads_target_state(policy_path))
-    fd_velocity = (target_state or joint_only_abs) and reads_fd_joint_velocity(policy_path)
+    if action_spec is not None:
+        framework_form = action_spec.get("form")
+        if framework_form not in ("incremental", "absolute"):
+            raise SnapshotError(f"{policy_path}: ACTION.form must be incremental or absolute, got {framework_form!r}")
+        if framework_form == "absolute":
+            joint_only_abs = tool_format == FORMAT_TOOL_JOINT
+            joint_only = False
+            target_state = False
+        else:
+            joint_only_abs = False
+            joint_only = tool_format == FORMAT_TOOL_JOINT and reads_joint_only(policy_path)
+            target_state = False
+            if tool_format == FORMAT_TOOL_JOINT:
+                functions, _ = _policy_functions(policy_path)
+                features = functions.get("features")
+                target_state = features is not None and any(
+                    isinstance(node, ast.Attribute) and node.attr == "target"
+                    and isinstance(node.value, ast.Attribute) and node.value.attr == "action"
+                    for node in ast.walk(features))
+            if target_state:
+                joint_only = True
+        fd_velocity = (target_state or joint_only_abs or joint_only) and reads_fd_joint_velocity(policy_path)
+    else:
+        joint_only_abs = tool_format == FORMAT_TOOL_JOINT and reads_joint_only_abs(policy_path)
+        joint_only = tool_format == FORMAT_TOOL_JOINT and not joint_only_abs and reads_joint_only(policy_path)
+        target_state = (tool_format == FORMAT_TOOL_JOINT and not joint_only_abs
+                        and reads_target_state(policy_path))
+        fd_velocity = (target_state or joint_only_abs) and reads_fd_joint_velocity(policy_path)
     if target_state and not joint_features:
         raise SnapshotError(f"{policy_path}: target-state tool-space layout must include joint features")
     if joint_only and not (joint_features and target_state and fd_velocity):
@@ -1250,9 +1368,26 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
             constants = POLICY_CONSTANTS_TOOL_JOINT
             if joint_features:
                 constants = constants + TOOL_JOINT_STATE_CONSTANTS
-        policy = _module_constants(policy_path, constants)
+        if action_spec is not None:
+            action_keys = {"ACTION_STEP", "MAX_OFFSET", "ACTION_MODE", "EMA_ALPHA", "ACTION_DIM"}
+            policy_constants = tuple(key for key in constants if key not in action_keys)
+            policy = _module_constants(policy_path, policy_constants)
+            policy.setdefault("ACTION_DIM", 6)
+            policy["ACTION_STEP"] = float(action_spec.get("step_rad") if action_spec.get("step_rad") is not None else 0.04)
+            policy["MAX_OFFSET"] = float(action_spec.get("window_rad") if action_spec.get("window_rad") is not None else 0.35)
+            policy["ACTION_MODE"] = "absolute_ema" if action_spec["form"] == "absolute" else "incremental"
+            policy["EMA_ALPHA"] = float(action_spec.get("ema") if action_spec.get("ema") is not None else 0.5)
+        else:
+            policy = _module_constants(policy_path, constants)
     else:
-        policy = _module_constants(policy_path, POLICY_CONSTANTS_EKF if ekf else POLICY_CONSTANTS)
+        if action_spec is not None:
+            base_constants = POLICY_CONSTANTS_EKF if ekf else POLICY_CONSTANTS
+            action_keys = {"ACTION_STEP", "MAX_OFFSET"}
+            policy = _module_constants(policy_path, tuple(key for key in base_constants if key not in action_keys))
+            policy["ACTION_STEP"] = float(action_spec.get("step_rad") if action_spec.get("step_rad") is not None else 0.04)
+            policy["MAX_OFFSET"] = float(action_spec.get("window_rad") if action_spec.get("window_rad") is not None else 0.35)
+        else:
+            policy = _module_constants(policy_path, POLICY_CONSTANTS_EKF if ekf else POLICY_CONSTANTS)
     scene, entities = _parse_scene(experiment_dir / "scene.yaml")
 
     robot_name = _robot_entity(entities, experiment_dir) if tool_format is not None else None
@@ -1388,7 +1523,9 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
                                                              rel_tol=1e-9, abs_tol=1e-12):
         raise SnapshotError(f"{experiment_dir / 'scene.yaml'}: policy period {period} != "
                             f"paddle.py DECISION_DT {paddle['DECISION_DT']}")
-    if target_state or joint_only_abs:
+    if action_spec is not None:
+        pass
+    elif target_state or joint_only_abs:
         label = "absolute-EMA" if joint_only_abs else "target-state"
         integrator_name = ".policy:EmaTargetIntegrator" if joint_only_abs else ".policy:TargetIntegrator"
         if policy_scene.get("decode") != ".policy:decode_action":
@@ -1424,8 +1561,14 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
                                     f"{declared_joint!r} != policy.py JOINT_HISTORY {policy['JOINT_HISTORY']!r}")
 
     if tool_format is not None:
-        _check_features_tool(policy_path, tool_format, joint_features, target_state, fd_velocity, joint_only,
-                             joint_only_abs, robot_name)
+        if action_spec is not None:
+            if action_spec["form"] == "absolute" and not joint_only_abs:
+                raise SnapshotError(f"{policy_path}: ACTION.form 'absolute' requires the joint_only layout")
+            _check_features_tool_framework(policy_path, tool_format, action_spec, joint_features, fd_velocity,
+                                           joint_only, joint_only_abs)
+        else:
+            _check_features_tool(policy_path, tool_format, joint_features, target_state, fd_velocity, joint_only,
+                                 joint_only_abs, robot_name)
         tool_space, l3, robot = _derive_tool_space(experiment_dir, run_dir, tool_format, home)
     else:
         obs_attrs = (_check_features_ekf if ekf else _check_features)(policy_path)
@@ -1473,7 +1616,7 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
             action = {"mode": "absolute_ema", "window_rad": float(policy["MAX_OFFSET"]),
                       "alpha": float(policy["EMA_ALPHA"])}
         else:
-            action = {"step_rad": float(policy["ACTION_STEP"]), "ema": float(action_ema),
+            action = {"step_rad": float(policy["ACTION_STEP"]), "ema": float(policy["EMA_ALPHA"] if action_spec is not None else action_ema),
                       "max_offset_rad": float(policy["MAX_OFFSET"])}
     elif ekf:
         observation = {
@@ -1492,7 +1635,7 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
         }
         action = {
             "step_rad": float(policy["ACTION_STEP"]),
-            "ema": float(action_ema),
+            "ema": float(action_spec.get("ema", 0.5) if action_spec is not None else action_ema),
             "max_offset_rad": float(policy["MAX_OFFSET"]),
         }
     else:
@@ -1509,7 +1652,7 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
         }
         action = {
             "step_rad": float(policy["ACTION_STEP"]),
-            "ema": float(action_ema),
+            "ema": float(action_spec.get("ema", 0.5) if action_spec is not None else action_ema),
             "max_offset_rad": float(policy["MAX_OFFSET"]),
         }
     spec = {
@@ -1526,7 +1669,180 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
         spec["tool_space"] = tool_space
         if l3 is not None:
             spec["l3"] = l3
+    if action_spec is not None:
+        contract = _derive_action_contract(action_spec, spec, experiment_dir, run_dir, robot)
+        if contract is not None:
+            validate_action_contract(contract, n)
+            spec["action_contract"] = contract
     return spec, weights_path, experiment_dir
+
+
+def _find_training_lpf(config: dict, robot: str):
+    """Recursively find ``randomization.<robot>.latency.time_constant_s`` and return it (number or [lo, hi])."""
+    def search(node):
+        if isinstance(node, dict):
+            randomization = node.get("randomization")
+            if isinstance(randomization, dict):
+                candidates = []
+                if robot in randomization:
+                    candidates.append(randomization[robot])
+                candidates.extend(value for key, value in randomization.items() if key != robot)
+                for candidate in candidates:
+                    if isinstance(candidate, dict) and isinstance(candidate.get("latency"), dict):
+                        value = candidate["latency"].get("time_constant_s")
+                        if value is not None:
+                            return value
+            for value in node.values():
+                found = search(value)
+                if found is not None:
+                    return found
+        elif isinstance(node, list):
+            for item in node:
+                found = search(item)
+                if found is not None:
+                    return found
+        return None
+    return search(config)
+
+
+def _lpf_range(raw, where: str):
+    def values(item):
+        if isinstance(item, (list, tuple)):
+            return [float(value) for value in item]
+        return [float(item)]
+    numbers = values(raw)
+    if not numbers or any(isinstance(value, bool) or not isinstance(value, (int, float)) for value in numbers):
+        raise SnapshotError(f"{where}: time_constant_s must be a number or a range of numbers, got {raw!r}")
+    if len(numbers) == 1:
+        low = high = numbers[0]
+    elif len(numbers) == 2:
+        low, high = numbers
+    else:
+        raise SnapshotError(f"{where}: time_constant_s must be a number or a [low, high] range, got {raw!r}")
+    if low < 0 or high < low:
+        raise SnapshotError(f"{where}: invalid target low-pass range {numbers!r}")
+    return low, high
+
+
+def _robot_profile_joint_names(experiment_dir: Path, robot: str, n: int):
+    """Robot joint names in profile order from scene.yaml ``initial_state.joint_positions`` (first n)."""
+    try:
+        scene = _load_yaml(experiment_dir / "scene.yaml")
+    except (SnapshotError, OSError):
+        return None
+    entities = scene.get("entities") or []
+    for entry in entities:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("name") != robot and entry.get("kind") != "robot":
+            continue
+        initial = entry.get("initial_state") or {}
+        positions = initial.get("joint_positions") if isinstance(initial, dict) else None
+        if isinstance(positions, dict) and len(positions) >= n:
+            return list(positions.keys())[:n]
+    return None
+
+
+def _derive_action_contract(action_spec: dict, spec: dict, experiment_dir: Path, run_dir: Path, robot: str):
+    """Build the generic deploy contract from ACTION, the robot profile and the training randomization."""
+    n = int(spec["joint_count"])
+    form = action_spec["form"]
+    if n != spec.get("joint_count"):
+        return None
+    names = action_spec.get("joint_names")
+    if names is not None:
+        joint_names = list(names)
+    else:
+        joint_names = _robot_profile_joint_names(experiment_dir, robot, n) or [f"joint{index + 1}" for index in range(n)]
+    if len(joint_names) != n or len(set(joint_names)) != n:
+        raise SnapshotError(f"ACTION.joint_names must list {n} unique joint names, got {names!r}")
+    if spec.get("format") == FORMAT_TOOL_JOINT:
+        pairs = spec["tool_space"]["joint_limits"]
+        lower = [float(pair[0]) for pair in pairs]
+        upper = [float(pair[1]) for pair in pairs]
+    else:
+        # Non-tool formats: read the robot entity's joint limits from scene.yaml when present.
+        scene = _load_yaml(experiment_dir / "scene.yaml")
+        entities = scene.get("entities") or []
+        robot_entry = next((entry for entry in entities if isinstance(entry, dict)
+                            and entry.get("name") == robot or (isinstance(entry, dict)
+                            and entry.get("kind") == "robot")), None)
+        profile = None
+        if isinstance(robot_entry, dict):
+            profile = robot_entry.get("joint_limits") or robot_entry.get("joint_position_limits")
+            if isinstance(profile, dict):
+                profile = profile.get("limits") or profile
+        if not isinstance(profile, (list, tuple)) or len(profile) != n:
+            return None
+        lower = [float(pair[0]) for pair in profile]
+        upper = [float(pair[1]) for pair in profile]
+    center = action_spec.get("center", "home")
+    if center is None or center == "home":
+        center_rad = [float(value) for value in spec["home_rad"]]
+    elif isinstance(center, (list, tuple)) and len(center) == n:
+        center_rad = [float(value) for value in center]
+    else:
+        raise SnapshotError(f"ACTION.center must be 'home' or {n} joint angles, got {center!r}")
+    window_rad = action_spec.get("window_rad", 0.35)
+    if window_rad is not None:
+        window_rad = float(window_rad)
+        if window_rad <= 0:
+            raise SnapshotError(f"ACTION.window_rad must be > 0, got {window_rad!r}")
+    if form == "absolute" and window_rad is None:
+        raise SnapshotError("ACTION.window_rad is required for form 'absolute'")
+    ema = float(action_spec.get("ema", 0.5))
+    if not 0.0 < ema <= 1.0:
+        raise SnapshotError(f"ACTION.ema must be in (0, 1], got {ema!r}")
+    step = action_spec.get("step_rad", 0.04) if form == "incremental" else action_spec.get("step_rad")
+    if step is not None:
+        step = float(step)
+        if step <= 0:
+            raise SnapshotError(f"ACTION.step_rad must be > 0, got {step!r}")
+    rate_limit = action_spec.get("rate_limit_rad")
+    if rate_limit is not None:
+        rate_limit = float(rate_limit)
+        if rate_limit <= 0:
+            raise SnapshotError(f"ACTION.rate_limit_rad must be > 0, got {rate_limit!r}")
+    hold = action_spec.get("hold") or {}
+    if not isinstance(hold, dict):
+        raise SnapshotError(f"ACTION.hold must be a mapping, got {hold!r}")
+    target_lpf_range = None
+    for candidate in (experiment_dir / "train.yaml", run_dir / "snapshot" / "train.yaml",
+                      experiment_dir.parent.parent / "train.yaml"):
+        if candidate.is_file():
+            try:
+                config = _load_yaml(candidate)
+            except SnapshotError:
+                config = None
+            if isinstance(config, dict):
+                raw = _find_training_lpf(config, robot)
+                if raw is not None:
+                    low, high = _lpf_range(raw, f"{candidate}: randomization.{robot}.latency.time_constant_s")
+                    target_lpf_range = [low, high]
+                    break
+    if target_lpf_range is None:
+        target_lpf_s = 0.0
+    else:
+        target_lpf_s = 0.5 * (target_lpf_range[0] + target_lpf_range[1])
+    contract = {
+        "version": 1,
+        "space": "joint",
+        "form": form,
+        "robot": robot,
+        "joint_names": joint_names,
+        "hold": {str(key): float(value) for key, value in hold.items()},
+        "window": None if window_rad is None else {"center_rad": center_rad, "half_range_rad": window_rad},
+        "step_rad": step,
+        "ema": ema,
+        "rate_limit_rad": rate_limit,
+        "limits": {"lower_rad": lower, "upper_rad": upper},
+        "decision_dt_s": float(spec["decision_dt_s"]),
+        "target_lpf_s": target_lpf_s,
+        "target_lpf_range_s": target_lpf_range,
+        "reset": {"previous_target": "measured_joints",
+                  "action_ema_previous": 0.0 if form == "incremental" else None},
+    }
+    return contract
 
 # --------------------------------------------------------------------------- estimator (EKF policies)
 def _load_yaml(path: Path) -> dict:

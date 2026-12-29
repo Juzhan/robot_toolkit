@@ -325,7 +325,9 @@ def validate_manifest(manifest, *, require_network: bool = True, require_source:
         required += ["tool_space"]
     if delta:
         required += ["l3"]
-    optional = [] if require_network else ["network", "source"]
+    optional = ["action_contract"]
+    if not require_network:
+        optional += ["network", "source"]
     if not require_source:
         required = [key for key in required if key != "source"]
         optional = [key for key in optional if key != "source"]
@@ -495,6 +497,36 @@ def validate_manifest(manifest, *, require_network: bool = True, require_source:
             raise ManifestError(f"manifest.action.ema must be in (0, 1], got {ema}")
     if tool and not delta and obs.get("target_source") == "none" and mode != "absolute_ema":
         raise ManifestError("manifest.observation.target_source 'none' requires action.mode 'absolute_ema'")
+    if "action_contract" in manifest:
+        if delta:
+            raise ManifestError("manifest.action_contract is not supported for the tool-delta format yet")
+        from .contract import ContractError, validate_action_contract
+
+        try:
+            contract = validate_action_contract(manifest["action_contract"], n)
+        except ContractError as error:
+            raise ManifestError(str(error)) from error
+        if contract["form"] == "absolute":
+            if mode != "absolute_ema":
+                raise ManifestError("manifest.action_contract form 'absolute' contradicts action.mode "
+                                    f"{mode!r}; use 'absolute_ema'")
+            if abs(float(contract["ema"]) - float(action["alpha"])) > 1e-9:
+                raise ManifestError("manifest.action_contract.ema contradicts manifest.action.alpha")
+            if abs(float(contract["window"]["half_range_rad"]) - float(action["window_rad"])) > 1e-9:
+                raise ManifestError("manifest.action_contract.window.half_range_rad contradicts "
+                                    "manifest.action.window_rad")
+        else:
+            if mode != "incremental":
+                raise ManifestError("manifest.action_contract form 'incremental' contradicts action.mode "
+                                    f"{mode!r}; use 'incremental'")
+            if contract["step_rad"] is not None and abs(float(contract["step_rad"]) - float(action["step_rad"])) > 1e-9:
+                raise ManifestError("manifest.action_contract.step_rad contradicts manifest.action.step_rad")
+            if contract["window"] is not None and (
+                    abs(float(contract["window"]["half_range_rad"]) - float(action["max_offset_rad"])) > 1e-9):
+                raise ManifestError("manifest.action_contract.window.half_range_rad contradicts "
+                                    "manifest.action.max_offset_rad")
+            if abs(float(contract["ema"]) - float(action["ema"])) > 1e-9:
+                raise ManifestError("manifest.action_contract.ema contradicts manifest.action.ema")
 
     if tool:
         _validate_tool_space(manifest["tool_space"], n, "manifest.tool_space")
@@ -612,6 +644,10 @@ class PolicyBundle:
     @property
     def action(self) -> dict:
         return self.manifest["action"]
+
+    @property
+    def action_contract(self) -> dict | None:
+        return self.manifest.get("action_contract")
 
     @property
     def layers(self) -> list[int]:

@@ -434,6 +434,10 @@ class ToolSpaceEkfController(EkfJointDeltaController):
         return record
 
     def decide(self, obs: np.ndarray, q: np.ndarray, record: dict) -> dict:
+        if self.contract is not None:
+            if self.is_delta:
+                raise ManifestError("action_contract is not supported for the tool-delta format yet")
+            return self.contract.decide(self, obs, q, record)
         if not self.is_delta:
             if self.action_mode == "absolute_ema":
                 return self._decide_absolute_ema(obs, q, record)

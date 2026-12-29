@@ -56,6 +56,12 @@ class JointDeltaController:
                 raise ValueError(f"{name} must have {self.n} values, got shape {value.shape}")
         if np.any(self.home < self.lower - self.shift) or np.any(self.home > self.upper - self.shift):
             raise ValueError("HOME (+ shift) lies outside the station's joint limits")
+        self.contract = None
+        contract = bundle.action_contract
+        if contract is not None:
+            from .contract import ActionContract
+
+            self.contract = ActionContract(contract, self.n)
         self.reset()
 
     def reset(self) -> None:
@@ -180,6 +186,8 @@ class JointDeltaController:
 
     def decide(self, obs: np.ndarray, q: np.ndarray, record: dict) -> dict:
         """Network + action filter + integrated target for one observation vector; fills ``record``."""
+        if self.contract is not None:
+            return self.contract.decide(self, obs, q, record)
         if self.target is None:
             self.target = q - self.shift
         raw_net = self.bundle.forward(obs).astype(np.float32)
