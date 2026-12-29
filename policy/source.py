@@ -132,7 +132,6 @@ FD_JOINT_VELOCITY_STATEMENTS = (
     "return (steps * weights[None, :, None]).sum(1)",
 )
 TARGET_INTEGRATOR_STATEMENTS = (
-    "arm = obs.piper_x",
     "joints = arm.joint_position",
     "limits = arm.joint_limits[:, :6]",
     "time = obs.simulation.time[:, 0]",
@@ -147,9 +146,13 @@ TARGET_INTEGRATOR_STATEMENTS = (
     "target = torch.minimum(torch.maximum(target, home - MAX_OFFSET), home + MAX_OFFSET)",
     "target = torch.minimum(torch.maximum(target, limits[..., 0]), limits[..., 1])",
     "self.targets = target",
+)
+# Piper returns [joint targets, gripper]; UR5 has no gripper joint and returns the 6 joint targets directly.
+TARGET_INTEGRATOR_GRIP_STATEMENTS = (
     "grip = joints.new_tensor(GRIP).expand(joints.shape[0], -1)",
     "return torch.cat([target, grip], -1)",
 )
+TARGET_INTEGRATOR_RETURN_STATEMENTS = ("return target",)
 EMA_TARGET_INTEGRATOR_STATEMENTS = (
     "arm = obs.piper_x",
     "joints = arm.joint_position",
@@ -777,8 +780,12 @@ def reads_tool_space(policy_path: Path) -> str | None:
                         "nor tool-delta (STEP/BOUNDS) action constants were found")
 
 
-def _check_target_integrator(policy_path: Path) -> None:
-    """Verify the stateful executor layer TargetIntegrator's reset, step and MAX_OFFSET semantics."""
+def _check_target_integrator(policy_path: Path, robot: str = "piper_x") -> None:
+    """Verify the stateful executor layer TargetIntegrator's reset, step and MAX_OFFSET semantics.
+
+    ``robot`` is the scene robot entity name the integrator reads (``obs.<robot>``); the return is the
+    joint targets alone (UR5) or followed by the gripper target (Piper).
+    """
     try:
         tree = ast.parse(policy_path.read_text(encoding="utf-8"), filename=str(policy_path))
     except SyntaxError as error:
@@ -797,7 +804,14 @@ def _check_target_integrator(policy_path: Path) -> None:
         if line not in init_statements:
             raise SnapshotError(f"{policy_path}: TargetIntegrator.__init__ missing {line!r}")
     statements = {ast.unparse(node).replace("1e-06", "1e-6") for node in ast.walk(forward)}
-    missing = [line for line in TARGET_INTEGRATOR_STATEMENTS if line not in statements]
+    missing = []
+    arm_line = f"arm = obs.{robot}"
+    if arm_line not in statements:
+        missing.append(arm_line)
+    missing += [line for line in TARGET_INTEGRATOR_STATEMENTS if line not in statements]
+    tail = TARGET_INTEGRATOR_GRIP_STATEMENTS if any(
+        line.startswith("grip = ") for line in statements) else TARGET_INTEGRATOR_RETURN_STATEMENTS
+    missing += [line for line in tail if line not in statements]
     forward_text = ast.unparse(forward).replace("1e-06", "1e-6")
     for fragment in ("self.targets is None", "self.last_time is None",
                      "self.targets.shape[0] != joints.shape[0]", "self.targets.device != joints.device",
@@ -855,7 +869,8 @@ def _check_fd_joint_velocity(policy_path: Path) -> None:
 
 def _check_features_tool(policy_path: Path, fmt: str, joint_features: bool = False,
                          target_state: bool = False, fd_velocity: bool = False,
-                         joint_only: bool = False, joint_only_abs: bool = False) -> None:
+                         joint_only: bool = False, joint_only_abs: bool = False,
+                         robot: str = "piper_x") -> None:
     functions, flat_call = _policy_functions(policy_path)
     args = [ast.unparse(argument) for argument in flat_call.args]
     if joint_only_abs:
@@ -905,7 +920,7 @@ def _check_features_tool(policy_path: Path, fmt: str, joint_features: bool = Fal
                                     "features() must not read executor")
             _check_ema_target_integrator(policy_path)
         else:
-            _check_target_integrator(policy_path)
+            _check_target_integrator(policy_path, robot)
         if fd_velocity:
             _check_fd_joint_velocity(policy_path)
     else:
@@ -1017,6 +1032,14 @@ def _detect_chain(experiment_dir: Path) -> str:
         raise SnapshotError(f"{experiment_dir}: cannot determine the kinematic chain "
                             f"(piper_x_chain / ur5e_chain found in {found})")
     return found[0]
+
+
+def _robot_entity(entities: list, experiment_dir: Path) -> str:
+    """The scene's single robot entity name (the policy's ``obs.<robot>``), else the chain's conventional name."""
+    robots = [entity["name"] for entity in entities if entity.get("kind") == "robot"]
+    if len(robots) == 1:
+        return str(robots[0])
+    return "ur5" if _detect_chain(experiment_dir) == "ur5" else "piper_x"
 
 
 def _derive_l3(roots: list[Path], chain_key: str, blade_tool, home) -> dict:
@@ -1232,6 +1255,8 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
         policy = _module_constants(policy_path, POLICY_CONSTANTS_EKF if ekf else POLICY_CONSTANTS)
     scene, entities = _parse_scene(experiment_dir / "scene.yaml")
 
+    robot_name = _robot_entity(entities, experiment_dir) if tool_format is not None else None
+
     home = paddle["HOME"]
     if not isinstance(home, (tuple, list)) or not home:
         raise SnapshotError(f"{experiment_dir / 'paddle.py'}: HOME must be a non-empty tuple of joint angles")
@@ -1385,21 +1410,22 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
                 float(executor_period), float(paddle["DECISION_DT"]), rel_tol=1e-9, abs_tol=1e-12):
             raise SnapshotError(f"{experiment_dir / 'scene.yaml'}: executor period {executor_period!r} != "
                                 f"paddle.py DECISION_DT {paddle['DECISION_DT']}")
+        joint_history_key = f"{robot_name}.joint_position"
         allowed_history = {"ball.estimated_on_blade"}
         if fd_velocity:
-            allowed_history.add("piper_x.joint_position")
+            allowed_history.add(joint_history_key)
         if not isinstance(scene_history, dict) or set(scene_history) != allowed_history:
             raise SnapshotError(f"{experiment_dir / 'scene.yaml'}: {label} policy history must be "
                                 f"{sorted(allowed_history)}, got {scene_history!r}")
         if fd_velocity:
-            declared_joint = scene_history.get("piper_x.joint_position")
+            declared_joint = scene_history.get(joint_history_key)
             if int(declared_joint) != int(policy["JOINT_HISTORY"]):
-                raise SnapshotError(f"{experiment_dir / 'scene.yaml'}: piper_x.joint_position history "
+                raise SnapshotError(f"{experiment_dir / 'scene.yaml'}: {joint_history_key} history "
                                     f"{declared_joint!r} != policy.py JOINT_HISTORY {policy['JOINT_HISTORY']!r}")
 
     if tool_format is not None:
         _check_features_tool(policy_path, tool_format, joint_features, target_state, fd_velocity, joint_only,
-                             joint_only_abs)
+                             joint_only_abs, robot_name)
         tool_space, l3, robot = _derive_tool_space(experiment_dir, run_dir, tool_format, home)
     else:
         obs_attrs = (_check_features_ekf if ekf else _check_features)(policy_path)

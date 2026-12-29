@@ -8,6 +8,7 @@ They need the training workspace (``RLINF_WORKSPACE``) and are skipped elsewhere
 
 from __future__ import annotations
 
+import dataclasses
 import importlib
 import json
 import math
@@ -40,6 +41,7 @@ TILT_Q_PROJECT = RLINF / "projects" / "my_scene_real_so101_tilt_c_jointact_q"
 TILT_TGT_PROJECT = RLINF / "projects" / "my_scene_real_so101_tilt_c_jointact_q_tgt"
 TILT_FD_PROJECT = RLINF / "projects" / "my_scene_real_so101_tilt_c_jointact_q_fd"
 TILT_NOBLADE_PROJECT = RLINF / "projects" / "my_scene_real_so101_tilt_c_jointact_q_fd_noblade"
+UR5_NOBLADE_PROJECT = RLINF / "projects" / "my_scene_ur5_tilt_c_jointact_level_qfd_d03_noblade"
 TILT_ABS_PROJECT = (RLINF / "projects" /
                     "my_scene_real_so101_tilt_c_jointact_q_fd_nb_white_edge_abs")
 FLOAT_PROJECT = RLINF / "projects" / "paddle_float_balance"
@@ -48,6 +50,7 @@ pytestmark = pytest.mark.skipif(
     not (TILT_PROJECT / "policy.py").is_file() or not (TILT_Q_PROJECT / "policy.py").is_file()
     or not (TILT_TGT_PROJECT / "policy.py").is_file() or not (TILT_FD_PROJECT / "policy.py").is_file()
     or not (TILT_NOBLADE_PROJECT / "policy.py").is_file()
+    or not (UR5_NOBLADE_PROJECT / "policy.py").is_file()
     or not (TILT_ABS_PROJECT / "policy.py").is_file()
     or not (FLOAT_PROJECT / "policy.py").is_file() or not (ESTIMATION / "ball_adapter.py").is_file(),
     reason="needs the rlinf training workspace")
@@ -842,6 +845,116 @@ def test_joint_only_tool_space_match_training(tmp_path):
     assert worst["features"] < 1e-5 and worst["raw"] < 1e-5 and worst["action"] < 1e-5 and worst["target"] < 1e-5
 
 
+def test_joint_only_tool_space_match_training_ur5(tmp_path):
+    """UR5e chain version of the joint_only layout: 6 joint targets (no gripper) and ur5 joint history."""
+    run, checkpoint, model = _make_run(tmp_path, UR5_NOBLADE_PROJECT, "ur5_noblade_parity", seed=41,
+                                       hidden=32, obs_dim=24, out_gain=0.01)
+    bundle = export_checkpoint(checkpoint, tmp_path / "bundle_ur5_noblade")
+    assert bundle.manifest["robot"] == "ur5"
+    assert bundle.manifest["observation"]["layout"] == "joint_only"
+    assert bundle.manifest["observation"]["joint_features"] is True
+    assert bundle.manifest["observation"]["target_source"] == "state"
+    assert bundle.manifest["observation"]["joint_velocity_source"] == "finite_difference"
+    assert bundle.manifest["observation"]["joint_history"] == 64
+    assert bundle.manifest["observation"]["joint_velocity_smoothing"] == 0.3
+    assert bundle.manifest["action"] == {"step_rad": 0.04, "ema": 0.5, "max_offset_rad": 0.35}
+    assert bundle.layers == [24, 32, 32, 6]
+    assert bundle.describe_obs() == (
+        "24 = ekf_on_blade[uw]/blade_radius (2) + ekf_velocity_blade[uw]/velocity_scale (2) + "
+        "joint_target_offset/joint_scale (6) + leaky_integral (2) + joint_offset/joint_scale (6) + "
+        "qd*joint_velocity_scale (6)")
+    policy, observation, _, estimators, history = _tilt_training(UR5_NOBLADE_PROJECT.name)
+    from shared.tool_control import ur5e_chain
+    from shared.tool_control.robots import UR5E_JOINT_LIMITS
+
+    ur5_kin = importlib.import_module(f"projects.{UR5_NOBLADE_PROJECT.name}.kinematics")
+    chain = ur5e_chain(ur5_kin.BLADE_TOOL, dtype=torch.float64)
+    home = np.asarray(bundle.home_rad, float)
+    lower = np.asarray([a for a, _ in UR5E_JOINT_LIMITS], float)
+    upper = np.asarray([b for _, b in UR5E_JOINT_LIMITS], float)
+    controller = ToolSpaceEkfController(bundle, lower, upper, np.zeros(6),
+                                        T_control_blade=_pose_matrix(ur5_kin.BLADE_TOOL),
+                                        qd_source="finite_difference")
+    controller.reset()
+    limits = torch.tensor([[[a, b] for a, b in UR5E_JOINT_LIMITS]], dtype=torch.float32)
+    runtime = _estimator_runtime(estimators, UR5_NOBLADE_PROJECT / "scene.yaml", history)
+    est_window = history.HistoryWindow(torch.zeros(1, 3), policy.ESTIMATE_HISTORY)
+    joint_window = history.HistoryWindow(torch.zeros(1, 6), policy.JOINT_HISTORY)
+    integrator = policy.TargetIntegrator()
+    executor_output = torch.zeros(1, 6)
+    output = torch.zeros(1, 6)
+    ema = bundle.action["ema"]
+    rng = np.random.default_rng(29)
+    worst = {"features": 0.0, "raw": 0.0, "action": 0.0, "target": 0.0}
+    blocks = [(0, 2), (2, 4), (4, 10), (10, 12), (12, 18), (18, 24)]
+    block_worst = np.zeros(len(blocks))
+    reset_tick = 330
+    for k in range(360):
+        if k == reset_tick:
+            controller.reset()
+            runtime.models["ball"].reset(None, time=0.0)
+            est_window.reset()
+            joint_window.reset()
+            output = torch.zeros_like(output)
+            executor_output = torch.zeros_like(executor_output)
+            episode_t = 0.0
+            q = home + 0.05 * np.sin(0.3 * np.arange(6))
+        else:
+            episode_t = (k if k < reset_tick else k - reset_tick) * DT
+            q = home + 0.06 * np.sin(0.8 * episode_t + np.arange(6))
+        joint_window.push(torch.tensor(q[None], dtype=torch.float32))
+        ball = np.array([0.03 * math.sin(1.1 * episode_t), -0.02 * math.cos(0.8 * episode_t), 0.02])
+        ball[:2] += rng.normal(0.0, 0.002, 2)
+        if k == 40:
+            ball[0] += 0.04
+        state = {"q": q.tolist(), "t": 100.0 + episode_t, "T_world_control": np.eye(4).tolist()}
+        record = controller.step(state, 100.0 + episode_t, {"status": "seen", "on_blade_m": ball.tolist()},
+                                 now=100.0 + episode_t, image_age_s=0.0)
+        assert record["would_command"] is not None, record.get("blocked")
+        position, rotation = chain.pose(torch.tensor([q], dtype=torch.float64))
+        blade = np.eye(4)
+        blade[:3, :3], blade[:3, 3] = rotation[0].numpy(), position[0].numpy()
+        orientation = quaternion_wxyz(blade[:3, :3])
+        measured = blade[:3, :3] @ ball + blade[:3, 3]
+        runtime.update("ball", None, torch.tensor(blade[None, :3, 3], dtype=torch.float32),
+                       torch.tensor(orientation[None], dtype=torch.float32),
+                       measured_position=torch.tensor(measured[None], dtype=torch.float32))
+        est_window.push(runtime.read("ball", "estimated_on_blade"))
+        obs = observation.PolicyObs({
+            "ball.estimated_on_blade": est_window.buffer,
+            "ball.estimated_velocity_blade": runtime.read("ball", "estimated_velocity_blade"),
+            "ur5.joint_position": joint_window.buffer,
+            "ur5.joint_velocity": torch.tensor(controller.qd[None], dtype=torch.float32),
+            "executor.output": executor_output,
+            "simulation.time": torch.tensor([[episode_t]], dtype=torch.float32),
+        })
+        with torch.no_grad():
+            features = policy.features(obs)
+            raw = model.net(features)
+            output = ema * raw + (1.0 - ema) * output
+            executor_obs = observation.ExecutorObs({
+                "ur5.joint_position": torch.tensor(q[None], dtype=torch.float32),
+                "ur5.joint_limits": limits,
+                "policy.output": output,
+                "simulation.time": torch.tensor([[episode_t]], dtype=torch.float32),
+            })
+            executor_output = integrator(executor_obs)
+            target = policy.decode_action(executor_output, executor_obs)["ur5"]
+        assert features.shape[1] == 24
+        diff = np.abs(np.asarray(record["features"]) - features[0].numpy())
+        worst["features"] = max(worst["features"], float(diff.max()))
+        for index, (a, b) in enumerate(blocks):
+            block_worst[index] = max(block_worst[index], float(diff[a:b].max()))
+        runner_raw = bundle.forward(np.asarray(record["features"], np.float32))
+        worst["raw"] = max(worst["raw"], float(np.abs(runner_raw - raw[0].numpy()).max()))
+        worst["action"] = max(worst["action"],
+                              float(np.abs(np.asarray(record["action"]) - output[0].numpy()).max()))
+        worst["target"] = max(worst["target"],
+                              float(np.abs(np.asarray(record["would_command"]) - target[0, :6].numpy()).max()))
+    print("ur5 noblade parity:", worst, "blocks", block_worst)
+    assert worst["features"] < 1e-5 and worst["raw"] < 1e-5 and worst["action"] < 1e-5 and worst["target"] < 1e-5
+
+
 def test_joint_only_absolute_ema_tool_space_match_training(tmp_path):
     run, checkpoint, model = _make_run(tmp_path, TILT_ABS_PROJECT, "abs_parity", seed=43, hidden=32,
                                        obs_dim=18, out_gain=0.01)
@@ -1146,3 +1259,105 @@ def test_runner_dry_run_tool_space_bundle_logs(tmp_path):
     metadata = summary["metadata"]
     assert metadata["bundle_sha256"] and metadata["calibration_sha256"] and metadata["deploy_sha256"]
     assert metadata["home_rad"] == summary["home_rad"] and metadata["station"]["status"]["execute"] is True
+
+
+def _render_external_frame(K, T_world_optical, T_world_blade, ball_blade, radius=0.02, shape=(480, 640)):
+    rgb = np.zeros((*shape, 3), np.uint8)
+    depth = np.full(shape, 1.5, np.float32)
+    colour = cv2.cvtColor(np.uint8([[[20, 220, 235]]]), cv2.COLOR_HSV2RGB)[0, 0].tolist()
+    world = (T_world_blade @ np.r_[ball_blade, 1.0])[:3]
+    centre = (np.linalg.inv(T_world_optical) @ np.r_[world, 1.0])[:3]
+    X, Y = np.meshgrid(np.arange(shape[1], dtype=float), np.arange(shape[0], dtype=float))
+    rays = np.stack([(X - K[0, 2]) / K[0, 0], (Y - K[1, 2]) / K[1, 1], np.ones_like(X)], axis=-1)
+    a = (rays * rays).sum(-1)
+    b = rays @ centre
+    c = float(centre @ centre - radius * radius)
+    disc = b * b - a * c
+    hit = disc > 0
+    t = np.where(hit, (b - np.sqrt(np.maximum(disc, 0.0))) / a, 0.0)
+    front = hit & (t > 0.05)
+    depth[front] = t[front]
+    rgb[front] = colour
+    return rgb, depth
+
+
+class FakeExternalToolStation:
+    """Read-only fixed-camera station for the UR5 external deploy config; refuses motion."""
+
+    def __init__(self, K, T_reported, T_effective, T_world_control, T_tcp_blade, ball, q):
+        self.K, self.T_reported, self.T_effective = K, T_reported, T_effective
+        self.T_world_control, self.T_tcp_blade, self.ball = T_world_control, T_tcp_blade, ball
+        self.q = np.asarray(q, float)
+        self.started = time.monotonic()
+        self.calls = []
+
+    def call(self, method, *args, **kwargs):
+        self.calls.append(method)
+        if method == "station.status":
+            return {"execute": True, "blocked": None}
+        if method == "station.joint_limits":
+            return {"lower": [-6.28] * 6, "upper": [6.28] * 6, "margin_rad": 0.05}
+        if method == "station.capture":
+            T_world_blade = self.T_world_control @ self.T_tcp_blade
+            rgb, depth = _render_external_frame(self.K, self.T_effective, T_world_blade, self.ball)
+            return {"external_camera": {"rgb": rgb, "depth_m": depth, "t": time.monotonic() - 0.02,
+                                        "K": self.K, "T_world_optical": self.T_reported}}
+        raise AssertionError(f"unexpected call {method}")
+
+    def read(self):
+        return {"q": self.q.tolist(), "t": time.monotonic() - self.started, "gripper_width": 0.03,
+                "protective_stop": False, "fault": False, "T_world_control": self.T_world_control.tolist()}
+
+    def control_pose(self, q):
+        return self.T_world_control.copy()
+
+    def servo_start(self, *args, **kwargs):
+        raise AssertionError("dry run must not start the servo")
+
+    def servo_target(self, *args, **kwargs):
+        raise AssertionError("dry run must not send servo targets")
+
+    def servo_stop(self):
+        raise AssertionError("dry run must not stop a servo")
+
+
+def test_ur5_joint_only_bundle_runs_with_ur5_deploy_configs(tmp_path):
+    from robot_toolkit.policy.runner import DeployConfig, load_geometry, run
+
+    run_dir, checkpoint, _ = _make_run(tmp_path, UR5_NOBLADE_PROJECT, "ur5_deploy_runner", seed=7, hidden=16,
+                                       obs_dim=24)
+    bundle = PolicyBundle.load(export_checkpoint(checkpoint, tmp_path / "bundle_ur5_runner").path)
+    assert bundle.manifest["robot"] == "ur5" and bundle.manifest["observation"]["layout"] == "joint_only"
+    configs = Path(__file__).resolve().parents[1] / "configs" / "policy"
+    ball = np.array([0.01, -0.01, 0.02])
+
+    wrist = dataclasses.replace(DeployConfig.load(configs / "ur5e_pingpong.json"),
+                                output_root=tmp_path / "runs")
+    geometry = load_geometry(wrist, 6)
+    station = FakeToolStation(geometry.K, geometry.T_camera_blade, ball,
+                              bundle.home_rad + geometry.home_shift)
+    summary = run(bundle, wrist, live=False, seconds=0.25, station=station, wait_ball_s=0.5, sleep=time.sleep)
+    assert summary["camera_kind"] == "wrist" and summary["stop_reason"] == "time_limit"
+    assert summary["first_detection"]["status"] == "seen" and summary["ball_seen_ticks"] >= 1
+    records = [json.loads(line) for line in (Path(summary["directory"]) / "run.jsonl").read_text().splitlines()]
+    acted = [record for record in records if record["would_command"] is not None]
+    assert acted and all(len(record["features"]) == 24 and len(record["would_command"]) == 6 for record in acted)
+
+    external = dataclasses.replace(DeployConfig.load(configs / "ur5e_pingpong_ext.json"),
+                                   output_root=tmp_path / "runs_ext")
+    geometry = load_geometry(external, 6)
+    T_reported = geometry.T_camera_blade
+    T_effective = geometry.adjust @ T_reported if geometry.adjust is not None else T_reported
+    T_tcp_blade = np.asarray(external.T_tcp_blade, float)
+    cam_z = T_effective[:3, 2]
+    T_world_blade = np.eye(4)
+    T_world_blade[:3, 3] = T_effective[:3, 3] + cam_z * (0.45 / max(1e-6, -cam_z[2]))
+    T_world_control = T_world_blade @ np.linalg.inv(T_tcp_blade)
+    station = FakeExternalToolStation(geometry.K, T_reported, T_effective, T_world_control, T_tcp_blade,
+                                      ball, bundle.home_rad)
+    summary = run(bundle, external, live=False, seconds=0.25, station=station, wait_ball_s=0.5, sleep=time.sleep)
+    assert summary["camera_kind"] == "external" and summary["stop_reason"] == "time_limit"
+    assert summary["first_detection"]["status"] == "seen" and summary["ball_seen_ticks"] >= 1
+    records = [json.loads(line) for line in (Path(summary["directory"]) / "run.jsonl").read_text().splitlines()]
+    acted = [record for record in records if record["would_command"] is not None]
+    assert acted and all(len(record["features"]) == 24 and len(record["would_command"]) == 6 for record in acted)
