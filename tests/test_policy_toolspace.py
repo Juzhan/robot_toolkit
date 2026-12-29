@@ -36,19 +36,21 @@ RLINF = Path(os.environ.get("RLINF_WORKSPACE", "/home/jz/ws/rlinf-workspace"))
 ESTIMATION = RLINF / "shared" / "estimation"
 TILT_PROJECT = RLINF / "projects" / "my_scene_real_so101_tilt_c_jointact"
 TILT_Q_PROJECT = RLINF / "projects" / "my_scene_real_so101_tilt_c_jointact_q"
+TILT_TGT_PROJECT = RLINF / "projects" / "my_scene_real_so101_tilt_c_jointact_q_tgt"
 FLOAT_PROJECT = RLINF / "projects" / "paddle_float_balance"
 TILT_SCENE = RLINF / "projects" / "my_scene_real_so101_tilt_c"
 pytestmark = pytest.mark.skipif(
     not (TILT_PROJECT / "policy.py").is_file() or not (TILT_Q_PROJECT / "policy.py").is_file()
-    or not (FLOAT_PROJECT / "policy.py").is_file() or not (ESTIMATION / "ball_adapter.py").is_file(),
-    reason="needs the rlinf training workspace")
+    or not (TILT_TGT_PROJECT / "policy.py").is_file() or not (FLOAT_PROJECT / "policy.py").is_file()
+    or not (ESTIMATION / "ball_adapter.py").is_file(), reason="needs the rlinf training workspace")
 
 DT = 1.0 / 30.0
 PROJECT_FILES = ("__init__.py", "paddle.py", "policy.py", "observation.py", "kinematics.py", "scene.yaml",
                  "task.py", "train.yaml")
 
 
-def _make_run(tmp_path, project: Path, name: str, seed: int = 0, hidden: int = 32, obs_dim: int = 24):
+def _make_run(tmp_path, project: Path, name: str, seed: int = 0, hidden: int = 32, obs_dim: int = 24,
+              out_gain: float = 0.2):
     """A synthetic RLinf run directory with a small randomly initialised actor of the project architecture."""
     if str(RLINF) not in sys.path:
         sys.path.insert(0, str(RLINF))
@@ -71,7 +73,7 @@ def _make_run(tmp_path, project: Path, name: str, seed: int = 0, hidden: int = 3
     with torch.no_grad():
         model.net(torch.zeros(1, obs_dim))
         model.value_head(torch.zeros(1, obs_dim + 10))
-        torch.nn.init.orthogonal_(model.net[-1].weight, 0.2)
+        torch.nn.init.orthogonal_(model.net[-1].weight, out_gain)
         model.net[-1].bias.uniform_(-0.05, 0.05)
     weights = run / project.name / "checkpoints" / "global_step_50" / "actor" / "model_state_dict"
     weights.mkdir(parents=True)
@@ -178,13 +180,14 @@ def test_kinematics_and_l3_new_options_match_torch_tool_control():
 def test_export_tool_space_bundles_and_refuse_mismatch(tmp_path):
     for project, name, expected_format, expect_l3 in ((TILT_PROJECT, "tilt", "tool_space_ekf_v1", False),
                                                        (TILT_Q_PROJECT, "tilt_q", "tool_space_ekf_v1", False),
+                                                       (TILT_TGT_PROJECT, "tilt_tgt", "tool_space_ekf_v1", False),
                                                        (FLOAT_PROJECT, "float", "tool_space_ekf_tooldelta_v1", True)):
-        obs_dim = 36 if name == "tilt_q" else 24
+        obs_dim = 36 if name in ("tilt_q", "tilt_tgt") else 24
         run, checkpoint, _ = _make_run(tmp_path, project, name, seed=1, hidden=16, obs_dim=obs_dim)
         spec, _, _ = derive_spec(checkpoint)
         assert spec["format"] == expected_format
         assert spec["observation"]["estimate_history"] == 300
-        assert spec["observation"]["action_history"] == 300
+        assert spec["observation"]["action_history"] == (0 if name == "tilt_tgt" else 300)
         assert spec["tool_space"]["chain"]["links"] and len(spec["tool_space"]["joint_limits"]) == 6
         if expect_l3:
             assert spec["l3"]["max_joint_step"] == 0.18 and spec["l3"]["iterations"] == 16
@@ -196,12 +199,18 @@ def test_export_tool_space_bundles_and_refuse_mismatch(tmp_path):
             assert spec["action"]["step"][:3] == [0.012, 0.012, 0.020]
         else:
             assert spec["action"]["step_rad"] == 0.04 and spec["action"]["max_offset_rad"] == 0.35
-        if name == "tilt_q":
+        if name in ("tilt_q", "tilt_tgt"):
             assert spec["observation"]["joint_features"] is True
             assert spec["observation"]["joint_scale"] == 0.2
             assert spec["observation"]["joint_velocity_scale"] == 0.1
         else:
             assert "joint_features" not in spec["observation"]
+        if name == "tilt_tgt":
+            assert spec["observation"]["target_source"] == "state"
+            assert spec["observation"]["action_history"] == 0
+        else:
+            assert "target_source" not in spec["observation"]
+            assert spec["observation"]["action_history"] == 300
         out = tmp_path / f"bundle_{name}"
         bundle = export_checkpoint(checkpoint, out)
         assert bundle.format == expected_format and bundle.layers == [obs_dim, 16, 16, 6]
@@ -218,6 +227,12 @@ def test_export_tool_space_bundles_and_refuse_mismatch(tmp_path):
         with pytest.raises(SnapshotError):
             derive_spec(checkpoint)
         policy_path.write_text(original)
+        if name == "tilt_tgt":
+            policy_path.write_text(original.replace("target = base + ACTION_STEP * action",
+                                                    "target = base + 2 * ACTION_STEP * action", 1))
+            with pytest.raises(SnapshotError):
+                derive_spec(checkpoint)
+            policy_path.write_text(original)
 
 
 def _tilt_training(project_name="my_scene_real_so101_tilt_c_jointact"):
@@ -397,6 +412,91 @@ def test_joint_tool_space_with_joint_features_match_training(tmp_path):
         worst["target"] = max(worst["target"],
                               float(np.abs(np.asarray(record["would_command"]) - target[0, :6].numpy()).max()))
     print("tcjq parity:", worst, "blocks", block_worst)
+    assert worst["features"] < 1e-5 and worst["raw"] < 1e-5 and worst["action"] < 1e-5 and worst["target"] < 1e-5
+
+
+def test_joint_tool_space_target_state_match_training(tmp_path):
+    run, checkpoint, model = _make_run(tmp_path, TILT_TGT_PROJECT, "tcjqtgt_parity", seed=13,
+                                       hidden=32, obs_dim=36, out_gain=0.02)
+    bundle = export_checkpoint(checkpoint, tmp_path / "bundle_tcjqtgt")
+    assert bundle.manifest["observation"]["target_source"] == "state"
+    assert bundle.manifest["observation"]["action_history"] == 0
+    policy, observation, _, estimators, history = _tilt_training(TILT_TGT_PROJECT.name)
+    from shared.tool_control import piper_x_chain
+    from shared.tool_control.robots import PIPER_X_JOINT_LIMITS
+
+    tilt_kin = importlib.import_module("projects.my_scene_real_so101_tilt_c_jointact_q_tgt.kinematics")
+    chain = piper_x_chain(tilt_kin.BLADE_TOOL, dtype=torch.float64)
+    home = np.asarray(bundle.home_rad, float)
+    lower = np.asarray([a for a, _ in PIPER_X_JOINT_LIMITS], float)
+    upper = np.asarray([b for _, b in PIPER_X_JOINT_LIMITS], float)
+    controller = ToolSpaceEkfController(bundle, lower, upper, np.zeros(6),
+                                        T_control_blade=_pose_matrix(tilt_kin.BLADE_TOOL),
+                                        qd_source="finite_difference")
+    controller.reset()
+    limits = torch.tensor([[[a, b] for a, b in PIPER_X_JOINT_LIMITS]], dtype=torch.float32)
+    runtime = _estimator_runtime(estimators, TILT_TGT_PROJECT / "scene.yaml", history)
+    est_window = history.HistoryWindow(torch.zeros(1, 3), policy.ESTIMATE_HISTORY)
+    integrator = policy.TargetIntegrator()
+    executor_output = torch.zeros(1, 8)
+    output = torch.zeros(1, 6)
+    ema = bundle.action["ema"]
+    rng = np.random.default_rng(17)
+    worst = {"features": 0.0, "raw": 0.0, "action": 0.0, "target": 0.0}
+    blocks = [(0, 2), (2, 4), (4, 10), (10, 16), (16, 22), (22, 24), (24, 30), (30, 36)]
+    block_worst = np.zeros(len(blocks))
+    for k in range(360):
+        episode_t = k * DT
+        q = home + 0.06 * np.sin(0.8 * episode_t + np.arange(6))
+        ball = np.array([0.03 * math.sin(1.1 * episode_t), -0.02 * math.cos(0.8 * episode_t), 0.02])
+        ball[:2] += rng.normal(0.0, 0.002, 2)
+        if k == 40:
+            ball[0] += 0.04
+        state = {"q": q.tolist(), "t": 100.0 + episode_t, "T_world_control": np.eye(4).tolist()}
+        record = controller.step(state, 100.0 + episode_t, {"status": "seen", "on_blade_m": ball.tolist()},
+                                 now=100.0 + episode_t, image_age_s=0.0)
+        assert record["would_command"] is not None, record.get("blocked")
+        position, rotation = chain.pose(torch.tensor([q], dtype=torch.float64))
+        blade = np.eye(4)
+        blade[:3, :3], blade[:3, 3] = rotation[0].numpy(), position[0].numpy()
+        orientation = quaternion_wxyz(blade[:3, :3])
+        measured = blade[:3, :3] @ ball + blade[:3, 3]
+        runtime.update("ball", None, torch.tensor(blade[None, :3, 3], dtype=torch.float32),
+                       torch.tensor(orientation[None], dtype=torch.float32),
+                       measured_position=torch.tensor(measured[None], dtype=torch.float32))
+        est_window.push(runtime.read("ball", "estimated_on_blade"))
+        obs = observation.PolicyObs({
+            "ball.estimated_on_blade": est_window.buffer,
+            "ball.estimated_velocity_blade": runtime.read("ball", "estimated_velocity_blade"),
+            "piper_x.joint_position": torch.tensor(q[None], dtype=torch.float32),
+            "piper_x.joint_velocity": torch.tensor(controller.qd[None], dtype=torch.float32),
+            "executor.output": executor_output,
+            "simulation.time": torch.tensor([[episode_t]], dtype=torch.float32),
+        })
+        with torch.no_grad():
+            features = policy.features(obs)
+            raw = model.net(features)
+            output = ema * raw + (1.0 - ema) * output
+            executor_obs = observation.ExecutorObs({
+                "piper_x.joint_position": torch.tensor(q[None], dtype=torch.float32),
+                "piper_x.joint_limits": limits,
+                "policy.output": output,
+                "simulation.time": torch.tensor([[episode_t]], dtype=torch.float32),
+            })
+            executor_output = integrator(executor_obs)
+            target = policy.decode_action(executor_output, executor_obs)["piper_x"]
+        assert features.shape[1] == 36
+        diff = np.abs(np.asarray(record["features"]) - features[0].numpy())
+        worst["features"] = max(worst["features"], float(diff.max()))
+        for index, (a, b) in enumerate(blocks):
+            block_worst[index] = max(block_worst[index], float(diff[a:b].max()))
+        runner_raw = bundle.forward(np.asarray(record["features"], np.float32))
+        worst["raw"] = max(worst["raw"], float(np.abs(runner_raw - raw[0].numpy()).max()))
+        worst["action"] = max(worst["action"],
+                              float(np.abs(np.asarray(record["action"]) - output[0].numpy()).max()))
+        worst["target"] = max(worst["target"],
+                              float(np.abs(np.asarray(record["would_command"]) - target[0, :6].numpy()).max()))
+    print("tcjqtgt parity:", worst, "blocks", block_worst)
     assert worst["features"] < 1e-5 and worst["raw"] < 1e-5 and worst["action"] < 1e-5 and worst["target"] < 1e-5
 
 

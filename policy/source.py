@@ -34,6 +34,8 @@ TOOL_SCALE_CONSTANTS = ("ACTION_DIM", "ESTIMATE_HISTORY", "ACTION_HISTORY", "INT
                         "POSITION_SCALE", "ROTATION_SCALE", "LINEAR_VELOCITY_SCALE", "ANGULAR_VELOCITY_SCALE")
 POLICY_CONSTANTS_TOOL_JOINT = ("ACTION_STEP", "MAX_OFFSET") + TOOL_SCALE_CONSTANTS
 TOOL_JOINT_STATE_CONSTANTS = ("JOINT_POSITION_SCALE", "JOINT_VELOCITY_SCALE")
+POLICY_CONSTANTS_TOOL_TARGET_STATE = tuple(key for key in POLICY_CONSTANTS_TOOL_JOINT
+                                           if key != "ACTION_HISTORY") + TOOL_JOINT_STATE_CONSTANTS
 POLICY_CONSTANTS_TOOL_DELTA = ("STEP", "BOUNDS") + TOOL_SCALE_CONSTANTS
 TOOL_FEATURES = ["ball_position", "ball_velocity", "pose", "twist_scaled", "target", "integral"]
 TOOL_FEATURES_JOINT_STATE = TOOL_FEATURES + ["joint_offset", "joint_velocity"]
@@ -62,6 +64,37 @@ TOOL_FEATURE_ASSIGNMENTS_JOINT_STATE = {
     "joint_offset": "(joints - joints.new_tensor(HOME)) / JOINT_POSITION_SCALE",
     "joint_velocity": "arm.joint_velocity[:, :6] * JOINT_VELOCITY_SCALE",
 }
+TOOL_FEATURE_ASSIGNMENTS_TARGET_STATE = {
+    "joints": "arm.joint_position[:, :6]",
+    "velocity": "arm.joint_velocity[:, :6]",
+    "tool": "kinematics.controller(joints.dtype, joints.device)",
+    "pose_offset": "tool.measured_offset(joints)",
+    "twist": "tool.measured_twist(joints, velocity)",
+    "reset": "obs.simulation.time[:, 0] <= DECISION_DT / 2",
+    "target_arm": "torch.where(reset[:, None], joints, obs.executor.output[:, :6])",
+    "target_offset": "tool.measured_offset(target_arm)",
+    "joint_offset": "(joints - joints.new_tensor(HOME)) / JOINT_POSITION_SCALE",
+    "joint_velocity": "velocity * JOINT_VELOCITY_SCALE",
+}
+TARGET_INTEGRATOR_STATEMENTS = (
+    "arm = obs.piper_x",
+    "joints = arm.joint_position",
+    "limits = arm.joint_limits[:, :6]",
+    "time = obs.simulation.time[:, 0]",
+    "action = obs.policy.output.clamp(-1.0, 1.0)",
+    "self.targets = torch.zeros(joints.shape[0], 6, device=joints.device, dtype=joints.dtype)",
+    "self.last_time = torch.full_like(time, float('inf'))",
+    "fresh = time <= self.last_time + 1e-6",
+    "self.last_time = time.clone()",
+    "home = joints.new_tensor(HOME)",
+    "base = torch.where(fresh[:, None], joints[:, :6], self.targets)",
+    "target = base + ACTION_STEP * action",
+    "target = torch.minimum(torch.maximum(target, home - MAX_OFFSET), home + MAX_OFFSET)",
+    "target = torch.minimum(torch.maximum(target, limits[..., 0]), limits[..., 1])",
+    "self.targets = target",
+    "grip = joints.new_tensor(GRIP).expand(joints.shape[0], -1)",
+    "return torch.cat([target, grip], -1)",
+)
 TOOL_FEATURE_ASSIGNMENTS_DELTA = {
     "pose_offset": "kinematics.measured_offset(carrier.position, carrier.orientation)",
     "twist": "kinematics.measured_twist(carrier.position, carrier.orientation, carrier.linear_velocity, "
@@ -586,6 +619,19 @@ def reads_joint_features(policy_path: Path) -> bool:
     return [ast.unparse(argument) for argument in flat_call.args] == TOOL_FEATURES_JOINT_STATE
 
 
+def reads_target_state(policy_path: Path) -> bool:
+    """True when the 36-feature tool-space snapshot reads its target from the stateful executor layer."""
+    if not reads_joint_features(policy_path):
+        return False
+    try:
+        functions, _ = _policy_functions(policy_path)
+    except SnapshotError:
+        return False
+    features = functions.get("features")
+    value = None if features is None else _assignment(features, "target_arm")
+    return value is not None and ast.unparse(value) == TOOL_FEATURE_ASSIGNMENTS_TARGET_STATE["target_arm"]
+
+
 def reads_tool_space(policy_path: Path) -> str | None:
     """Detect a 24/36-feature tool-space policy snapshot; returns its format or None."""
     if not policy_path.is_file():
@@ -609,7 +655,40 @@ def reads_tool_space(policy_path: Path) -> str | None:
                         "nor tool-delta (STEP/BOUNDS) action constants were found")
 
 
-def _check_features_tool(policy_path: Path, fmt: str, joint_features: bool = False) -> None:
+def _check_target_integrator(policy_path: Path) -> None:
+    """Verify the stateful executor layer TargetIntegrator's reset, step and MAX_OFFSET semantics."""
+    try:
+        tree = ast.parse(policy_path.read_text(encoding="utf-8"), filename=str(policy_path))
+    except SyntaxError as error:
+        raise SnapshotError(f"{policy_path}: cannot parse: {error}") from error
+    classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
+    integrator = classes.get("TargetIntegrator")
+    if integrator is None:
+        raise SnapshotError(f"{policy_path}: no TargetIntegrator class")
+    methods = {node.name: node for node in integrator.body if isinstance(node, ast.FunctionDef)}
+    forward = methods.get("forward")
+    init = methods.get("__init__")
+    if forward is None or init is None:
+        raise SnapshotError(f"{policy_path}: TargetIntegrator must define __init__ and forward")
+    init_statements = {ast.unparse(node) for node in init.body}
+    for line in ("self.targets = None", "self.last_time = None"):
+        if line not in init_statements:
+            raise SnapshotError(f"{policy_path}: TargetIntegrator.__init__ missing {line!r}")
+    statements = {ast.unparse(node).replace("1e-06", "1e-6") for node in ast.walk(forward)}
+    missing = [line for line in TARGET_INTEGRATOR_STATEMENTS if line not in statements]
+    forward_text = ast.unparse(forward).replace("1e-06", "1e-6")
+    for fragment in ("self.targets is None", "self.last_time is None",
+                     "self.targets.shape[0] != joints.shape[0]", "self.targets.device != joints.device",
+                     "self.targets.dtype != joints.dtype"):
+        if fragment not in forward_text:
+            missing.append(fragment)
+    if missing:
+        raise SnapshotError(f"{policy_path}: TargetIntegrator differs from the implemented reset/step/max-offset "
+                            f"semantics: missing {missing}")
+
+
+def _check_features_tool(policy_path: Path, fmt: str, joint_features: bool = False,
+                         target_state: bool = False) -> None:
     functions, flat_call = _policy_functions(policy_path)
     args = [ast.unparse(argument) for argument in flat_call.args]
     expected_args = TOOL_FEATURES_JOINT_STATE if joint_features else TOOL_FEATURES
@@ -618,6 +697,8 @@ def _check_features_tool(policy_path: Path, fmt: str, joint_features: bool = Fal
     expected = dict(TOOL_FEATURE_ASSIGNMENTS_COMMON)
     if fmt == FORMAT_TOOL_DELTA:
         expected.update(TOOL_FEATURE_ASSIGNMENTS_DELTA)
+    elif target_state:
+        expected.update(TOOL_FEATURE_ASSIGNMENTS_TARGET_STATE)
     else:
         expected.update(TOOL_FEATURE_ASSIGNMENTS_JOINT)
         if joint_features:
@@ -628,35 +709,46 @@ def _check_features_tool(policy_path: Path, fmt: str, joint_features: bool = Fal
         actual = None if value is None else ast.unparse(value)
         if actual != expression:
             raise SnapshotError(f"{policy_path}: features() {name} = {actual!r}, expected {expression!r}")
-    if fmt == FORMAT_TOOL_JOINT:
-        if not any(isinstance(node, ast.Attribute) and node.attr == "joint_limits" for node in ast.walk(features)):
-            raise SnapshotError(f"{policy_path}: features() does not read the arm joint_limits")
     decode = functions.get("decode_action")
     if decode is None:
         raise SnapshotError(f"{policy_path}: no decode_action() function")
-    decode_statements = {ast.unparse(node) for node in decode.body}
-    required = TOOL_DELTA_DECODE_STATEMENTS if fmt == FORMAT_TOOL_DELTA else TOOL_JOINT_DECODE_STATEMENTS
-    missing = [line for line in required if line not in decode_statements]
-    if fmt == FORMAT_TOOL_JOINT:
-        if not any("joint_limits" in node for node in decode_statements):
-            missing.append("joint_limits clamp")
-    if missing:
-        raise SnapshotError(f"{policy_path}: decode_action() differs from the implemented decode: missing {missing}")
-    if fmt == FORMAT_TOOL_JOINT:
-        integrated = functions.get("integrated_joint_target")
-        required_statements = TOOL_INTEGRATED_JOINT_STATEMENTS
+    if target_state:
+        decode_statements = [ast.unparse(node) for node in decode.body
+                             if not (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)
+                                     and isinstance(node.value.value, str))]
+        if decode_statements != ["return {kinematics.ROBOT: action}"]:
+            raise SnapshotError(f"{policy_path}: target-state decode_action must forward the executor output "
+                                f"unchanged, got {decode_statements}")
+        _check_target_integrator(policy_path)
     else:
-        integrated = functions.get("integrated_target")
-        required_statements = TOOL_INTEGRATED_DELTA_STATEMENTS
-    if integrated is None:
-        raise SnapshotError(f"{policy_path}: missing the action-history integrator function")
-    integrated_text = ast.unparse(integrated)
-    missing = [line for line in required_statements if line not in integrated_text]
-    if fmt == FORMAT_TOOL_JOINT and "actions.clamp(-1.0, 1.0) * ACTION_STEP" not in integrated_text:
-        missing.append("step scaling")
-    if missing:
-        raise SnapshotError(f"{policy_path}: action-history integrator differs from the implemented one: "
-                            f"missing {missing}")
+        if fmt == FORMAT_TOOL_JOINT:
+            if not any(isinstance(node, ast.Attribute) and node.attr == "joint_limits"
+                       for node in ast.walk(features)):
+                raise SnapshotError(f"{policy_path}: features() does not read the arm joint_limits")
+        decode_statements = {ast.unparse(node) for node in decode.body}
+        required = TOOL_DELTA_DECODE_STATEMENTS if fmt == FORMAT_TOOL_DELTA else TOOL_JOINT_DECODE_STATEMENTS
+        missing = [line for line in required if line not in decode_statements]
+        if fmt == FORMAT_TOOL_JOINT:
+            if not any("joint_limits" in node for node in decode_statements):
+                missing.append("joint_limits clamp")
+        if missing:
+            raise SnapshotError(f"{policy_path}: decode_action() differs from the implemented decode: "
+                                f"missing {missing}")
+        if fmt == FORMAT_TOOL_JOINT:
+            integrated = functions.get("integrated_joint_target")
+            required_statements = TOOL_INTEGRATED_JOINT_STATEMENTS
+        else:
+            integrated = functions.get("integrated_target")
+            required_statements = TOOL_INTEGRATED_DELTA_STATEMENTS
+        if integrated is None:
+            raise SnapshotError(f"{policy_path}: missing the action-history integrator function")
+        integrated_text = ast.unparse(integrated)
+        missing = [line for line in required_statements if line not in integrated_text]
+        if fmt == FORMAT_TOOL_JOINT and "actions.clamp(-1.0, 1.0) * ACTION_STEP" not in integrated_text:
+            missing.append("step scaling")
+        if missing:
+            raise SnapshotError(f"{policy_path}: action-history integrator differs from the implemented one: "
+                                f"missing {missing}")
     integral = functions.get("leaky_integral")
     if integral is None:
         raise SnapshotError(f"{policy_path}: no leaky_integral() function")
@@ -918,11 +1010,19 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
     policy_path = experiment_dir / "policy.py"
     tool_format = reads_tool_space(policy_path)
     joint_features = tool_format == FORMAT_TOOL_JOINT and reads_joint_features(policy_path)
+    target_state = tool_format == FORMAT_TOOL_JOINT and reads_target_state(policy_path)
+    if target_state and not joint_features:
+        raise SnapshotError(f"{policy_path}: target-state tool-space layout must include joint features")
     ekf = reads_estimator(policy_path)
     if tool_format is not None:
-        constants = POLICY_CONSTANTS_TOOL_DELTA if tool_format == FORMAT_TOOL_DELTA else POLICY_CONSTANTS_TOOL_JOINT
-        if joint_features:
-            constants = constants + TOOL_JOINT_STATE_CONSTANTS
+        if tool_format == FORMAT_TOOL_DELTA:
+            constants = POLICY_CONSTANTS_TOOL_DELTA
+        elif target_state:
+            constants = POLICY_CONSTANTS_TOOL_TARGET_STATE
+        else:
+            constants = POLICY_CONSTANTS_TOOL_JOINT
+            if joint_features:
+                constants = constants + TOOL_JOINT_STATE_CONSTANTS
         policy = _module_constants(policy_path, constants)
     else:
         policy = _module_constants(policy_path, POLICY_CONSTANTS_EKF if ekf else POLICY_CONSTANTS)
@@ -993,10 +1093,13 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
         if policy["INTEGRAL_FROM_START"] is not True:
             raise SnapshotError(f"{experiment_dir / 'policy.py'}: INTEGRAL_FROM_START={policy['INTEGRAL_FROM_START']!r} "
                                 "is not supported (the controller integrates from the reset)")
-    history = policy["ACTION_HISTORY"]
-    if isinstance(history, bool) or not isinstance(history, int) or history < 1:
-        raise SnapshotError(f"{experiment_dir / 'policy.py'}: ACTION_HISTORY must be a positive integer, "
-                            f"got {history!r}")
+    if target_state:
+        history = 0
+    else:
+        history = policy["ACTION_HISTORY"]
+        if isinstance(history, bool) or not isinstance(history, int) or history < 1:
+            raise SnapshotError(f"{experiment_dir / 'policy.py'}: ACTION_HISTORY must be a positive integer, "
+                                f"got {history!r}")
 
     policy_scene = scene.get("policy") or {}
     layers = policy_scene.get("layers") or {} if isinstance(policy_scene, dict) else {}
@@ -1033,9 +1136,25 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
                                                              rel_tol=1e-9, abs_tol=1e-12):
         raise SnapshotError(f"{experiment_dir / 'scene.yaml'}: policy period {period} != "
                             f"paddle.py DECISION_DT {paddle['DECISION_DT']}")
+    if target_state:
+        if policy_scene.get("decode") != ".policy:decode_action":
+            raise SnapshotError(f"{experiment_dir / 'scene.yaml'}: target-state policy.decode must be "
+                                f".policy:decode_action, got {policy_scene.get('decode')!r}")
+        executor_layer = layers.get("executor")
+        if not isinstance(executor_layer, dict) or executor_layer.get("model") != ".policy:TargetIntegrator":
+            raise SnapshotError(f"{experiment_dir / 'scene.yaml'}: target-state policy.layers.executor must "
+                                f"use .policy:TargetIntegrator")
+        executor_period = executor_layer.get("period")
+        if not isinstance(executor_period, (int, float)) or not math.isclose(
+                float(executor_period), float(paddle["DECISION_DT"]), rel_tol=1e-9, abs_tol=1e-12):
+            raise SnapshotError(f"{experiment_dir / 'scene.yaml'}: executor period {executor_period!r} != "
+                                f"paddle.py DECISION_DT {paddle['DECISION_DT']}")
+        if not isinstance(scene_history, dict) or set(scene_history) != {"ball.estimated_on_blade"}:
+            raise SnapshotError(f"{experiment_dir / 'scene.yaml'}: target-state policy history must contain only "
+                                f"'ball.estimated_on_blade', got {scene_history!r}")
 
     if tool_format is not None:
-        _check_features_tool(policy_path, tool_format, joint_features)
+        _check_features_tool(policy_path, tool_format, joint_features, target_state)
         tool_space, l3, robot = _derive_tool_space(experiment_dir, run_dir, tool_format, home)
     else:
         obs_attrs = (_check_features_ekf if ekf else _check_features)(policy_path)
@@ -1066,6 +1185,8 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
             observation["joint_features"] = True
             observation["joint_scale"] = float(policy["JOINT_POSITION_SCALE"])
             observation["joint_velocity_scale"] = float(policy["JOINT_VELOCITY_SCALE"])
+        if target_state:
+            observation["target_source"] = "state"
         if tool_format == FORMAT_TOOL_DELTA:
             action = {"step": [float(v) for v in policy["STEP"]], "bounds": [float(v) for v in policy["BOUNDS"]],
                       "ema": float(action_ema)}

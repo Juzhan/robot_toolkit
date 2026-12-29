@@ -48,7 +48,8 @@ OBSERVATION_KEYS_EKF = ("blade_radius_m", "ball_radius_m", "velocity_scale", "st
 OBSERVATION_KEYS_TOOL = ("blade_radius_m", "ball_radius_m", "velocity_scale", "position_scale",
                          "rotation_scale", "linear_velocity_scale", "angular_velocity_scale",
                          "joint_velocity_smoothing", "action_history", "integral_tau_s", "estimate_history")
-OBSERVATION_KEYS_TOOL_OPTIONAL = ("joint_features", "joint_scale", "joint_velocity_scale")
+OBSERVATION_KEYS_TOOL_OPTIONAL = ("joint_features", "joint_scale", "joint_velocity_scale",
+                                   "target_source")
 ACTION_KEYS = ("step_rad", "ema", "max_offset_rad")
 ACTION_KEYS_TOOL_DELTA = ("step", "bounds", "ema")
 TOOL_SPACE_KEYS = ("chain", "joint_limits", "home_position", "home_rotation")
@@ -113,6 +114,11 @@ def is_tool_delta(manifest: dict) -> bool:
 def has_joint_features(manifest: dict) -> bool:
     """True when the tool-space observation appends (q - HOME) / joint_scale and qd * joint_velocity_scale."""
     return bool(manifest.get("observation", {}).get("joint_features", False))
+
+
+def target_source(manifest: dict) -> str:
+    """Where the tool target feature comes from: 'history' (default) or 'state' (controller target)."""
+    return str(manifest.get("observation", {}).get("target_source", "history"))
 
 
 def observation_dim(manifest: dict) -> int:
@@ -313,6 +319,14 @@ def validate_manifest(manifest, *, require_network: bool = True, require_source:
         joint_features = obs.get("joint_features", False)
         if not isinstance(joint_features, bool):
             raise ManifestError(f"manifest.observation.joint_features must be a boolean, got {joint_features!r}")
+        source = obs.get("target_source", "history")
+        if source not in ("history", "state"):
+            raise ManifestError(f"manifest.observation.target_source must be 'history' or 'state', got {source!r}")
+        if source == "state":
+            if delta:
+                raise ManifestError("manifest.observation.target_source 'state' is only supported for tool_space_ekf_v1")
+            if not joint_features:
+                raise ManifestError("manifest.observation.target_source 'state' requires joint_features")
         if joint_features:
             if delta:
                 raise ManifestError("manifest.observation.joint_features is only supported for tool_space_ekf_v1")
@@ -354,7 +368,10 @@ def validate_manifest(manifest, *, require_network: bool = True, require_source:
         if not 0.0 <= value <= 1.0:
             raise ManifestError(f"manifest.observation.{key} must be in [0, 1], got {value}")
     history = _integer(obs["action_history"], "manifest.observation.action_history")
-    if history < 1:
+    if tool and obs.get("target_source", "history") == "state":
+        if history != 0:
+            raise ManifestError(f"manifest.observation.action_history must be 0 for target_source 'state', got {history}")
+    elif history < 1:
         raise ManifestError(f"manifest.observation.action_history must be >= 1, got {history}")
 
     action = _require_mapping(manifest["action"], "manifest.action")

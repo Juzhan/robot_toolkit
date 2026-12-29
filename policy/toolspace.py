@@ -188,7 +188,8 @@ class ToolSpaceEkfController(EkfJointDeltaController):
         self.joint_features = bool(bundle.observation.get("joint_features", False))
         if self.joint_features and self.is_delta:
             raise ManifestError("joint_features is only supported for tool_space_ekf_v1")
-        self.action_history = int(bundle.observation["action_history"])
+        self.target_source = str(bundle.observation.get("target_source", "history"))
+        self.action_history = int(bundle.observation.get("action_history", 0))
         np32 = np.float32
         self.tool_t32 = np.asarray(tool_frame[0], dtype=np32).reshape(3)
         self.home_pos_f32 = np.asarray(self.home_pose[0], dtype=np32).reshape(3)
@@ -296,6 +297,10 @@ class ToolSpaceEkfController(EkfJointDeltaController):
         if self.is_delta:
             target_offset_t = integrated_target(history, elapsed, self.action_step, self.action_bounds, self.dt)
             target_offset = target_offset_t[0].numpy().astype(np.float32)
+        elif self.target_source == "state":
+            target_arm = q_policy if self.target is None else np.asarray(self.target, float).reshape(-1)[: self.n]
+            target_offset = self.tool.measured_offset(
+                np.asarray(target_arm, dtype=self.dtype).reshape(1, -1))[0]
         else:
             if self.reset_q is None:
                 self.reset_q = q_policy.copy()
@@ -325,8 +330,38 @@ class ToolSpaceEkfController(EkfJointDeltaController):
             parts.extend([joint_offset, joint_velocity])
         return torch.cat(parts, -1)[0].numpy().astype(np.float32)
 
+    def _decide_target_state(self, obs: np.ndarray, q: np.ndarray, record: dict) -> dict:
+        """Joint-increment decode with the target carried as state in the training float32 recurrence."""
+        q_policy = (np.asarray(q, float).reshape(-1)[: self.n] - self.shift).astype(np.float32)
+        raw_net = self.bundle.forward(obs).astype(np.float32)
+        raw = np.clip(raw_net, -1.0, 1.0).astype(np.float32)
+        self.filtered = (self.action_ema * raw + (1.0 - self.action_ema) * self.filtered).astype(np.float32)
+        action = self.filtered
+        base = q_policy if self.target is None else np.asarray(
+            self.target, dtype=np.float32).reshape(-1)[: self.n]
+        target = (base + np.float32(self.step_rad) * action).astype(np.float32)
+        home = self.home.astype(np.float32)
+        limit = np.float32(self.max_offset)
+        target = np.minimum(np.maximum(target, home - limit), home + limit).astype(np.float32)
+        lower = self.lower.astype(np.float32) - self.shift.astype(np.float32)
+        upper = self.upper.astype(np.float32) - self.shift.astype(np.float32)
+        target = np.minimum(np.maximum(target, lower), upper).astype(np.float32)
+        self.target = target
+        if self.history > 0:
+            self.hist = np.roll(self.hist, 1, axis=0)
+            self.hist[0] = action
+        command = target.astype(self.dtype) + self.shift
+        if not np.isfinite(command).all():
+            raise ValueError("policy produced non-finite values")
+        record.update({"features": obs.tolist(), "raw_action": raw_net.tolist(), "action": action.tolist(),
+                       "would_command": command.tolist(),
+                       "max_step_rad": float(np.max(np.abs(command - q)))})
+        return record
+
     def decide(self, obs: np.ndarray, q: np.ndarray, record: dict) -> dict:
         if not self.is_delta:
+            if self.target_source == "state":
+                return self._decide_target_state(obs, q, record)
             return super().decide(obs, q, record)
         q_policy = (np.asarray(q, float).reshape(-1)[: self.n] - self.shift).astype(self.dtype)
         raw_net = self.bundle.forward(obs).astype(np.float32)

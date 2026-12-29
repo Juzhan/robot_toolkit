@@ -148,6 +148,11 @@ The 24 inputs (`layers: [24, 256, 256, 6]`) in training order are:
 then `qd*joint_velocity_scale` (6, `qd*0.1`), giving 36 inputs (`layers: [36, 256, 256, 6]`). The
 manifest sets `observation.joint_features: true`, `joint_scale`, `joint_velocity_scale`; action
 and decode are identical to tiltcj. Bundles without the flag keep the 24-value layout.
+`my_scene_real_so101_tilt_c_jointact_q_tgt` (tcjqtgt) uses the same 36 inputs but records
+`observation.target_source: "state"` and `action_history: 0`: the target feature is FK of the
+controller's carried target (`self.target`, reset to measured joints) instead of the reconstructed
+action history, and export verifies the `executor` layer (`TargetIntegrator` step/reset/`MAX_OFFSET`
+semantics) in the snapshot AST and scene layers.
 
 `pose_offset` is FK of the measured joints relative to HOME in HOME blade axes; `twist` is
 `J(q) qd` at the blade expressed in HOME axes; the target feature reconstructs the command target

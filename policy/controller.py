@@ -37,7 +37,7 @@ class JointDeltaController:
         self.joint_scale = float(self.obs.get("joint_scale", 1.0))
         self.joint_velocity_scale = float(self.obs.get("joint_velocity_scale", 1.0))
         self.qd_alpha = float(self.obs.get("joint_velocity_smoothing", 0.0))
-        self.history = int(self.obs["action_history"])
+        self.history = int(self.obs.get("action_history", 0))
         self.history_order = bundle.history_order
         self.integral_tau = float(self.obs["integral_tau_s"])
         self.step_rad = float(self.act.get("step_rad", 0.0))
@@ -188,8 +188,9 @@ class JointDeltaController:
         # station limits still apply on top of that.
         target = np.clip(target, self.home - self.max_offset, self.home + self.max_offset)
         self.target = np.clip(target, self.lower - self.shift, self.upper - self.shift)
-        self.hist = np.roll(self.hist, 1, axis=0)
-        self.hist[0] = action
+        if self.history > 0:
+            self.hist = np.roll(self.hist, 1, axis=0)
+            self.hist[0] = action
         command = self.target + self.shift
         if not np.isfinite(command).all():
             raise ValueError("policy produced non-finite values")
