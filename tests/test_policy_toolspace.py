@@ -43,7 +43,7 @@ TILT_FD_PROJECT = RLINF / "projects" / "my_scene_real_so101_tilt_c_jointact_q_fd
 TILT_NOBLADE_PROJECT = RLINF / "projects" / "my_scene_real_so101_tilt_c_jointact_q_fd_noblade"
 UR5_NOBLADE_PROJECT = RLINF / "projects" / "my_scene_ur5_tilt_c_jointact_level_qfd_d03_noblade"
 TILT_ABS_PROJECT = (RLINF / "projects" /
-                    "my_scene_real_so101_tilt_c_jointact_q_fd_nb_white_edge_abs")
+                    "my_scene_real_so101_tilt_c_jointact_q_fd_noblade_edge_abs")
 FLOAT_PROJECT = RLINF / "projects" / "paddle_float_balance"
 TILT_SCENE = RLINF / "projects" / "my_scene_real_so101_tilt_c"
 pytestmark = pytest.mark.skipif(
