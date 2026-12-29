@@ -4,13 +4,24 @@
   "calibration": "configs/calibration/piper_x_wrist_d435.json",
   "mount": "/home/jz/ws/StrangeLoop/data/real-robot/pingpong/mount.json",
   "ball": {
-    "hsv_lo": [10, 150, 110],
-    "hsv_hi": [32, 255, 255]
+    "hsv_lo": [
+      10,
+      150,
+      110
+    ],
+    "hsv_hi": [
+      32,
+      255,
+      255
+    ]
   },
   "gripper": {
     "mode": "hold",
     "force": 3.0,
-    "width_range": [0.015, 0.065],
+    "width_range": [
+      0.015,
+      0.065
+    ],
     "held_max_width": 0.0345,
     "max_drift": 0.003
   },
@@ -24,7 +35,6 @@
   "target_lpf_s": 0.12,
   "max_home_move_rad": 1.3,
   "home_speed_rad_s": 0.8,
-  "contact_min_threshold_nm": [2.5, 4.5, 3.5, 2.0, 1.2, 1.2],
   "arm_frames": 3,
   "max_lost_s": 0.8,
   "short_dropout_ticks": 2,

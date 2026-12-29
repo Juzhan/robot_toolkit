@@ -35,14 +35,6 @@
   "target_lpf_s": 0.12,
   "max_home_move_rad": 1.3,
   "home_speed_rad_s": 0.8,
-  "contact_min_threshold_nm": [
-    2.5,
-    4.5,
-    3.5,
-    2.0,
-    1.2,
-    1.2
-  ],
   "arm_frames": 3,
   "max_lost_s": 0.8,
   "short_dropout_ticks": 2,
