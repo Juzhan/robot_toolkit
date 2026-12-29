@@ -190,7 +190,8 @@ class StationClient:
         return save_model(self.robot_model(), self.model_file, directory)
 
     def read(self) -> dict:
-        """``q`` joints (rad), ``T_world_control`` 4x4, ``gripper`` opening, ``gripper_width`` (m)."""
+        """``q`` joints (rad), ``qd`` driver joint velocity (rad/s, when the station reports it),
+        ``T_world_control`` 4x4, ``gripper`` opening, ``gripper_width`` (m)."""
         return self.call('station.read')
 
     def capture(self, cameras: list[str] | None = None, *, fresh: bool = True) -> dict:

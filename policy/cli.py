@@ -98,8 +98,12 @@ def _check(args) -> int:
     print(f"history_order: {bundle.history_order}")
     print(f"obs: {bundle.describe_obs()}")
     print(f"network: activation=tanh layers={bundle.layers}")
-    print(f"action: step_rad={bundle.action['step_rad']} ema={bundle.action['ema']} "
-          f"max_offset_rad={bundle.action['max_offset_rad']}")
+    if bundle.is_tool_delta:
+        print(f"action: step={np.round(bundle.action['step'], 5).tolist()} "
+              f"bounds={np.round(bundle.action['bounds'], 5).tolist()} ema={bundle.action['ema']}")
+    else:
+        print(f"action: step_rad={bundle.action['step_rad']} ema={bundle.action['ema']} "
+              f"max_offset_rad={bundle.action['max_offset_rad']}")
     print(f"home_rad: {np.round(bundle.home_rad, 6).tolist()}  shift: {np.round(geometry.home_shift, 6).tolist()}")
     if bundle.estimator is None:
         print(f"observation: blade_radius_m={bundle.observation['blade_radius_m']} "
@@ -127,6 +131,28 @@ def _check(args) -> int:
 
         build_estimator(spec, bundle.estimation_dir)
         print("estimator: built (torch CPU, one row)")
+        if bundle.is_tool_space:
+            from .kinematics import SerialChain
+            from .toolspace import ToolSpaceEkfController
+
+            tool_space = bundle.manifest["tool_space"]
+            chain = SerialChain([(link[0], link[1], link[2]) for link in tool_space["chain"]["links"]],
+                                (tool_space["chain"]["tool"][0], tool_space["chain"]["tool"][1]))
+            position, rotation = chain.pose(np.asarray(bundle.home_rad, float)[None])
+            print(f"tool_space: chain links={len(chain.links)} dof={chain.dof} "
+                  f"home_blade_m={np.round(position[0], 5).tolist()}")
+            print(f"tool_space FK(HOME) vs manifest: pos {np.abs(position[0] - np.asarray(tool_space['home_position'], float)).max():.2e} m, "
+                  f"rot {np.abs(rotation[0] - np.asarray(tool_space['home_rotation'], float)).max():.2e}")
+            if bundle.is_tool_delta:
+                print(f"l3: {json.dumps(bundle.manifest['l3'], sort_keys=True)}")
+            # Controller construction validates the exported chain/HOME and parses the format.
+            ToolSpaceEkfController(bundle, np.asarray([pair[0] for pair in tool_space["joint_limits"]], float),
+                                   np.asarray([pair[1] for pair in tool_space["joint_limits"]], float),
+                                   geometry.home_shift,
+                                   T_control_blade=(geometry.T_control_blade if geometry.T_control_blade is not None
+                                                    else np.eye(4)),
+                                   max_blind_s=deploy.estimator.max_blind_s)
+            print("tool_space: controller built (chain HOME verified)")
     print(f"deploy: {deploy.path}  camera: {deploy.camera}  calibration: {deploy.calibration}"
           + (f"  mount: {deploy.mount}" if deploy.mount else "  (T_tcp_blade)"))
     print("T_camera_blade:\n" + "\n".join("  " + " ".join(f"{v:+.6f}" for v in row)

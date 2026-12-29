@@ -125,6 +125,100 @@ through the training path (`EstimatorRuntime`, `HistoryWindow`, `features()`, `P
 `decode_action`, the framework EMA) and through `EkfJointDeltaController`: features, network outputs
 and targets agree within 2e-6 (float32 rounding of the training side's world-frame round trip).
 
+## Tool-space EKF policies
+
+Two more EKF formats deploy the 24-feature minimal tool-space observations from
+`my_scene_real_so101_tilt_c_jointact` and `paddle_float_balance`:
+
+| format | action | decode |
+|---|---|---|
+| `tool_space_ekf_v1` (tiltcj) | 6 joint increments | `ACTION_STEP`, action EMA, `HOME +/- MAX_OFFSET`, joint limits (identical to `joint_delta_ekf_v1`) |
+| `tool_space_ekf_tooldelta_v1` (float) | 6-DoF tool pose increment (`STEP`, `BOUNDS`, action EMA) | integrate into a target offset clamped to `+/-BOUNDS`, then the L3 damped-least-squares `ToolSpaceController.solve_offset` (joint-speed cap, joint limits, null-space) seeded by the previous joint target |
+
+The 24 inputs (`layers: [24, 256, 256, 6]`) in training order are:
+
+`ekf_on_blade[uw]/blade_radius (2)`, `ekf_velocity_blade[uw]/velocity_scale (2)`,
+`tool_pose_offset[pos]/position_scale (3)`, `tool_pose_offset[rot]/rotation_scale (3)`,
+`tool_twist[lin]/linear_velocity_scale (3)`, `tool_twist[ang]/angular_velocity_scale (3)`,
+`tool_target_offset[pos]/position_scale (3)`, `tool_target_offset[rot]/rotation_scale (3)`,
+`leaky_integral (2)`.
+
+`pose_offset` is FK of the measured joints relative to HOME in HOME blade axes; `twist` is
+`J(q) qd` at the blade expressed in HOME axes; the target feature reconstructs the command target
+from the 300-frame filtered action history (joint targets from the reset pose with the clamped
+joint integrator for `tool_space_ekf_v1`; tool target offset with the clamped `STEP/BOUNDS`
+integrator for `tool_space_ekf_tooldelta_v1`). The manifest carries all scales, the estimate/action
+history lengths, the exported kinematic chain (`tool_space.chain`: link translations/wxyz/axes and the
+blade tool mount), HOME pose, joint limits, and for tool-delta the L3 parameters
+(`l3`: `max_joint_step`, `damping`, `iterations`, `null_gain`, `max_tilt`, `iteration_max_step`,
+`position_weight`, `orientation_weight`). Export reads these from the frozen snapshot
+`kinematics.py`/`paddle.py`, `shared/tool_control` chain definitions and the matching robot tilt-C
+project (verified `BLADE_TOOL`, HOME, chain and tool-space controller call); a changed feature order,
+scale or decode statement is refused by `ast` checks.
+
+The runner computes FK/J locally in NumPy (`policy/kinematics.py`, numeric port of
+`shared.tool_control`; unit-tested to <=1e-12 in float64 and float32 values to <=1e-5 against the
+torch controller) - no per-tick `station.control_pose`/`station.jacobian` RPCs. The exported Piper
+chain matches the real station's `control_pose` (link6 + 0.120 m `T_tcp_control`) and `jacobian` to
+~1.4e-6. The EKF contact plane uses the physical blade frame
+`FK_link6(q) @ T_control_blade` (the calibration/mount frame the detector measures in), while the
+policy's 24 features use the nominal training HOME frame. Station state/`station.read` now also
+reports `qd` (the driver joint velocity, `AgxPiper` finite difference clipped to +/-20 rad/s); the
+controller uses it smoothed with the same `joint_velocity_smoothing` EMA (0.3) when present, else the
+same EMA over consecutive measured joints. At standstill on the real Piper (300 reads at 30 Hz) the
+reported q was constant and both driver qd and EMA finite difference were 0.000 rad/s.
+
+Bundles are self-contained (`policy.json`, `actor.npz`, `estimator.json`, `estimation/`,
+`snapshot/`, `checkpoint/`, `SOURCE.txt`) and every run writes:
+
+- `run.jsonl`: compact per-tick record with the 24 features, `raw_action`, filtered `action`,
+  `would_command`, (tool-delta) `tool_target_offset`, `l3_joint_targets`, `l3` errors/flags,
+  measured `q`/`qd`/`qd_raw`/`state_qd`/`qd_source`, ball detection and `ekf` state, frame/state
+  timestamps, `image_age_s`, `tick_dt_s`, `observe_ms`/`compute_ms`/`tick_ms`, blocked/clipped flags;
+- `records.npz`: the same dense per-tick arrays as float32/float64 (`features`, `raw_action`,
+  `action`, `would_command`, `sent`, `tool_target_offset`, `l3_joint_targets`, `q`, `qd`, `qd_raw`,
+  `qd_station`, `ball_on_blade_m`, `ekf_on_blade_m`, `ekf_velocity_blade_m_s`, `ekf_std_blade_m`,
+  `ekf_age_s`, timing/timestamps);
+- `summary.json` `metadata`: bundle hash and per-file hashes, deploy config hash (file or canonical
+  config hash), calibration and mount hashes, HOME and shift, format, toolkit/station version/status.
+
+Sim-station rehearsal: sim stations report `timestamp_clock: "simulation"`; the runner then fuses
+each frame one decision old on the sim clock (decision-locked sim station advances one decision per
+`read`) instead of the wall-clock image age.
+
+```bash
+# export (on the training machine; needs torch + PyYAML)
+PYTHONPATH=/home/jz/ws /home/jz/ws/RealSense-Stereo-Trial/.venv-linux/bin/python -m robot_toolkit.policy export \
+  --checkpoint /home/jz/ws/rlinf-workspace/outputs/my_scene_real_so101_tilt_c_jointact/runs/20261228_155704_tiltcj_f12c3324d63a/my_scene_real_so101_tilt_c_jointact/checkpoints/global_step_400 \
+  /home/jz/ws/StrangeLoop/data/real-robot/pingpong/policies/piper_tiltcj_400
+PYTHONPATH=/home/jz/ws /home/jz/ws/RealSense-Stereo-Trial/.venv-linux/bin/python -m robot_toolkit.policy export \
+  --checkpoint /home/jz/ws/rlinf-workspace/outputs/paddle_float_balance/runs/20261228_191249_pfloat_a298613d11bc/paddle_float_balance/checkpoints/global_step_500 \
+  /home/jz/ws/StrangeLoop/data/real-robot/pingpong/policies/piper_float_500
+
+# offline check (spec, estimator hashes, exported chain HOME pose, deploy geometry)
+PYTHONPATH=/home/jz/ws /home/jz/ws/RealSense-Stereo-Trial/.venv-linux/bin/python -m robot_toolkit.policy check \
+  --bundle /home/jz/ws/StrangeLoop/data/real-robot/pingpong/policies/piper_tiltcj_400 --deploy piper_pingpong
+PYTHONPATH=/home/jz/ws /home/jz/ws/RealSense-Stereo-Trial/.venv-linux/bin/python -m robot_toolkit.policy check \
+  --bundle /home/jz/ws/StrangeLoop/data/real-robot/pingpong/policies/piper_float_500 --deploy piper_pingpong
+
+# read-only shadow (no motion; put the ball on the paddle by hand; inspect run.jsonl / records.npz)
+PYTHONPATH=/home/jz/ws /home/jz/ws/RealSense-Stereo-Trial/.venv-linux/bin/python -m robot_toolkit.policy run \
+  --bundle /home/jz/ws/StrangeLoop/data/real-robot/pingpong/policies/piper_tiltcj_400 --deploy piper_pingpong \
+  --standby --seconds 120
+PYTHONPATH=/home/jz/ws /home/jz/ws/RealSense-Stereo-Trial/.venv-linux/bin/python -m robot_toolkit.policy run \
+  --bundle /home/jz/ws/StrangeLoop/data/real-robot/pingpong/policies/piper_float_500 --deploy piper_pingpong \
+  --standby --seconds 120
+
+# live (MOVES THE REAL PIPER; user at the e-stop; clamp/check, HOME, mount check, stream targets)
+PYTHONPATH=/home/jz/ws /home/jz/ws/RealSense-Stereo-Trial/.venv-linux/bin/python -m robot_toolkit.policy run \
+  --bundle /home/jz/ws/StrangeLoop/data/real-robot/pingpong/policies/piper_tiltcj_400 --deploy piper_pingpong \
+  --live --standby --seconds 300
+PYTHONPATH=/home/jz/ws /home/jz/ws/RealSense-Stereo-Trial/.venv-linux/bin/python -m robot_toolkit.policy run \
+  --bundle /home/jz/ws/StrangeLoop/data/real-robot/pingpong/policies/piper_float_500 --deploy piper_pingpong \
+  --live --standby --seconds 300
+```
+
+
 ## Deploy config
 
 `configs/policy/piper_pingpong.json` and `configs/policy/ur5e_pingpong.json`. Relative paths resolve

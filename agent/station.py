@@ -53,6 +53,7 @@ class StationState:
     timestamp_clock: str
     extra: dict = field(default_factory=dict)
     effort: np.ndarray | None = None       # measured joint torque (N·m), when the arm reports it
+    qd: np.ndarray | None = None           # measured joint velocity (rad/s) from the driver, when reported
 
 
 @dataclass
@@ -555,7 +556,9 @@ class Station:
                             timestamp_clock=sample.timestamp_clock,
                             extra=dict(getattr(sample, 'extra', None) or {}),
                             effort=(None if getattr(sample, 'effort', None) is None
-                                    else np.asarray(sample.effort, float).copy()))
+                                    else np.asarray(sample.effort, float).copy()),
+                            qd=(None if getattr(sample, 'qd', None) is None
+                                else np.asarray(sample.qd, float).copy()))
 
     def _capture_names(self, names):
         if self.cameras is None:

@@ -5,10 +5,14 @@ The manifest describes the observation layout the network was trained on. A bund
 either the optional cache written by ``rtk policy export`` on a machine without torch, or a legacy
 so101-format export; the primary source is the training checkpoint itself (see ``policy.source``).
 
-Two observation formats exist: ``joint_delta_v1`` (ball position + finite-difference velocity) and
-``joint_delta_ekf_v1`` (the shared ball EKF's position, velocity, standard deviation and age). An EKF
-bundle also holds ``estimator.json`` (the training scene's estimator settings) and ``estimation/``
-(the training estimator source, hash-checked); see ``policy.estimator``.
+Four observation formats exist: ``joint_delta_v1`` (ball position + finite-difference velocity),
+``joint_delta_ekf_v1`` (the shared ball EKF's position, velocity, standard deviation and age),
+``tool_space_ekf_v1`` (24 tool-space features, joint-increment action) and
+``tool_space_ekf_tooldelta_v1`` (24 tool-space features, 6-DoF tool pose increment decoded through
+the L3 tool-space IK). All EKF formats share ``estimator.json`` (the training scene's estimator
+settings), ``estimation/`` (the training estimator source, hash-checked, see ``policy.estimator``)
+and, for the tool-space formats, the exported kinematic chain and tool-space/L3 parameters in the
+manifest (``tool_space`` / ``l3``).
 """
 
 from __future__ import annotations
@@ -22,7 +26,11 @@ import numpy as np
 
 FORMAT = "joint_delta_v1"
 FORMAT_EKF = "joint_delta_ekf_v1"
-FORMATS = (FORMAT, FORMAT_EKF)
+FORMAT_TOOL_JOINT = "tool_space_ekf_v1"
+FORMAT_TOOL_DELTA = "tool_space_ekf_tooldelta_v1"
+FORMATS = (FORMAT, FORMAT_EKF, FORMAT_TOOL_JOINT, FORMAT_TOOL_DELTA)
+TOOL_FORMATS = (FORMAT_TOOL_JOINT, FORMAT_TOOL_DELTA)
+ESTIMATOR_FORMATS = (FORMAT_EKF, FORMAT_TOOL_JOINT, FORMAT_TOOL_DELTA)
 ESTIMATOR_FILE = "estimator.json"
 HISTORY_ORDERS = ("oldest_first", "newest_first")
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -37,7 +45,16 @@ OBSERVATION_KEYS = ("blade_radius_m", "ball_radius_m", "velocity_scale", "fd_alp
 OBSERVATION_KEYS_EKF = ("blade_radius_m", "ball_radius_m", "velocity_scale", "std_scale_m", "age_scale_s",
                         "age_max_s", "joint_scale", "joint_velocity_scale", "joint_velocity_smoothing",
                         "action_history", "integral_tau_s", "estimate_history")
+OBSERVATION_KEYS_TOOL = ("blade_radius_m", "ball_radius_m", "velocity_scale", "position_scale",
+                         "rotation_scale", "linear_velocity_scale", "angular_velocity_scale",
+                         "joint_velocity_smoothing", "action_history", "integral_tau_s", "estimate_history")
 ACTION_KEYS = ("step_rad", "ema", "max_offset_rad")
+ACTION_KEYS_TOOL_DELTA = ("step", "bounds", "ema")
+TOOL_SPACE_KEYS = ("chain", "joint_limits", "home_position", "home_rotation")
+CHAIN_KEYS = ("links", "tool")
+L3_KEYS = ("max_joint_step", "damping", "iterations", "null_gain", "max_tilt", "iteration_max_step",
+           "position_weight", "orientation_weight")
+TOOL_OBS_DIM = 24
 NETWORK_KEYS = ("activation", "layers")
 
 
@@ -79,11 +96,22 @@ def _integer(value, where: str) -> int:
 
 
 def is_ekf(manifest: dict) -> bool:
-    return manifest.get("format") == FORMAT_EKF
+    """True for every format that reads the shared ball estimator (needs estimator.json)."""
+    return manifest.get("format") in ESTIMATOR_FORMATS
+
+
+def is_tool_space(manifest: dict) -> bool:
+    return manifest.get("format") in TOOL_FORMATS
+
+
+def is_tool_delta(manifest: dict) -> bool:
+    return manifest.get("format") == FORMAT_TOOL_DELTA
 
 
 def observation_dim(manifest: dict) -> int:
     """Length of the observation vector implied by ``format``, ``joint_count`` and ``observation``."""
+    if is_tool_space(manifest):
+        return TOOL_OBS_DIM
     n = manifest["joint_count"]
     obs = manifest["observation"]
     history = obs["action_history"]
@@ -95,6 +123,12 @@ def observation_dim(manifest: dict) -> int:
 
 def observation_layout(manifest: dict) -> list[tuple[str, int]]:
     """Ordered ``(name, size)`` blocks of the observation vector."""
+    if is_tool_space(manifest):
+        return [("ekf_on_blade[uw]/blade_radius", 2), ("ekf_velocity_blade[uw]/velocity_scale", 2),
+                ("tool_pose_offset[pos]/position_scale", 3), ("tool_pose_offset[rot]/rotation_scale", 3),
+                ("tool_twist[lin]/linear_velocity_scale", 3), ("tool_twist[ang]/angular_velocity_scale", 3),
+                ("tool_target_offset[pos]/position_scale", 3), ("tool_target_offset[rot]/rotation_scale", 3),
+                ("leaky_integral", 2)]
     n = manifest["joint_count"]
     obs = manifest["observation"]
     if is_ekf(manifest):
@@ -110,16 +144,92 @@ def observation_layout(manifest: dict) -> list[tuple[str, int]]:
     return blocks
 
 
+def _validate_tool_space(spec, n: int, where: str) -> None:
+    tool = _require_mapping(spec, where)
+    _require_keys(tool, TOOL_SPACE_KEYS, where)
+    chain = _require_mapping(tool["chain"], f"{where}.chain")
+    _require_keys(chain, CHAIN_KEYS, f"{where}.chain")
+    links = chain["links"]
+    if not isinstance(links, list) or len(links) != n:
+        raise ManifestError(f"{where}.chain.links must be a list of {n} links, got {links!r}")
+    for index, link in enumerate(links):
+        if not isinstance(link, list) or len(link) != 3:
+            raise ManifestError(f"{where}.chain.links[{index}] must be [translation[3], quaternion[4], axis[3]]")
+        translation, quaternion, axis = link
+        for name, values, size in (("translation", translation, 3), ("quaternion", quaternion, 4),
+                                   ("axis", axis, 3)):
+            if not isinstance(values, list) or len(values) != size:
+                raise ManifestError(f"{where}.chain.links[{index}].{name} must be {size} numbers")
+            for value_index, value in enumerate(values):
+                _number(value, f"{where}.chain.links[{index}].{name}[{value_index}]")
+        if not any(abs(float(value)) > 1e-12 for value in axis):
+            raise ManifestError(f"{where}.chain.links[{index}].axis must be nonzero")
+    tool_frame = chain["tool"]
+    if not isinstance(tool_frame, list) or len(tool_frame) != 2:
+        raise ManifestError(f"{where}.chain.tool must be [translation[3], quaternion[4]]")
+    for name, values, size in (("translation", tool_frame[0], 3), ("quaternion", tool_frame[1], 4)):
+        if not isinstance(values, list) or len(values) != size:
+            raise ManifestError(f"{where}.chain.tool.{name} must be {size} numbers")
+        for value_index, value in enumerate(values):
+            _number(value, f"{where}.chain.tool.{name}[{value_index}]")
+    limits = tool["joint_limits"]
+    if not isinstance(limits, list) or len(limits) != n:
+        raise ManifestError(f"{where}.joint_limits must be a list of {n} [lower, upper] pairs")
+    for index, pair in enumerate(limits):
+        if not isinstance(pair, list) or len(pair) != 2:
+            raise ManifestError(f"{where}.joint_limits[{index}] must be [lower, upper]")
+        lower = _number(pair[0], f"{where}.joint_limits[{index}][0]")
+        upper = _number(pair[1], f"{where}.joint_limits[{index}][1]")
+        if not lower < upper:
+            raise ManifestError(f"{where}.joint_limits[{index}] must have lower < upper, got {pair}")
+    position = tool["home_position"]
+    if not isinstance(position, list) or len(position) != 3:
+        raise ManifestError(f"{where}.home_position must be 3 numbers")
+    for index, value in enumerate(position):
+        _number(value, f"{where}.home_position[{index}]")
+    rotation = tool["home_rotation"]
+    if not isinstance(rotation, list) or len(rotation) != 3 or any(
+            not isinstance(row, list) or len(row) != 3 for row in rotation):
+        raise ManifestError(f"{where}.home_rotation must be a 3x3 matrix")
+    for row_index, row in enumerate(rotation):
+        for column_index, value in enumerate(row):
+            _number(value, f"{where}.home_rotation[{row_index}][{column_index}]")
+    matrix = np.asarray(rotation, float)
+    if np.abs(matrix @ matrix.T - np.eye(3)).max() > 1e-3 or np.linalg.det(matrix) < 0:
+        raise ManifestError(f"{where}.home_rotation must be an orthonormal rotation matrix")
+
+
+def _validate_l3(spec, where: str) -> None:
+    l3 = _require_mapping(spec, where)
+    _require_keys(l3, L3_KEYS, where)
+    for key in ("max_joint_step", "damping", "max_tilt", "iteration_max_step", "position_weight",
+                "orientation_weight"):
+        if _number(l3[key], f"{where}.{key}") <= 0:
+            raise ManifestError(f"{where}.{key} must be > 0, got {l3[key]!r}")
+    if _number(l3["null_gain"], f"{where}.null_gain") < 0:
+        raise ManifestError(f"{where}.null_gain must be >= 0, got {l3['null_gain']!r}")
+    iterations = _integer(l3["iterations"], f"{where}.iterations")
+    if iterations < 1:
+        raise ManifestError(f"{where}.iterations must be >= 1, got {iterations}")
+
+
 def validate_manifest(manifest, *, require_network: bool = True, require_source: bool = True) -> dict:
     """Validate a manifest strictly; raises ``ManifestError`` with the offending path."""
     manifest = _require_mapping(manifest, "manifest")
+    fmt = manifest.get("format")
+    tool = fmt in TOOL_FORMATS
+    delta = fmt == FORMAT_TOOL_DELTA
     required = list(TOP_KEYS if require_network else TEMPLATE_KEYS)
+    if tool:
+        required += ["tool_space"]
+    if delta:
+        required += ["l3"]
     optional = [] if require_network else ["network", "source"]
     if not require_source:
         required = [key for key in required if key != "source"]
         optional = [key for key in optional if key != "source"]
     _require_keys(manifest, required, "manifest", optional=optional)
-    if manifest["format"] not in FORMATS:
+    if fmt not in FORMATS:
         raise ManifestError(f"manifest.format must be one of {list(FORMATS)}, got {manifest['format']!r}")
     ekf = is_ekf(manifest)
     if not isinstance(manifest["robot"], str) or not manifest["robot"]:
@@ -127,6 +237,8 @@ def validate_manifest(manifest, *, require_network: bool = True, require_source:
     n = _integer(manifest["joint_count"], "manifest.joint_count")
     if n < 1:
         raise ManifestError(f"manifest.joint_count must be >= 1, got {n}")
+    if tool and n != 6:
+        raise ManifestError(f"manifest.joint_count must be 6 for tool-space formats, got {n}")
     home = manifest["home_rad"]
     if not isinstance(home, list) or len(home) != n:
         raise ManifestError(f"manifest.home_rad must be a list of {n} numbers")
@@ -138,37 +250,70 @@ def validate_manifest(manifest, *, require_network: bool = True, require_source:
     if manifest["history_order"] not in HISTORY_ORDERS:
         raise ManifestError(f"manifest.history_order must be one of {list(HISTORY_ORDERS)}, "
                             f"got {manifest['history_order']!r}")
+    if tool and manifest["history_order"] != "oldest_first":
+        raise ManifestError("tool-space bundles require history_order 'oldest_first'")
 
     obs = _require_mapping(manifest["observation"], "manifest.observation")
-    _require_keys(obs, OBSERVATION_KEYS_EKF if ekf else OBSERVATION_KEYS, "manifest.observation")
-    positive = ["blade_radius_m", "ball_radius_m", "velocity_scale", "joint_scale", "joint_velocity_scale"]
-    if ekf:
-        positive += ["std_scale_m", "age_scale_s", "age_max_s"]
+    if tool:
+        _require_keys(obs, OBSERVATION_KEYS_TOOL, "manifest.observation")
+        positive = ["blade_radius_m", "ball_radius_m", "velocity_scale", "position_scale", "rotation_scale",
+                    "linear_velocity_scale", "angular_velocity_scale"]
+        smoothing_keys = ("joint_velocity_smoothing",)
+        for key in positive:
+            if _number(obs[key], f"manifest.observation.{key}") <= 0:
+                raise ManifestError(f"manifest.observation.{key} must be > 0, got {obs[key]!r}")
         estimate_history = _integer(obs["estimate_history"], "manifest.observation.estimate_history")
         if estimate_history < 1:
             raise ManifestError(f"manifest.observation.estimate_history must be >= 1, got {estimate_history}")
-    for key in positive:
-        if _number(obs[key], f"manifest.observation.{key}") <= 0:
-            raise ManifestError(f"manifest.observation.{key} must be > 0, got {obs[key]!r}")
-    for key in (("joint_velocity_smoothing",) if ekf else ("fd_alpha", "joint_velocity_smoothing")):
+        integral_tau = _number(obs["integral_tau_s"], "manifest.observation.integral_tau_s")
+        if integral_tau <= 0:
+            raise ManifestError("manifest.observation.integral_tau_s must be > 0 for tool-space formats")
+    else:
+        _require_keys(obs, OBSERVATION_KEYS_EKF if ekf else OBSERVATION_KEYS, "manifest.observation")
+        positive = ["blade_radius_m", "ball_radius_m", "velocity_scale", "joint_scale", "joint_velocity_scale"]
+        if ekf:
+            positive += ["std_scale_m", "age_scale_s", "age_max_s"]
+            estimate_history = _integer(obs["estimate_history"], "manifest.observation.estimate_history")
+            if estimate_history < 1:
+                raise ManifestError(f"manifest.observation.estimate_history must be >= 1, got {estimate_history}")
+        smoothing_keys = ("joint_velocity_smoothing",) if ekf else ("fd_alpha", "joint_velocity_smoothing")
+        for key in positive:
+            if _number(obs[key], f"manifest.observation.{key}") <= 0:
+                raise ManifestError(f"manifest.observation.{key} must be > 0, got {obs[key]!r}")
+        if _number(obs["integral_tau_s"], "manifest.observation.integral_tau_s") < 0:
+            raise ManifestError("manifest.observation.integral_tau_s must be >= 0 (0 disables the integral input)")
+    for key in smoothing_keys:
         value = _number(obs[key], f"manifest.observation.{key}")
         if not 0.0 <= value <= 1.0:
             raise ManifestError(f"manifest.observation.{key} must be in [0, 1], got {value}")
     history = _integer(obs["action_history"], "manifest.observation.action_history")
     if history < 1:
         raise ManifestError(f"manifest.observation.action_history must be >= 1, got {history}")
-    if _number(obs["integral_tau_s"], "manifest.observation.integral_tau_s") < 0:
-        raise ManifestError("manifest.observation.integral_tau_s must be >= 0 (0 disables the integral input)")
 
     action = _require_mapping(manifest["action"], "manifest.action")
-    _require_keys(action, ACTION_KEYS, "manifest.action")
-    if _number(action["step_rad"], "manifest.action.step_rad") <= 0:
-        raise ManifestError(f"manifest.action.step_rad must be > 0, got {action['step_rad']!r}")
+    if delta:
+        _require_keys(action, ACTION_KEYS_TOOL_DELTA, "manifest.action")
+        for key in ("step", "bounds"):
+            values = action[key]
+            if not isinstance(values, list) or len(values) != 6:
+                raise ManifestError(f"manifest.action.{key} must be a list of 6 numbers")
+            for index, value in enumerate(values):
+                if _number(value, f"manifest.action.{key}[{index}]") <= 0:
+                    raise ManifestError(f"manifest.action.{key}[{index}] must be > 0")
+    else:
+        _require_keys(action, ACTION_KEYS, "manifest.action")
+        if _number(action["step_rad"], "manifest.action.step_rad") <= 0:
+            raise ManifestError(f"manifest.action.step_rad must be > 0, got {action['step_rad']!r}")
+        if _number(action["max_offset_rad"], "manifest.action.max_offset_rad") <= 0:
+            raise ManifestError("manifest.action.max_offset_rad must be > 0")
     ema = _number(action["ema"], "manifest.action.ema")
     if not 0.0 < ema <= 1.0:
         raise ManifestError(f"manifest.action.ema must be in (0, 1], got {ema}")
-    if _number(action["max_offset_rad"], "manifest.action.max_offset_rad") <= 0:
-        raise ManifestError("manifest.action.max_offset_rad must be > 0")
+
+    if tool:
+        _validate_tool_space(manifest["tool_space"], n, "manifest.tool_space")
+    if delta:
+        _validate_l3(manifest["l3"], "manifest.l3")
 
     if require_source and "source" in manifest:
         _require_mapping(manifest["source"], "manifest.source")
@@ -245,6 +390,14 @@ class PolicyBundle:
     @property
     def format(self) -> str:
         return self.manifest["format"]
+
+    @property
+    def is_tool_space(self) -> bool:
+        return is_tool_space(self.manifest)
+
+    @property
+    def is_tool_delta(self) -> bool:
+        return is_tool_delta(self.manifest)
 
     @property
     def robot(self) -> str:

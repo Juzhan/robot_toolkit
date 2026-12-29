@@ -22,13 +22,72 @@ from pathlib import Path
 
 import numpy as np
 
-from .bundle import FORMAT, FORMAT_EKF, PolicyBundle, observation_dim, validate_manifest
+from .bundle import (FORMAT, FORMAT_EKF, FORMAT_TOOL_DELTA, FORMAT_TOOL_JOINT, PolicyBundle, is_ekf,
+                     observation_dim, validate_manifest)
 
 PADDLE_CONSTANTS = ("HOME", "BLADE_RADIUS", "BALL_RADIUS", "DECISION_DT")
 POLICY_CONSTANTS = ("ACTION_STEP", "MAX_OFFSET", "ACTION_HISTORY", "FD_ALPHA", "INTEGRAL_TAU",
                     "INTEGRAL_FROM_START")
 POLICY_CONSTANTS_EKF = ("ACTION_STEP", "MAX_OFFSET", "ACTION_HISTORY", "ESTIMATE_HISTORY", "INTEGRAL_TAU",
                         "INTEGRAL_FROM_START", "VELOCITY_SCALE", "STD_SCALE", "AGE_SCALE", "AGE_MAX")
+TOOL_SCALE_CONSTANTS = ("ACTION_DIM", "ESTIMATE_HISTORY", "ACTION_HISTORY", "INTEGRAL_TAU", "VELOCITY_SCALE",
+                        "POSITION_SCALE", "ROTATION_SCALE", "LINEAR_VELOCITY_SCALE", "ANGULAR_VELOCITY_SCALE")
+POLICY_CONSTANTS_TOOL_JOINT = ("ACTION_STEP", "MAX_OFFSET") + TOOL_SCALE_CONSTANTS
+POLICY_CONSTANTS_TOOL_DELTA = ("STEP", "BOUNDS") + TOOL_SCALE_CONSTANTS
+TOOL_FEATURES = ["ball_position", "ball_velocity", "pose", "twist_scaled", "target", "integral"]
+TOOL_FEATURE_ASSIGNMENTS_COMMON = {
+    "on_blade": "ball.estimated_on_blade",
+    "ball_position": "on_blade[:, -1, :2] / BLADE_RADIUS",
+    "ball_velocity": "ball.estimated_velocity_blade[:, :2] / VELOCITY_SCALE",
+    "pose": "torch.cat((pose_offset[:, :3] / POSITION_SCALE, pose_offset[:, 3:] / ROTATION_SCALE), -1)",
+    "twist_scaled": "torch.cat((twist[:, :3] / LINEAR_VELOCITY_SCALE, twist[:, 3:] / ANGULAR_VELOCITY_SCALE), -1)",
+    "target": "torch.cat((target_offset[:, :3] / POSITION_SCALE, target_offset[:, 3:] / ROTATION_SCALE), -1)",
+    "integral": "leaky_integral(on_blade[:, :, :2] / BLADE_RADIUS, obs.simulation.time)",
+}
+TOOL_FEATURE_ASSIGNMENTS_JOINT = {
+    "joints": "joint_history[:, -1, :6]",
+    "reset_joints": "joint_history[:, 0, :6]",
+    "tool": "kinematics.controller(joints.dtype, joints.device)",
+    "pose_offset": "tool.measured_offset(joints)",
+    "twist": "tool.measured_twist(joints, arm.joint_velocity[:, :6])",
+    "home": "joints.new_tensor(HOME)",
+    "lower": "torch.maximum(home - MAX_OFFSET, limits[..., 0])",
+    "upper": "torch.minimum(home + MAX_OFFSET, limits[..., 1])",
+    "target_arm": "integrated_joint_target(history, obs.simulation.time, reset_joints, lower, upper)",
+    "target_offset": "tool.measured_offset(target_arm)",
+}
+TOOL_FEATURE_ASSIGNMENTS_DELTA = {
+    "pose_offset": "kinematics.measured_offset(carrier.position, carrier.orientation)",
+    "twist": "kinematics.measured_twist(carrier.position, carrier.orientation, carrier.linear_velocity, "
+             "carrier.angular_velocity)",
+    "target_offset": "integrated_target(history, obs.simulation.time)",
+}
+TOOL_JOINT_DECODE_STATEMENTS = (
+    "home = action.new_tensor(HOME)",
+    "arm = previous[robot][:, :6] + ACTION_STEP * action.clamp(-1.0, 1.0)",
+    "arm = torch.minimum(torch.maximum(arm, home - MAX_OFFSET), home + MAX_OFFSET)",
+    "arm = torch.minimum(torch.maximum(arm, limits[..., 0]), limits[..., 1])",
+)
+TOOL_DELTA_DECODE_STATEMENTS = (
+    "previous_offset = previous[name] if previous and name in previous else torch.zeros_like(action)",
+    "fresh = obs.simulation.time[:, 0] <= 0.5 * DECISION_DT",
+    "previous_offset = torch.where(fresh[:, None], torch.zeros_like(previous_offset), previous_offset)",
+    "step = action.new_tensor(STEP)",
+    "bounds = action.new_tensor(BOUNDS)",
+    "target_offset = (previous_offset + action.clamp(-1.0, 1.0) * step).clamp(-bounds, bounds)",
+)
+TOOL_INTEGRATED_JOINT_STATEMENTS = (
+    "steps = actions.clamp(-1.0, 1.0) * ACTION_STEP",
+    "return torch.minimum(torch.maximum(reset_joints + shift[:, 0], low[:, 0]), high[:, 0])",
+)
+TOOL_INTEGRATED_DELTA_STATEMENTS = (
+    "step = actions.new_tensor(STEP)",
+    "bounds = actions.new_tensor(BOUNDS)",
+    "return torch.minimum(torch.maximum(shift[:, 0], low[:, 0]), high[:, 0])",
+)
+L3_DEFAULTS = {"max_tilt": math.radians(10.0), "max_joint_step": 0.18, "damping": 0.02, "iterations": 16,
+               "null_gain": 0.0, "iteration_max_step": 0.35, "position_weight": 1.0,
+               "orientation_weight": 1.0}
 EKF_FEATURES = ["position", "velocity", "std", "age", "joints", "joint_velocity", "policy.output", "integral"]
 # features() statements the EKF controller implements (ast.unparse of each assignment's value).
 EKF_ASSIGNMENTS = {
@@ -75,6 +134,9 @@ def _const(node: ast.AST, where: str):
         return value if isinstance(node.op, ast.UAdd) else -value
     if isinstance(node, (ast.Tuple, ast.List)):
         return tuple(_const(element, where) for element in node.elts)
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "radians" \
+            and len(node.args) == 1 and not node.keywords:
+        return math.radians(float(_const(node.args[0], where)))
     if isinstance(node, ast.BinOp):
         left, right = _const(node.left, where), _const(node.right, where)
         if isinstance(node.op, ast.Add):
@@ -432,18 +494,387 @@ def resolve_weights(checkpoint: str | Path) -> Path:
     raise FileNotFoundError(f"checkpoint {path} does not exist")
 
 
+# --------------------------------------------------------------------------- tool-space layouts
+def _module_assignments(path: Path) -> dict:
+    if not path.is_file():
+        raise SnapshotError(f"training snapshot is missing {path}")
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except SyntaxError as error:
+        raise SnapshotError(f"{path}: cannot parse: {error}") from error
+    return {node.targets[0].id: node.value for node in tree.body
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)}
+
+
+class _Resolver:
+    """Evaluate the literal/pose-expression constants of a snapshot module without importing it."""
+
+    def __init__(self, assignments: dict, where: Path):
+        self.assignments = assignments
+        self.where = where
+        self.cache: dict = {}
+
+    def value(self, name: str):
+        if name in self.cache:
+            return self.cache[name]
+        if name not in self.assignments:
+            raise SnapshotError(f"{self.where}: missing constant {name}")
+        node = self.assignments[name]
+        self.cache[name] = node  # break cycles with a clear error on re-entry
+        try:
+            result = self._eval(node)
+        except SnapshotError:
+            raise
+        except Exception as error:  # noqa: BLE001 - report the expression
+            raise SnapshotError(f"{self.where}: cannot evaluate {name}: {error}") from error
+        self.cache[name] = result
+        return result
+
+    def has(self, name: str) -> bool:
+        return name in self.assignments
+
+    def _eval(self, node):
+        if isinstance(node, ast.Constant):
+            return node.value
+        if isinstance(node, ast.Name):
+            return self.value(node.id)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+            value = self._eval(node.operand)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise SnapshotError(f"{self.where}: unary operator on a non-number")
+            return value if isinstance(node.op, ast.UAdd) else -value
+        if isinstance(node, (ast.Tuple, ast.List)):
+            return tuple(self._eval(element) for element in node.elts)
+        if isinstance(node, ast.BinOp):
+            left, right = self._eval(node.left), self._eval(node.right)
+            if isinstance(node.op, ast.Add):
+                return left + right
+            if isinstance(node.op, ast.Sub):
+                return left - right
+            if isinstance(node.op, ast.Mult):
+                return left * right
+            if isinstance(node.op, ast.Div):
+                return left / right
+            if isinstance(node.op, ast.Pow):
+                return left ** right
+        if isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Name) and func.id == "compose_pose" and len(node.args) == 2 and not node.keywords:
+                from .kinematics import compose_pose
+
+                return compose_pose(self._eval(node.args[0]), self._eval(node.args[1]))
+            if isinstance(func, ast.Attribute) and func.attr == "radians" and len(node.args) == 1:
+                return math.radians(float(self._eval(node.args[0])))
+        raise SnapshotError(f"{self.where}: unsupported constant expression {ast.unparse(node)!r}")
+
+
+def reads_tool_space(policy_path: Path) -> str | None:
+    """Detect a 24-feature tool-space policy snapshot; returns its format or None."""
+    if not policy_path.is_file():
+        return None
+    try:
+        _, flat_call = _policy_functions(policy_path)
+    except SnapshotError:
+        return None
+    args = [ast.unparse(argument) for argument in flat_call.args]
+    if args != TOOL_FEATURES:
+        return None
+    assignments = _module_assignments(policy_path)
+    if "STEP" in assignments and "BOUNDS" in assignments:
+        return FORMAT_TOOL_DELTA
+    if "ACTION_STEP" in assignments and "MAX_OFFSET" in assignments:
+        return FORMAT_TOOL_JOINT
+    raise SnapshotError(f"{policy_path}: tool-space feature layout but neither joint (ACTION_STEP/MAX_OFFSET) "
+                        "nor tool-delta (STEP/BOUNDS) action constants were found")
+
+
+def _check_features_tool(policy_path: Path, fmt: str) -> None:
+    functions, flat_call = _policy_functions(policy_path)
+    args = [ast.unparse(argument) for argument in flat_call.args]
+    if args != TOOL_FEATURES:
+        raise SnapshotError(f"{policy_path}: features() flat(...) order is {args}, expected {TOOL_FEATURES}")
+    expected = dict(TOOL_FEATURE_ASSIGNMENTS_COMMON)
+    if fmt == FORMAT_TOOL_DELTA:
+        expected.update(TOOL_FEATURE_ASSIGNMENTS_DELTA)
+    else:
+        expected.update(TOOL_FEATURE_ASSIGNMENTS_JOINT)
+    features = functions["features"]
+    for name, expression in expected.items():
+        value = _assignment(features, name)
+        actual = None if value is None else ast.unparse(value)
+        if actual != expression:
+            raise SnapshotError(f"{policy_path}: features() {name} = {actual!r}, expected {expression!r}")
+    if fmt == FORMAT_TOOL_JOINT:
+        if not any(isinstance(node, ast.Attribute) and node.attr == "joint_limits" for node in ast.walk(features)):
+            raise SnapshotError(f"{policy_path}: features() does not read the arm joint_limits")
+    decode = functions.get("decode_action")
+    if decode is None:
+        raise SnapshotError(f"{policy_path}: no decode_action() function")
+    decode_statements = {ast.unparse(node) for node in decode.body}
+    required = TOOL_DELTA_DECODE_STATEMENTS if fmt == FORMAT_TOOL_DELTA else TOOL_JOINT_DECODE_STATEMENTS
+    missing = [line for line in required if line not in decode_statements]
+    if fmt == FORMAT_TOOL_JOINT:
+        if not any("joint_limits" in node for node in decode_statements):
+            missing.append("joint_limits clamp")
+    if missing:
+        raise SnapshotError(f"{policy_path}: decode_action() differs from the implemented decode: missing {missing}")
+    if fmt == FORMAT_TOOL_JOINT:
+        integrated = functions.get("integrated_joint_target")
+        required_statements = TOOL_INTEGRATED_JOINT_STATEMENTS
+    else:
+        integrated = functions.get("integrated_target")
+        required_statements = TOOL_INTEGRATED_DELTA_STATEMENTS
+    if integrated is None:
+        raise SnapshotError(f"{policy_path}: missing the action-history integrator function")
+    integrated_text = ast.unparse(integrated)
+    missing = [line for line in required_statements if line not in integrated_text]
+    if fmt == FORMAT_TOOL_JOINT and "actions.clamp(-1.0, 1.0) * ACTION_STEP" not in integrated_text:
+        missing.append("step scaling")
+    if missing:
+        raise SnapshotError(f"{policy_path}: action-history integrator differs from the implemented one: "
+                            f"missing {missing}")
+    integral = functions.get("leaky_integral")
+    if integral is None:
+        raise SnapshotError(f"{policy_path}: no leaky_integral() function")
+    statements = {ast.unparse(node) for node in integral.body}
+    missing = [line for line in EKF_INTEGRAL_STATEMENTS if line not in statements]
+    if missing:
+        raise SnapshotError(f"{policy_path}: leaky_integral() differs from the implemented IIR: missing {missing}")
+
+
+def _workspace_roots(run_dir: Path, experiment_dir: Path) -> list[Path]:
+    roots: list[Path] = []
+
+    def add(path: Path):
+        if path not in roots:
+            roots.append(path)
+
+    ancestors = []
+    for base in (run_dir, experiment_dir):
+        ancestors.extend((base, *base.parents))
+    manifest_path = run_dir / "snapshot" / "manifest.json"
+    if manifest_path.is_file():
+        original = json.loads(manifest_path.read_text(encoding="utf-8")).get("original_project")
+        if original:
+            ancestors.extend(Path(original).parents)
+    for ancestor in ancestors:
+        if (ancestor / "shared" / "tool_control").is_dir() or (ancestor / "shared" / "estimation").is_dir():
+            add(ancestor.resolve())
+    return roots
+
+
+def _normalise_links(links) -> list:
+    table = {"x": (1.0, 0.0, 0.0), "y": (0.0, 1.0, 0.0), "z": (0.0, 0.0, 1.0)}
+    normalised = []
+    for translation, quaternion, axis in links:
+        if isinstance(axis, str):
+            if axis.lower() not in table:
+                raise SnapshotError(f"unknown joint axis {axis!r}")
+            axis = table[axis.lower()]
+        if len(translation) != 3 or len(quaternion) != 4 or len(axis) != 3:
+            raise SnapshotError("chain links must be (translation[3], quaternion[4], axis[3])")
+        normalised.append((tuple(float(v) for v in translation), tuple(float(v) for v in quaternion),
+                           tuple(float(v) for v in axis)))
+    return normalised
+
+
+def _load_chain(roots: list[Path], chain_key: str):
+    """Chain links and joint limits from the training workspace's shared/tool_control/robots.py (fallback embedded)."""
+    names = {"piper_x": ("PIPER_X_LINKS", "PIPER_X_JOINT_LIMITS"),
+             "ur5": ("UR5E_LINKS", "UR5E_JOINT_LIMITS")}[chain_key]
+    for root in roots:
+        robots = root / "shared" / "tool_control" / "robots.py"
+        if not robots.is_file():
+            continue
+        assignments = _module_assignments(robots)
+        if all(name in assignments for name in names):
+            resolver = _Resolver(assignments, robots)
+            links = resolver.value(names[0])
+            limits = resolver.value(names[1])
+            return _normalise_links(links), [[float(lo), float(hi)] for lo, hi in limits]
+    from .kinematics import ROBOT_CHAINS
+
+    links, limits = ROBOT_CHAINS[chain_key]
+    return _normalise_links(links), [[float(lo), float(hi)] for lo, hi in limits]
+
+
+def _detect_chain(experiment_dir: Path) -> str:
+    text = ""
+    for name in ("kinematics.py", "paddle.py"):
+        path = experiment_dir / name
+        if path.is_file():
+            text += path.read_text(encoding="utf-8")
+    found = []
+    if "piper_x_chain" in text:
+        found.append("piper_x")
+    if "ur5e_chain" in text:
+        found.append("ur5")
+    if len(found) != 1:
+        raise SnapshotError(f"{experiment_dir}: cannot determine the kinematic chain "
+                            f"(piper_x_chain / ur5e_chain found in {found})")
+    return found[0]
+
+
+def _derive_l3(roots: list[Path], chain_key: str, blade_tool, home) -> dict:
+    """L3 ToolSpaceController parameters from the matching robot tilt-C project in the workspace."""
+    from .kinematics import SerialChain
+
+    candidates = []
+    for root in roots:
+        for path in sorted((root / "projects").glob("*/kinematics.py")):
+            try:
+                assignments = _module_assignments(path)
+                resolver = _Resolver(assignments, path)
+                if not resolver.has("BLADE_TOOL"):
+                    continue
+                candidate_tool = resolver.value("BLADE_TOOL")
+                if not np.allclose(np.asarray(candidate_tool[0], float), np.asarray(blade_tool[0], float), atol=1e-6) \
+                        or not np.allclose(np.asarray(candidate_tool[1], float), np.asarray(blade_tool[1], float),
+                                           atol=1e-6):
+                    continue
+                if not all(resolver.has(name) for name in ("MAX_JOINT_STEP", "IK_DAMPING", "IK_ITERATIONS",
+                                                           "NULL_GAIN")):
+                    continue
+                text = path.read_text(encoding="utf-8")
+                expected_call = f"{chain_key}_chain" if chain_key == "piper_x" else "ur5e_chain"
+                if expected_call not in text:
+                    continue
+                paddle = path.parent / "paddle.py"
+                if paddle.is_file():
+                    paddle_assign = _module_assignments(paddle)
+                    if "HOME" in paddle_assign:
+                        candidate_home = _Resolver(paddle_assign, paddle).value("HOME")
+                        if len(candidate_home) != len(home) or not np.allclose(
+                                np.asarray(candidate_home, float), np.asarray(home, float), atol=1e-3):
+                            continue
+                tree = ast.parse(text, filename=str(path))
+                call = None
+                for node in ast.walk(tree):
+                    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                            and node.func.id == "ToolSpaceController"):
+                        call = node
+                        break
+                if call is None:
+                    raise SnapshotError(f"{path}: no ToolSpaceController(...) call")
+                keywords = {}
+                for kw in call.keywords:
+                    if kw.arg not in ("max_tilt", "max_joint_step", "damping", "iterations", "null_gain",
+                                      "iteration_max_step", "position_weight", "orientation_weight"):
+                        continue
+                    keywords[kw.arg] = resolver._eval(kw.value)
+                l3 = dict(L3_DEFAULTS)
+                l3["max_joint_step"] = float(keywords.get("max_joint_step", resolver.value("MAX_JOINT_STEP")))
+                l3["damping"] = float(keywords.get("damping", resolver.value("IK_DAMPING")))
+                l3["iterations"] = int(keywords.get("iterations", resolver.value("IK_ITERATIONS")))
+                l3["null_gain"] = float(keywords.get("null_gain", resolver.value("NULL_GAIN")))
+                for key in ("max_tilt", "iteration_max_step", "position_weight", "orientation_weight"):
+                    if key in keywords:
+                        l3[key] = float(keywords[key])
+                candidates.append((path.parent.name, l3))
+            except (SnapshotError, KeyError, TypeError, ValueError):
+                continue
+    if not candidates:
+        raise SnapshotError(f"no robot tilt-C project kinematics.py with matching BLADE_TOOL/HOME and "
+                            f"ToolSpaceController parameters for chain {chain_key} under {[str(r) for r in roots]}")
+    preference = {"piper_x": ("my_scene_real_so101_tilt_c", "my_scene_real_so101_tilt_c_jointact"),
+                  "ur5": ("my_scene_ur5_tilt_c",)}[chain_key]
+    for name in preference:
+        for project, l3 in candidates:
+            if project == name:
+                return l3
+    if len({json.dumps(l3, sort_keys=True) for _, l3 in candidates}) == 1:
+        return candidates[0][1]
+    raise SnapshotError(f"ambiguous L3 parameters from {[project for project, _ in candidates]}")
+
+
+def _derive_tool_space(experiment_dir: Path, run_dir: Path, fmt: str, home: list[float]):
+    """Exported chain/tool/home pose (and L3 parameters for tool-delta) from the snapshot sources."""
+    from .kinematics import SerialChain
+
+    kin_path = experiment_dir / "kinematics.py"
+    if not kin_path.is_file():
+        raise SnapshotError(f"training snapshot is missing {kin_path}")
+    assignments = _module_assignments(kin_path)
+    paddle_path = experiment_dir / "paddle.py"
+    if "BLADE_TOOL" not in assignments and paddle_path.is_file():
+        # Arm-free projects keep the blade mount constants in paddle.py and import BLADE_TOOL in kinematics.py.
+        for key, value in _module_assignments(paddle_path).items():
+            if key in ("_ATTACHMENT", "_BAT_ATTACHMENT", "_BLADE_LOCAL", "BLADE_TOOL"):
+                assignments.setdefault(key, value)
+    resolver = _Resolver(assignments, kin_path)
+    if not resolver.has("BLADE_TOOL"):
+        if (resolver.has("_ATTACHMENT") or resolver.has("_BAT_ATTACHMENT")) and resolver.has("_BLADE_LOCAL"):
+            from .kinematics import compose_pose
+
+            attachment = resolver.value("_ATTACHMENT") if resolver.has("_ATTACHMENT") \
+                else resolver.value("_BAT_ATTACHMENT")
+            blade_tool = compose_pose(attachment, resolver.value("_BLADE_LOCAL"))
+        else:
+            raise SnapshotError(f"{kin_path}: no BLADE_TOOL / _ATTACHMENT+_BLADE_LOCAL")
+    else:
+        blade_tool = resolver.value("BLADE_TOOL")
+    blade_tool = (tuple(float(v) for v in blade_tool[0]), tuple(float(v) for v in blade_tool[1]))
+    chain_key = _detect_chain(experiment_dir)
+    roots = _workspace_roots(run_dir, experiment_dir)
+    links, limits = _load_chain(roots, chain_key)
+    chain = SerialChain(links, blade_tool)
+    position, rotation = chain.pose(np.asarray(home, dtype=float)[None])
+    home_position = [float(v) for v in position[0]]
+    home_rotation = [[float(v) for v in row] for row in rotation[0]]
+    kin_text = kin_path.read_text(encoding="utf-8")
+    if fmt == FORMAT_TOOL_DELTA and "CARRIER_HOME_ORIENTATION" in kin_text:
+        # Arm-free kinematics computes HOME from the carrier (link6) pose stored as a wxyz quaternion
+        # converted back to a matrix in float32; reproduce that exact feature HOME frame.
+        carrier_position, carrier_rotation = SerialChain(links, None).pose(np.asarray(home, dtype=float)[None])
+        matrix = carrier_rotation[0]
+        trace = float(matrix[0, 0] + matrix[1, 1] + matrix[2, 2])
+        w = 0.5 * math.sqrt(max(1.0 + trace, 1e-12))
+        safe = max(w, 1e-6)
+        quaternion = np.asarray([w, (matrix[2, 1] - matrix[1, 2]) / (4.0 * safe),
+                                 (matrix[0, 2] - matrix[2, 0]) / (4.0 * safe),
+                                 (matrix[1, 0] - matrix[0, 1]) / (4.0 * safe)], dtype=np.float32)
+        from .kinematics import quaternion_matrix
+
+        dt = np.float32
+        carrier_t = np.asarray(carrier_position[0], dtype=dt)
+        carrier_r = quaternion_matrix(quaternion[None])[0].astype(dt)
+        tool_t = np.asarray(blade_tool[0], dtype=dt)
+        tool_r = quaternion_matrix(np.asarray(blade_tool[1], dtype=dt)[None])[0].astype(dt)
+        home_position = [float(v) for v in (carrier_t + carrier_r @ tool_t)]
+        home_rotation = [[float(v) for v in row] for row in (carrier_r @ tool_r)]
+    tool_space = {
+        "chain": {
+            "links": [[list(translation), list(quaternion), list(axis)] for translation, quaternion, axis in links],
+            "tool": [list(blade_tool[0]), list(blade_tool[1])],
+        },
+        "joint_limits": limits,
+        "home_position": home_position,
+        "home_rotation": home_rotation,
+    }
+    robot = resolver.value("ROBOT") if resolver.has("ROBOT") else ("piper_x" if chain_key == "piper_x" else "ur5")
+    l3 = _derive_l3(roots, chain_key, blade_tool, home) if fmt == FORMAT_TOOL_DELTA else None
+    return tool_space, l3, str(robot)
+
+
 def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
     """Derive the deployment manifest (without ``network``/``source``) from the run's training snapshot.
 
     Returns ``(spec, weights_path, experiment_dir)``. Training constants are read from ``paddle.py`` and
     ``policy.py`` with ``ast``; ``action_ema`` and the robot entity from ``scene.yaml``. Nothing is
-    imported from the snapshot.
+    imported from the snapshot.  Tool-space policies additionally export their kinematic chain and
+    HOME blade pose (``tool_space``) and, for tool-delta actions, the L3 controller parameters (``l3``).
     """
     weights_path = resolve_weights(checkpoint)
-    _, experiment_dir = find_snapshot(weights_path)
+    run_dir, experiment_dir = find_snapshot(weights_path)
     paddle = _module_constants(experiment_dir / "paddle.py", PADDLE_CONSTANTS)
-    ekf = reads_estimator(experiment_dir / "policy.py")
-    policy = _module_constants(experiment_dir / "policy.py", POLICY_CONSTANTS_EKF if ekf else POLICY_CONSTANTS)
+    policy_path = experiment_dir / "policy.py"
+    tool_format = reads_tool_space(policy_path)
+    ekf = reads_estimator(policy_path)
+    if tool_format is not None:
+        constants = POLICY_CONSTANTS_TOOL_DELTA if tool_format == FORMAT_TOOL_DELTA else POLICY_CONSTANTS_TOOL_JOINT
+        policy = _module_constants(policy_path, constants)
+    else:
+        policy = _module_constants(policy_path, POLICY_CONSTANTS_EKF if ekf else POLICY_CONSTANTS)
     scene, entities = _parse_scene(experiment_dir / "scene.yaml")
 
     home = paddle["HOME"]
@@ -455,27 +886,59 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) \
                 or float(value) <= 0:
             raise SnapshotError(f"{experiment_dir / 'paddle.py'}: {key} must be a positive number, got {value!r}")
-    for key in ("ACTION_STEP", "MAX_OFFSET"):
-        value = policy[key]
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) \
-                or float(value) <= 0:
-            raise SnapshotError(f"{experiment_dir / 'policy.py'}: {key} must be a positive number, got {value!r}")
-    for key in (("VELOCITY_SCALE", "STD_SCALE", "AGE_SCALE", "AGE_MAX") if ekf else ()):
-        value = policy[key]
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) \
-                or float(value) <= 0:
-            raise SnapshotError(f"{experiment_dir / 'policy.py'}: {key} must be a positive number, got {value!r}")
-    if not ekf:
-        value = policy["FD_ALPHA"]
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0.0 <= float(value) <= 1.0:
-            raise SnapshotError(f"{experiment_dir / 'policy.py'}: FD_ALPHA must be in [0, 1], got {value!r}")
-    if isinstance(policy["INTEGRAL_TAU"], bool) or not isinstance(policy["INTEGRAL_TAU"], (int, float)) \
-            or float(policy["INTEGRAL_TAU"]) <= 0:
-        raise SnapshotError(f"{experiment_dir / 'policy.py'}: INTEGRAL_TAU must be > 0 because features() "
-                            "includes the leaky integral")
-    if policy["INTEGRAL_FROM_START"] is not True:
-        raise SnapshotError(f"{experiment_dir / 'policy.py'}: INTEGRAL_FROM_START={policy['INTEGRAL_FROM_START']!r} "
-                            "is not supported (the controller integrates from the reset)")
+    if tool_format is not None:
+        if policy["ACTION_DIM"] != 6:
+            raise SnapshotError(f"{policy_path}: ACTION_DIM must be 6, got {policy['ACTION_DIM']!r}")
+        for key in ("VELOCITY_SCALE", "POSITION_SCALE", "ROTATION_SCALE", "LINEAR_VELOCITY_SCALE",
+                    "ANGULAR_VELOCITY_SCALE"):
+            value = policy[key]
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) \
+                    or float(value) <= 0:
+                raise SnapshotError(f"{policy_path}: {key} must be a positive number, got {value!r}")
+        if isinstance(policy["INTEGRAL_TAU"], bool) or not isinstance(policy["INTEGRAL_TAU"], (int, float)) \
+                or float(policy["INTEGRAL_TAU"]) <= 0:
+            raise SnapshotError(f"{policy_path}: INTEGRAL_TAU must be > 0 because features() includes the "
+                                "leaky integral")
+        if tool_format == FORMAT_TOOL_DELTA:
+            for key in ("STEP", "BOUNDS"):
+                values = policy[key]
+                if not isinstance(values, (tuple, list)) or len(values) != 6 or any(
+                        isinstance(value, bool) or not isinstance(value, (int, float))
+                        or not math.isfinite(float(value)) or float(value) <= 0 for value in values):
+                    raise SnapshotError(f"{policy_path}: {key} must be six positive numbers, got {values!r}")
+            if any(float(step) > float(bound) for step, bound in zip(policy["STEP"], policy["BOUNDS"])):
+                raise SnapshotError(f"{policy_path}: STEP must not exceed BOUNDS on any axis")
+        else:
+            for key in ("ACTION_STEP", "MAX_OFFSET"):
+                value = policy[key]
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) \
+                        or float(value) <= 0:
+                    raise SnapshotError(f"{policy_path}: {key} must be a positive number, got {value!r}")
+        estimate_history = policy["ESTIMATE_HISTORY"]
+        if isinstance(estimate_history, bool) or not isinstance(estimate_history, int) or estimate_history < 1:
+            raise SnapshotError(f"{policy_path}: ESTIMATE_HISTORY must be a positive integer")
+    else:
+        for key in ("ACTION_STEP", "MAX_OFFSET"):
+            value = policy[key]
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) \
+                    or float(value) <= 0:
+                raise SnapshotError(f"{experiment_dir / 'policy.py'}: {key} must be a positive number, got {value!r}")
+        for key in (("VELOCITY_SCALE", "STD_SCALE", "AGE_SCALE", "AGE_MAX") if ekf else ()):
+            value = policy[key]
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) \
+                    or float(value) <= 0:
+                raise SnapshotError(f"{experiment_dir / 'policy.py'}: {key} must be a positive number, got {value!r}")
+        if not ekf:
+            value = policy["FD_ALPHA"]
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0.0 <= float(value) <= 1.0:
+                raise SnapshotError(f"{experiment_dir / 'policy.py'}: FD_ALPHA must be in [0, 1], got {value!r}")
+        if isinstance(policy["INTEGRAL_TAU"], bool) or not isinstance(policy["INTEGRAL_TAU"], (int, float)) \
+                or float(policy["INTEGRAL_TAU"]) <= 0:
+            raise SnapshotError(f"{experiment_dir / 'policy.py'}: INTEGRAL_TAU must be > 0 because features() "
+                                "includes the leaky integral")
+        if policy["INTEGRAL_FROM_START"] is not True:
+            raise SnapshotError(f"{experiment_dir / 'policy.py'}: INTEGRAL_FROM_START={policy['INTEGRAL_FROM_START']!r} "
+                                "is not supported (the controller integrates from the reset)")
     history = policy["ACTION_HISTORY"]
     if isinstance(history, bool) or not isinstance(history, int) or history < 1:
         raise SnapshotError(f"{experiment_dir / 'policy.py'}: ACTION_HISTORY must be a positive integer, "
@@ -517,17 +980,41 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
         raise SnapshotError(f"{experiment_dir / 'scene.yaml'}: policy period {period} != "
                             f"paddle.py DECISION_DT {paddle['DECISION_DT']}")
 
-    obs_attrs = (_check_features_ekf if ekf else _check_features)(experiment_dir / "policy.py")
-    robots = [entity["name"] for entity in entities if entity.get("kind") == "robot"]
-    if len(robots) != 1:
-        raise SnapshotError(f"{experiment_dir / 'scene.yaml'}: expected one robot entity, found {robots}")
-    robot = robots[0]
-    if robot not in obs_attrs:
-        raise SnapshotError(f"{experiment_dir / 'policy.py'}: expected obs.{robot} (the scene.yaml robot entity), "
-                            f"found obs attributes {sorted(obs_attrs)}")
+    if tool_format is not None:
+        _check_features_tool(policy_path, tool_format)
+        tool_space, l3, robot = _derive_tool_space(experiment_dir, run_dir, tool_format, home)
+    else:
+        obs_attrs = (_check_features_ekf if ekf else _check_features)(policy_path)
+        robots = [entity["name"] for entity in entities if entity.get("kind") == "robot"]
+        if len(robots) != 1:
+            raise SnapshotError(f"{experiment_dir / 'scene.yaml'}: expected one robot entity, found {robots}")
+        robot = robots[0]
+        if robot not in obs_attrs:
+            raise SnapshotError(f"{experiment_dir / 'policy.py'}: expected obs.{robot} (the scene.yaml robot entity), "
+                                f"found obs attributes {sorted(obs_attrs)}")
 
     n = len(home)
-    if ekf:
+    if tool_format is not None:
+        observation = {
+            "blade_radius_m": float(paddle["BLADE_RADIUS"]),
+            "ball_radius_m": float(paddle["BALL_RADIUS"]),
+            "velocity_scale": float(policy["VELOCITY_SCALE"]),
+            "position_scale": float(policy["POSITION_SCALE"]),
+            "rotation_scale": float(policy["ROTATION_SCALE"]),
+            "linear_velocity_scale": float(policy["LINEAR_VELOCITY_SCALE"]),
+            "angular_velocity_scale": float(policy["ANGULAR_VELOCITY_SCALE"]),
+            "joint_velocity_smoothing": JOINT_VELOCITY_SMOOTHING,
+            "action_history": int(history),
+            "integral_tau_s": float(policy["INTEGRAL_TAU"]),
+            "estimate_history": int(policy["ESTIMATE_HISTORY"]),
+        }
+        if tool_format == FORMAT_TOOL_DELTA:
+            action = {"step": [float(v) for v in policy["STEP"]], "bounds": [float(v) for v in policy["BOUNDS"]],
+                      "ema": float(action_ema)}
+        else:
+            action = {"step_rad": float(policy["ACTION_STEP"]), "ema": float(action_ema),
+                      "max_offset_rad": float(policy["MAX_OFFSET"])}
+    elif ekf:
         observation = {
             "blade_radius_m": float(paddle["BLADE_RADIUS"]),
             "ball_radius_m": float(paddle["BALL_RADIUS"]),
@@ -542,6 +1029,11 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
             "integral_tau_s": float(policy["INTEGRAL_TAU"]),
             "estimate_history": int(policy["ESTIMATE_HISTORY"]),
         }
+        action = {
+            "step_rad": float(policy["ACTION_STEP"]),
+            "ema": float(action_ema),
+            "max_offset_rad": float(policy["MAX_OFFSET"]),
+        }
     else:
         observation = {
             "blade_radius_m": float(paddle["BLADE_RADIUS"]),
@@ -554,22 +1046,26 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
             "action_history": int(history),
             "integral_tau_s": float(policy["INTEGRAL_TAU"]),
         }
+        action = {
+            "step_rad": float(policy["ACTION_STEP"]),
+            "ema": float(action_ema),
+            "max_offset_rad": float(policy["MAX_OFFSET"]),
+        }
     spec = {
-        "format": FORMAT_EKF if ekf else FORMAT,
+        "format": tool_format if tool_format is not None else (FORMAT_EKF if ekf else FORMAT),
         "robot": robot,
         "joint_count": n,
         "home_rad": home,
         "decision_dt_s": float(paddle["DECISION_DT"]),
         "history_order": "oldest_first",
         "observation": observation,
-        "action": {
-            "step_rad": float(policy["ACTION_STEP"]),
-            "ema": float(action_ema),
-            "max_offset_rad": float(policy["MAX_OFFSET"]),
-        },
+        "action": action,
     }
+    if tool_format is not None:
+        spec["tool_space"] = tool_space
+        if l3 is not None:
+            spec["l3"] = l3
     return spec, weights_path, experiment_dir
-
 
 # --------------------------------------------------------------------------- estimator (EKF policies)
 def _load_yaml(path: Path) -> dict:
@@ -738,7 +1234,7 @@ def policy_from_checkpoint(checkpoint: str | Path, estimation_source: str | Path
         "snapshot": str(experiment_dir),
     }
     validate_manifest(spec)
-    if spec["format"] != FORMAT_EKF:
+    if not is_ekf(spec):
         return PolicyBundle(spec, layers)
     from .estimator import validate_estimator_spec
 

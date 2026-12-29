@@ -219,9 +219,9 @@ class EkfJointDeltaController(JointDeltaController):
         self.max_blind_s = float(max_blind_s)
         observation = bundle.observation
         self.ball_radius_scale = float(observation["blade_radius_m"])
-        self.std_scale = float(observation["std_scale_m"])
-        self.age_scale = float(observation["age_scale_s"])
-        self.age_max = float(observation["age_max_s"])
+        self.std_scale = float(observation.get("std_scale_m", 1.0))
+        self.age_scale = float(observation.get("age_scale_s", 1.0))
+        self.age_max = float(observation.get("age_max_s", 1.0))
         self.estimate_history = int(observation["estimate_history"])
         super().__init__(bundle, lower, upper, shift)
         self.estimator = build_estimator(self.spec, bundle.estimation_dir)

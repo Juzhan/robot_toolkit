@@ -12,6 +12,7 @@ deploy mount; bundles without an estimator use ``JointDeltaController`` unchange
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -26,7 +27,8 @@ import numpy as np
 
 from .ball import (DEFAULT_HSV_HI, DEFAULT_HSV_LO, RgbdBallDetector, WristBallDetector,
                    skin_pixels, view_angle_deg)
-from .bundle import PolicyBundle, resolve_deploy, resolve_repo_path
+from .bundle import (FORMAT_TOOL_DELTA, FORMAT_TOOL_JOINT, PolicyBundle, resolve_deploy,
+                     resolve_repo_path)
 from .controller import JointDeltaController
 
 HAND_CLEAR_PX = 8000          # skin px in the whole wrist image: ~1.5k with no hand, ~60k with one
@@ -354,7 +356,14 @@ def _load_external_geometry(deploy: DeployConfig, joint_count: int, K: np.ndarra
 
 
 def make_controller(bundle: PolicyBundle, deploy: DeployConfig, geometry: Geometry, lower, upper):
-    """``EkfJointDeltaController`` for a bundle with an estimator, else ``JointDeltaController``."""
+    """Controller for the bundle format: joint delta, EKF joint delta, or tool-space EKF."""
+    if bundle.format in (FORMAT_TOOL_JOINT, FORMAT_TOOL_DELTA):
+        from .toolspace import ToolSpaceEkfController
+
+        T_control_blade = geometry.T_control_blade if geometry.T_control_blade is not None else np.eye(4)
+        return ToolSpaceEkfController(bundle, lower, upper, geometry.home_shift,
+                                      T_control_blade=T_control_blade,
+                                      max_blind_s=deploy.estimator.max_blind_s)
     if bundle.estimator is None:
         return JointDeltaController(bundle, lower, upper, geometry.home_shift)
     from .estimator import EkfJointDeltaController
@@ -549,6 +558,109 @@ def setup_gripper(station, gripper: GripperConfig, summary: dict) -> float | Non
     return None
 
 
+def _sha256_file(path: Path) -> str | None:
+    if path is None or not Path(path).is_file():
+        return None
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _deploy_digest(deploy: DeployConfig) -> str:
+    payload = deploy.__dict__
+
+    def encode(value):
+        if isinstance(value, np.ndarray):
+            return value.tolist()
+        if isinstance(value, Path):
+            return str(value)
+        if isinstance(value, dict):
+            return {str(key): encode(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [encode(item) for item in value]
+        return value
+
+    return hashlib.sha256(json.dumps(encode(payload), sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _bundle_digest(bundle: PolicyBundle) -> dict:
+    directory = Path(bundle.path) if bundle.path is not None else None
+    files = {}
+    if directory is not None:
+        for name in ("policy.json", "actor.npz", "estimator.json"):
+            digest = _sha256_file(directory / name)
+            if digest is not None:
+                files[name] = digest
+        estimator = bundle.estimator
+        if estimator is not None and bundle.estimation_dir is not None:
+            for name in estimator["code"]["files"]:
+                digest = _sha256_file(Path(bundle.estimation_dir) / name)
+                if digest is not None:
+                    files[f"estimation/{name}"] = digest
+    combined = hashlib.sha256()
+    for name in sorted(files):
+        combined.update(name.encode())
+        combined.update(files[name].encode())
+    return {"sha256": combined.hexdigest(), "files": files}
+
+
+def _column(values, width=None, dtype=np.float32):
+    array = np.asarray([v for v in values if v is not None], dtype=float)
+    if array.size == 0:
+        return np.full((len(values), width or 0), np.nan, dtype=dtype)
+    width = width or array.shape[1]
+    out = np.full((len(values), width), np.nan, dtype=dtype)
+    for index, value in enumerate(values):
+        if value is not None:
+            out[index, : width] = np.asarray(value, dtype=float).ravel()[:width]
+    return out
+
+
+def _write_records_npz(directory: Path, records: list[dict], obs_dim: int) -> Path:
+    """Dense per-tick arrays (compact float32/float64 NPZ next to the compact jsonl)."""
+    count = len(records)
+    scalars = lambda key, default=np.nan: np.asarray(
+        [record.get(key, default) if record.get(key, default) is not None else default for record in records],
+        dtype=float)
+    arrays = {
+        "tick": np.arange(count, dtype=np.int64),
+        "t_s": scalars("t_s"),
+        "state_t": scalars("state_t"),
+        "frame_t": scalars("frame_t"),
+        "image_age_s": scalars("image_age_s"),
+        "tick_dt_s": scalars("tick_dt_s"),
+        "observe_ms": scalars("observe_ms"),
+        "compute_ms": scalars("compute_ms"),
+        "tick_ms": scalars("tick_ms"),
+        "blocked": np.asarray([record.get("would_command") is None for record in records], dtype=bool),
+        "ball_seen": np.asarray([record.get("ball", {}).get("status") == "seen" for record in records], dtype=bool),
+        "clipped": np.asarray([bool(record.get("clipped", False)) for record in records], dtype=bool),
+        "features": _column([record.get("features") for record in records], obs_dim),
+        "raw_action": _column([record.get("raw_action") for record in records], 6),
+        "action": _column([record.get("action") for record in records], 6),
+        "would_command": _column([record.get("would_command") for record in records], 6),
+        "sent": _column([record.get("sent") for record in records], 6),
+        "tool_target_offset": _column([record.get("tool_target_offset") for record in records], 6),
+        "l3_joint_targets": _column([record.get("l3_joint_targets") for record in records], 6),
+        "q": _column([record.get("q") for record in records], 6),
+        "qd": _column([record.get("qd") for record in records], 6),
+        "qd_raw": _column([record.get("qd_raw") for record in records], 6),
+        "qd_station": _column([record.get("state_qd") for record in records], 6),
+        "ball_on_blade_m": _column([record.get("ball", {}).get("on_blade_m") for record in records], 3),
+        "ekf_on_blade_m": _column([(record.get("ekf") or {}).get("on_blade_m") for record in records], 3),
+        "ekf_velocity_blade_m_s": _column([(record.get("ekf") or {}).get("velocity_blade_m_s")
+                                          for record in records], 3),
+        "ekf_std_blade_m": _column([(record.get("ekf") or {}).get("std_blade_m") for record in records], 3),
+        "ekf_age_s": np.asarray([(record.get("ekf") or {}).get("age_s", np.nan) if record.get("ekf")
+                                 else np.nan for record in records], dtype=float),
+    }
+    path = directory / "records.npz"
+    np.savez_compressed(path, **arrays)
+    return path
+
+
 def _terminate(signum, frame):
     raise KeyboardInterrupt(f"signal {signum}")
 
@@ -588,16 +700,38 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
     directory.mkdir(parents=True, exist_ok=True)
     manifest = bundle.manifest
     home = bundle.home_rad + geometry.home_shift
+    from .. import __version__ as toolkit_version
+
+    bundle_digest = _bundle_digest(bundle)
+    station_url = url or os.environ.get("ROBOT_STATION_URL") or deploy.station_url
+    metadata = {
+        "bundle": str(bundle.path) if bundle.path else None,
+        "bundle_sha256": bundle_digest["sha256"],
+        "bundle_files": bundle_digest["files"],
+        "deploy_config": str(deploy.path) if deploy.path else None,
+        "deploy_sha256": (_sha256_file(deploy.path) if deploy.path and Path(deploy.path).is_file()
+                          else _deploy_digest(deploy)),
+        "calibration": str(deploy.calibration),
+        "calibration_sha256": _sha256_file(deploy.calibration),
+        "mount": str(deploy.mount) if deploy.mount else None,
+        "mount_sha256": _sha256_file(deploy.mount) if deploy.mount else None,
+        "home_rad": home.tolist(),
+        "home_shift_rad": geometry.home_shift.tolist(),
+        "format": bundle.format,
+        "robot_toolkit_version": toolkit_version,
+        "station_url": station_url,
+    }
     summary = {"directory": str(directory), "live": bool(live), "standby": bool(standby), "stop_reason": None,
                "targets_sent": 0, "bundle": str(bundle.path) if bundle.path else None,
                "spec": manifest,
                "deploy": str(deploy.path) if deploy.path else None, "robot": bundle.robot,
                "layers": bundle.layers, "history_order": bundle.history_order,
-               "max_offset_rad": float(bundle.action["max_offset_rad"]),
+               "max_offset_rad": (None if bundle.action.get("max_offset_rad") is None
+                                  else float(bundle.action["max_offset_rad"])),
                "camera": deploy.camera, "camera_kind": geometry.camera_kind,
                "T_camera_blade": geometry.T_camera_blade.tolist(), "view_angle_deg": angle,
                "home_shift_rad": geometry.home_shift.tolist(), "home_rad": home.tolist(),
-               "target_lpf_s": deploy.target_lpf_s}
+               "target_lpf_s": deploy.target_lpf_s, "metadata": metadata}
     if bundle.estimator is not None:
         summary["estimator"] = {"spec": bundle.estimator, "estimation_dir": str(bundle.estimation_dir),
                                 "max_blind_s": deploy.estimator.max_blind_s,
@@ -608,6 +742,12 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
     def session(client) -> None:
         status = client.call("station.status")
         limits = client.call("station.joint_limits")
+        metadata["station"] = {
+            "url": station_url, "toolkit_version": toolkit_version, "status": status,
+            "joint_limits": {"lower": np.asarray(limits["lower"], float).tolist(),
+                             "upper": np.asarray(limits["upper"], float).tolist(),
+                             "margin_rad": float(limits["margin_rad"])},
+        }
         margin = float(limits["margin_rad"])
         lower = np.asarray(limits["lower"], float) + margin
         upper = np.asarray(limits["upper"], float) - margin
@@ -668,7 +808,12 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
             return state, frame
 
         home_blade_z = None
-        if T_control_blade is not None:
+        if hasattr(controller, "home_blade_matrix"):
+            try:
+                home_blade_z = float(controller.home_blade_matrix()[2, 3])
+            except Exception:  # noqa: BLE001 - safety stop disabled when FK is unavailable
+                home_blade_z = None
+        elif T_control_blade is not None:
             try:
                 home_blade_z = float((control_pose(home) @ T_control_blade)[2, 3])
             except Exception:  # noqa: BLE001 - safety stop disabled when FK is unavailable
@@ -785,8 +930,11 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
                       "Ctrl+C to stop). A lost ball sends the arm home and it waits for the next one.", flush=True)
             elif live:
                 print(f"servo holding HOME; throw or drop the ball on the paddle (within {wait:.0f} s)", flush=True)
+            last_loop_now = None
             while True:
                 now = clock()
+                loop_dt_s = None if last_loop_now is None else now - last_loop_now
+                last_loop_now = now
                 if standby:
                     if now - started >= seconds:
                         summary["stop_reason"] = "session_time_limit"
@@ -820,9 +968,13 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
                         summary["stop_reason"] = f"joint_offset {offset:.3f} rad from HOME"
                         break
                 if (deploy.max_blade_lift_m is not None and home_blade_z is not None
-                        and state.get("T_world_control") is not None):
-                    blade_lift = float((np.asarray(state["T_world_control"], float) @ T_control_blade)[2, 3]
-                                       - home_blade_z)
+                        and (state.get("T_world_control") is not None or hasattr(controller, "blade_pose"))):
+                    if hasattr(controller, "blade_pose"):
+                        blade_position, _ = controller.blade_pose(state)
+                        blade_z = float(blade_position[2])
+                    else:
+                        blade_z = float((np.asarray(state["T_world_control"], float) @ T_control_blade)[2, 3])
+                    blade_lift = blade_z - home_blade_z
                     if blade_lift > deploy.max_blade_lift_m:
                         summary["stop_reason"] = f"blade_lift {blade_lift:.3f} m above HOME"
                         break
@@ -833,18 +985,35 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
                     detection["capture_lag_s"] = observed - frame["t_local"]
                 else:
                     detection = detector.detect(rgb)
+                sim_clock = state.get("timestamp_clock") == "simulation"
                 if estimating:
-                    now = clock()
-                    age = now - frame_t
-                    if not 0.0 <= age <= deploy.estimator.max_image_age_s:
-                        age = deploy.estimator.fallback_image_age_s
+                    if sim_clock:
+                        # A simulated station advances one decision per read on a sim clock; frame
+                        # stamps are wall times, so fuse the frame one decision old in sim time.
+                        now = float(state["t"])
+                        age = bundle.decision_dt_s
+                    else:
+                        now = clock()
+                        age = now - frame_t
+                        if not 0.0 <= age <= deploy.estimator.max_image_age_s:
+                            age = deploy.estimator.fallback_image_age_s
                     record = controller.step(state, frame_t, detection, now=now, image_age_s=age)
                 else:
                     record = controller.step(state, frame_t, detection)
                 record["observe_ms"] = (observed - began) * 1000
                 record["compute_ms"] = (time.perf_counter() - observed) * 1000
-                record.update({"t_s": clock() - (engaged or started), "image_age_s": clock() - frame_t,
-                               "gripper_width_m": width_now})
+                record.update({"tick": tick, "t_s": clock() - (engaged or started), "state_t": state.get("t"),
+                               "frame_t": frame_t,
+                               "image_age_s": (bundle.decision_dt_s if sim_clock else clock() - frame_t),
+                               "sim_clock": bool(sim_clock), "tick_dt_s": loop_dt_s,
+                               "gripper_width_m": width_now, "qd": controller.qd.tolist(),
+                               "qd_raw": np.asarray(getattr(controller, "qd_raw", controller.qd), float).tolist(),
+                               "qd_source": ("station" if getattr(controller, "qd_from_station", False)
+                                             else "finite_difference")})
+                if state.get("qd") is not None:
+                    qd_station = np.asarray(state["qd"], float).ravel()
+                    if qd_station.size >= bundle.joint_count and np.isfinite(qd_station).all():
+                        record["state_qd"] = qd_station[: bundle.joint_count].tolist()
                 if saved < 6 and tick % 30 == 1:
                     cv2.imwrite(str(directory / f"{prefix}_{tick:04d}.png"), detector.overlay(rgb, detection))
                     saved += 1
@@ -891,8 +1060,9 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
                     continue
                 lost, lost_since = 0, None
                 target = np.asarray(record["would_command"])
-                target = np.clip(target, home - float(bundle.action["max_offset_rad"]),
-                                 home + float(bundle.action["max_offset_rad"]))
+                if bundle.action.get("max_offset_rad") is not None:
+                    target = np.clip(target, home - float(bundle.action["max_offset_rad"]),
+                                     home + float(bundle.action["max_offset_rad"]))
                 target = np.clip(target, safe_lower, safe_upper)
                 record["clipped"] = bool(np.any(target != np.asarray(record["would_command"])))
                 if deploy.target_lpf_s:
@@ -954,6 +1124,7 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
             with (directory / "run.jsonl").open("x", encoding="utf-8") as output:
                 for record in records:
                     output.write(json.dumps(record, allow_nan=False, default=float) + "\n")
+            summary["records_npz"] = str(_write_records_npz(directory, records, bundle.obs_dim))
             (directory / "summary.json").write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
             print(json.dumps({k: v for k, v in summary.items() if k != "T_camera_blade"}, indent=2, default=str),
                   flush=True)

@@ -34,15 +34,15 @@ class JointDeltaController:
         self.blade_r = float(self.obs["blade_radius_m"])
         self.velocity_scale = float(self.obs["velocity_scale"])
         self.fd_alpha = float(self.obs.get("fd_alpha", 0.0))  # the EKF format has no FdVel
-        self.joint_scale = float(self.obs["joint_scale"])
-        self.joint_velocity_scale = float(self.obs["joint_velocity_scale"])
-        self.qd_alpha = float(self.obs["joint_velocity_smoothing"])
+        self.joint_scale = float(self.obs.get("joint_scale", 1.0))
+        self.joint_velocity_scale = float(self.obs.get("joint_velocity_scale", 1.0))
+        self.qd_alpha = float(self.obs.get("joint_velocity_smoothing", 0.0))
         self.history = int(self.obs["action_history"])
         self.history_order = bundle.history_order
         self.integral_tau = float(self.obs["integral_tau_s"])
-        self.step_rad = float(self.act["step_rad"])
+        self.step_rad = float(self.act.get("step_rad", 0.0))
         self.action_ema = float(self.act["ema"])
-        self.max_offset = float(self.act["max_offset_rad"])
+        self.max_offset = float(self.act.get("max_offset_rad", 0.0))
         self.shift = np.zeros(self.n) if shift is None else np.asarray(shift, float)
         if self.shift.shape != (self.n,):
             raise ValueError(f"shift must have {self.n} values, got shape {self.shift.shape}")
@@ -65,6 +65,8 @@ class JointDeltaController:
         self.fd_p: np.ndarray | None = None
         self.fd_v = np.zeros(2)
         self.qd = np.zeros(self.n)
+        self.qd_raw = np.zeros(self.n)
+        self.qd_from_station = False
         self.q_prev = None
         self.target: np.ndarray | None = None
         self.ball_state = None
@@ -107,11 +109,32 @@ class JointDeltaController:
         return np.concatenate([position, measured[2:3]]), False
 
     def update_joint_velocity(self, state: dict) -> np.ndarray:
-        """Smoothed finite-difference joint velocity from consecutive ``state["q"]``/``state["t"]``."""
+        """Smoothed joint velocity used by the observation.
+
+        ``state["qd"]`` (the station's driver joint velocity, when the station provides it) is preferred;
+        otherwise (or when it is missing/non-finite) the velocity is a smoothed finite difference of
+        consecutive ``state["q"]``/``state["t"]`` (EMA weight ``joint_velocity_smoothing``).  Both paths
+        apply the same low-pass, so the feature noise is comparable on a station that reports qd.
+        """
         q = np.asarray(state["q"], float)
         t = float(state["t"])
-        if self.q_prev is not None and t > self.q_prev[0]:
-            self.qd = (1.0 - self.qd_alpha) * self.qd + self.qd_alpha * (q - self.q_prev[1]) / max(t - self.q_prev[0], 1e-3)
+        driver = state.get("qd")
+        raw = None
+        if driver is not None:
+            driver = np.asarray(driver, float).ravel()
+            if driver.shape[0] >= self.n and np.isfinite(driver[: self.n]).all():
+                raw = driver[: self.n].copy()
+        self.qd_from_station = raw is not None
+        if raw is None:
+            if self.q_prev is not None and t > self.q_prev[0]:
+                raw = (q - self.q_prev[1]) / max(t - self.q_prev[0], 1e-3)
+            else:
+                raw = np.zeros(self.n)
+        self.qd_raw = raw.copy()
+        if self.qd_alpha > 0:
+            self.qd = (1.0 - self.qd_alpha) * self.qd + self.qd_alpha * raw
+        else:
+            self.qd = raw.copy()
         self.q_prev = (t, q)
         return q
 
@@ -156,7 +179,8 @@ class JointDeltaController:
         """Network + action filter + integrated target for one observation vector; fills ``record``."""
         if self.target is None:
             self.target = q - self.shift
-        raw = np.clip(self.bundle.forward(obs), -1.0, 1.0).astype(np.float32)
+        raw_net = self.bundle.forward(obs).astype(np.float32)
+        raw = np.clip(raw_net, -1.0, 1.0)
         self.filtered = self.action_ema * raw + (1.0 - self.action_ema) * self.filtered
         action = self.filtered.astype(np.float32)
         target = self.target + action * self.step_rad
@@ -169,6 +193,7 @@ class JointDeltaController:
         command = self.target + self.shift
         if not np.isfinite(command).all():
             raise ValueError("policy produced non-finite values")
-        record.update({"features": obs.tolist(), "action": action.tolist(), "would_command": command.tolist(),
+        record.update({"features": obs.tolist(), "raw_action": raw_net.tolist(), "action": action.tolist(),
+                       "would_command": command.tolist(),
                        "max_step_rad": float(np.max(np.abs(command - q)))})
         return record
