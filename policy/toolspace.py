@@ -17,6 +17,12 @@ robot's measured joints/FK (training: ``my_scene_real_so101_tilt_c_jointact`` an
      6-DoF increment history (clamped to +/-BOUNDS);
 6. leaky integral of the filtered ball position (u, w) / BLADE_RADIUS (2).
 
+The opt-in ``observation.layout: "joint_only"`` (``my_scene_real_so101_tilt_c_jointact_q_fd_noblade``)
+omits blocks 3-5 and emits 24 inputs in the order ``ekf_on_blade[uw] / blade_radius`` (2),
+``ekf_velocity_blade[uw] / velocity_scale`` (2), ``joint_target_offset / joint_scale`` (6, carried
+joint target from the state, no FK), ``leaky_integral`` (2), ``joint_offset / joint_scale`` (6) and
+``qd * joint_velocity_scale`` (6); it requires the carried target state and FD+EMA joint velocity.
+
 The action decode:
 - ``tool_space_ekf_v1``: 6 joint increments, identical to ``joint_delta_ekf_v1`` (ACTION_STEP,
   action EMA, HOME +/- MAX_OFFSET and joint limits);
@@ -35,7 +41,7 @@ from __future__ import annotations
 import math
 import numpy as np
 
-from .bundle import ManifestError, PolicyBundle, is_tool_delta, is_tool_space
+from .bundle import ManifestError, PolicyBundle, is_tool_delta, is_tool_space, uses_joint_only_layout
 from .controller import JointDeltaController
 from .estimator import EkfJointDeltaController, leaky_integral, quaternion_wxyz
 from .kinematics import SerialChain, ToolSpaceController, quaternion_matrix, rotation_vector
@@ -183,14 +189,18 @@ class ToolSpaceEkfController(EkfJointDeltaController):
             self.tool = ToolSpaceController(self.chain, bundle.home_rad, self.limits_lower, self.limits_upper,
                                             dtype=self.dtype, **l3_params)
             self.l3_tool = self.tool
-        self.position_scale = float(bundle.observation["position_scale"])
-        self.rotation_scale = float(bundle.observation["rotation_scale"])
-        self.linear_velocity_scale = float(bundle.observation["linear_velocity_scale"])
-        self.angular_velocity_scale = float(bundle.observation["angular_velocity_scale"])
+        self.joint_only = uses_joint_only_layout(bundle.manifest)
+        if not self.joint_only:
+            self.position_scale = float(bundle.observation["position_scale"])
+            self.rotation_scale = float(bundle.observation["rotation_scale"])
+            self.linear_velocity_scale = float(bundle.observation["linear_velocity_scale"])
+            self.angular_velocity_scale = float(bundle.observation["angular_velocity_scale"])
         if self.is_delta:
             self.action_step = np.asarray(bundle.action["step"], dtype=np.float32)
             self.action_bounds = np.asarray(bundle.action["bounds"], dtype=np.float32)
         self.joint_features = bool(bundle.observation.get("joint_features", False))
+        if self.joint_only and (self.is_delta or not self.joint_features):
+            raise ManifestError("joint_only layout requires tool_space_ekf_v1 with joint_features")
         if self.joint_features and self.is_delta:
             raise ManifestError("joint_features is only supported for tool_space_ekf_v1")
         self.target_source = str(bundle.observation.get("target_source", "history"))
@@ -295,13 +305,24 @@ class ToolSpaceEkfController(EkfJointDeltaController):
         ball_velocity = estimate.velocity_blade[:, :2] / self.velocity_scale
         q_policy = np.asarray(q_policy, float).reshape(-1)[: self.n].astype(self.dtype)
         qd = np.asarray(self.qd, float).reshape(-1)[: self.n].astype(self.dtype)
+        history = self._history_tensor()
+        elapsed = torch.tensor([[steps * self.dt]], dtype=torch.float32)
+        integral = leaky_integral(on_blade[:, :, :2] / blade_radius, elapsed, self.dt, self.integral_tau)
+        q_policy_t = torch.tensor(q_policy[None], dtype=torch.float32)
+        home_t = q_policy_t.new_tensor(self.home.tolist())
+        joint_offset = (q_policy_t - home_t) / self.joint_scale
+        joint_velocity = torch.tensor(self.qd[None], dtype=torch.float32) * self.joint_velocity_scale
+        if self.joint_only:
+            target_arm = q_policy if self.target is None else np.asarray(self.target, float).reshape(-1)[: self.n]
+            target_arm_t = torch.tensor(np.asarray(target_arm, dtype=np.float32)[None], dtype=torch.float32)
+            target_joint = (target_arm_t - home_t) / self.joint_scale
+            return torch.cat([ball_position, ball_velocity, target_joint, integral, joint_offset,
+                              joint_velocity], -1)[0].numpy().astype(np.float32)
         if self.is_delta:
             pose_offset, twist = self._delta_pose_twist(q_policy, qd)
         else:
             pose_offset = self.tool.measured_offset(q_policy[None])[0]
             twist = self.tool.measured_twist(q_policy[None], qd[None])[0]
-        history = self._history_tensor()
-        elapsed = torch.tensor([[steps * self.dt]], dtype=torch.float32)
         if self.is_delta:
             target_offset_t = integrated_target(history, elapsed, self.action_step, self.action_bounds, self.dt)
             target_offset = target_offset_t[0].numpy().astype(np.float32)
@@ -329,12 +350,8 @@ class ToolSpaceEkfController(EkfJointDeltaController):
                                   twist[:, 3:] / self.angular_velocity_scale), -1)
         target = torch.cat((target_offset[:, :3] / self.position_scale,
                             target_offset[:, 3:] / self.rotation_scale), -1)
-        integral = leaky_integral(on_blade[:, :, :2] / blade_radius, elapsed, self.dt, self.integral_tau)
         parts = [ball_position, ball_velocity, pose, twist_scaled, target, integral]
         if self.joint_features:
-            q_policy_t = torch.tensor(q_policy[None], dtype=torch.float32)
-            joint_offset = (q_policy_t - q_policy_t.new_tensor(self.home.tolist())) / self.joint_scale
-            joint_velocity = torch.tensor(self.qd[None], dtype=torch.float32) * self.joint_velocity_scale
             parts.extend([joint_offset, joint_velocity])
         return torch.cat(parts, -1)[0].numpy().astype(np.float32)
 

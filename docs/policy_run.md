@@ -160,6 +160,17 @@ the scene history) against `update_joint_velocity`; the controller forces finite
 (`auto`/`finite_difference`), refuses `qd_source: "station"`, and uses zero raw velocity on the
 first tick after reset.
 
+`my_scene_real_so101_tilt_c_jointact_q_fd_noblade` (noblade) sets the opt-in
+`observation.layout: "joint_only"` on `tool_space_ekf_v1`: the redundant blade-space blocks
+(measured blade pose offset, blade twist, tool-space target offset) are omitted and the 24 inputs are
+`ekf_on_blade[uw]/blade_radius (2)`, `ekf_velocity_blade[uw]/velocity_scale (2)`,
+`joint_target_offset/joint_scale (6, (carried target - HOME)/0.2 rad)`, `leaky_integral (2)`,
+`joint_offset/joint_scale (6)`, `qd*joint_velocity_scale (6)`. The layout requires
+`joint_features: true`, `target_source: "state"` and `joint_velocity_source: "finite_difference"`;
+the manifest carries no tool-space offset/velocity scales, and the controller computes the target
+block from the same carried joint target (`self.target`) and the joint blocks from the same
+FD+EMA `qd` as `tcjqfd`. Bundles without `observation.layout` keep the tool-space layout above.
+
 `pose_offset` is FK of the measured joints relative to HOME in HOME blade axes; `twist` is
 `J(q) qd` at the blade expressed in HOME axes; the target feature reconstructs the command target
 from the 300-frame filtered action history (joint targets from the reset pose with the clamped

@@ -25,7 +25,8 @@ torch = pytest.importorskip("torch")
 yaml = pytest.importorskip("yaml")
 cv2 = pytest.importorskip("cv2")
 
-from robot_toolkit.policy.bundle import ManifestError, PolicyBundle  # noqa: E402
+from robot_toolkit.policy.bundle import (ManifestError, PolicyBundle, observation_dim,  # noqa: E402
+                                         observation_layout, validate_manifest)
 from robot_toolkit.policy.estimator import quaternion_wxyz  # noqa: E402
 from robot_toolkit.policy.export import export_checkpoint  # noqa: E402
 from robot_toolkit.policy.kinematics import SerialChain, ToolSpaceController  # noqa: E402
@@ -38,11 +39,13 @@ TILT_PROJECT = RLINF / "projects" / "my_scene_real_so101_tilt_c_jointact"
 TILT_Q_PROJECT = RLINF / "projects" / "my_scene_real_so101_tilt_c_jointact_q"
 TILT_TGT_PROJECT = RLINF / "projects" / "my_scene_real_so101_tilt_c_jointact_q_tgt"
 TILT_FD_PROJECT = RLINF / "projects" / "my_scene_real_so101_tilt_c_jointact_q_fd"
+TILT_NOBLADE_PROJECT = RLINF / "projects" / "my_scene_real_so101_tilt_c_jointact_q_fd_noblade"
 FLOAT_PROJECT = RLINF / "projects" / "paddle_float_balance"
 TILT_SCENE = RLINF / "projects" / "my_scene_real_so101_tilt_c"
 pytestmark = pytest.mark.skipif(
     not (TILT_PROJECT / "policy.py").is_file() or not (TILT_Q_PROJECT / "policy.py").is_file()
     or not (TILT_TGT_PROJECT / "policy.py").is_file() or not (TILT_FD_PROJECT / "policy.py").is_file()
+    or not (TILT_NOBLADE_PROJECT / "policy.py").is_file()
     or not (FLOAT_PROJECT / "policy.py").is_file() or not (ESTIMATION / "ball_adapter.py").is_file(),
     reason="needs the rlinf training workspace")
 
@@ -184,13 +187,14 @@ def test_export_tool_space_bundles_and_refuse_mismatch(tmp_path):
                                                        (TILT_Q_PROJECT, "tilt_q", "tool_space_ekf_v1", False),
                                                        (TILT_TGT_PROJECT, "tilt_tgt", "tool_space_ekf_v1", False),
                                                        (TILT_FD_PROJECT, "tilt_fd", "tool_space_ekf_v1", False),
+                                                       (TILT_NOBLADE_PROJECT, "tilt_noblade", "tool_space_ekf_v1", False),
                                                        (FLOAT_PROJECT, "float", "tool_space_ekf_tooldelta_v1", True)):
         obs_dim = 36 if name in ("tilt_q", "tilt_tgt", "tilt_fd") else 24
         run, checkpoint, _ = _make_run(tmp_path, project, name, seed=1, hidden=16, obs_dim=obs_dim)
         spec, _, _ = derive_spec(checkpoint)
         assert spec["format"] == expected_format
         assert spec["observation"]["estimate_history"] == 300
-        assert spec["observation"]["action_history"] == (0 if name in ("tilt_tgt", "tilt_fd") else 300)
+        assert spec["observation"]["action_history"] == (0 if name in ("tilt_tgt", "tilt_fd", "tilt_noblade") else 300)
         assert spec["tool_space"]["chain"]["links"] and len(spec["tool_space"]["joint_limits"]) == 6
         if expect_l3:
             assert spec["l3"]["max_joint_step"] == 0.18 and spec["l3"]["iterations"] == 16
@@ -202,19 +206,36 @@ def test_export_tool_space_bundles_and_refuse_mismatch(tmp_path):
             assert spec["action"]["step"][:3] == [0.012, 0.012, 0.020]
         else:
             assert spec["action"]["step_rad"] == 0.04 and spec["action"]["max_offset_rad"] == 0.35
-        if name in ("tilt_q", "tilt_tgt", "tilt_fd"):
+        if name in ("tilt_q", "tilt_tgt", "tilt_fd", "tilt_noblade"):
             assert spec["observation"]["joint_features"] is True
             assert spec["observation"]["joint_scale"] == 0.2
             assert spec["observation"]["joint_velocity_scale"] == 0.1
         else:
             assert "joint_features" not in spec["observation"]
-        if name in ("tilt_tgt", "tilt_fd"):
+        if name in ("tilt_tgt", "tilt_fd", "tilt_noblade"):
             assert spec["observation"]["target_source"] == "state"
             assert spec["observation"]["action_history"] == 0
         else:
             assert "target_source" not in spec["observation"]
             assert spec["observation"]["action_history"] == 300
-        if name == "tilt_fd":
+        if name == "tilt_noblade":
+            assert spec["observation"]["layout"] == "joint_only"
+            assert "position_scale" not in spec["observation"]
+            assert "rotation_scale" not in spec["observation"]
+            assert "linear_velocity_scale" not in spec["observation"]
+            assert "angular_velocity_scale" not in spec["observation"]
+            template = dict(spec, network={"activation": "tanh", "layers": [obs_dim, 16, 16, 6]})
+            assert validate_manifest({**template, "observation": dict(spec["observation"])},
+                                     require_source=False)["observation"]["layout"] == "joint_only"
+            for change in ({"target_source": "history"}, {"joint_velocity_source": "default"},
+                           {"joint_features": False}, {"layout": "other"},
+                           {"position_scale": 0.02}):
+                bad = dict(template, observation={**spec["observation"], **change})
+                with pytest.raises(ManifestError):
+                    validate_manifest(bad, require_source=False)
+        else:
+            assert "layout" not in spec["observation"]
+        if name in ("tilt_fd", "tilt_noblade"):
             assert spec["observation"]["joint_velocity_source"] == "finite_difference"
             assert spec["observation"]["joint_history"] == 64
             assert spec["observation"]["joint_velocity_smoothing"] == 0.3
@@ -232,18 +253,29 @@ def test_export_tool_space_bundles_and_refuse_mismatch(tmp_path):
         experiment = run / "snapshot" / "source" / "_experiment_test"
         policy_path = experiment / "policy.py"
         original = policy_path.read_text()
-        policy_path.write_text(original.replace("pose_offset[:, :3] / POSITION_SCALE",
-                                                "pose_offset[:, :3] / (POSITION_SCALE * 2)", 1))
-        with pytest.raises(SnapshotError):
-            derive_spec(checkpoint)
-        policy_path.write_text(original)
-        if name == "tilt_tgt":
+        if name == "tilt_noblade":
+            assert not any(line.startswith(("POSITION_SCALE", "ROTATION_SCALE", "LINEAR_VELOCITY_SCALE",
+                                            "ANGULAR_VELOCITY_SCALE")) for line in original.splitlines())
+            policy_path.write_text(original.replace("target_joint = (target_arm - joints.new_tensor(HOME)) / "
+                                                    "JOINT_POSITION_SCALE",
+                                                    "target_joint = (target_arm - joints.new_tensor(HOME)) / "
+                                                    "(JOINT_POSITION_SCALE * 2)", 1))
+            with pytest.raises(SnapshotError):
+                derive_spec(checkpoint)
+            policy_path.write_text(original)
+        else:
+            policy_path.write_text(original.replace("pose_offset[:, :3] / POSITION_SCALE",
+                                                    "pose_offset[:, :3] / (POSITION_SCALE * 2)", 1))
+            with pytest.raises(SnapshotError):
+                derive_spec(checkpoint)
+            policy_path.write_text(original)
+        if name in ("tilt_tgt", "tilt_fd", "tilt_noblade"):
             policy_path.write_text(original.replace("target = base + ACTION_STEP * action",
                                                     "target = base + 2 * ACTION_STEP * action", 1))
             with pytest.raises(SnapshotError):
                 derive_spec(checkpoint)
             policy_path.write_text(original)
-        if name == "tilt_fd":
+        if name in ("tilt_fd", "tilt_noblade"):
             policy_path.write_text(original.replace("QD_ALPHA = 0.3", "QD_ALPHA = 0.4", 1))
             with pytest.raises(SnapshotError, match="QD_ALPHA"):
                 derive_spec(checkpoint)
@@ -626,6 +658,130 @@ def test_joint_tool_space_fd_velocity_match_training(tmp_path):
                               float(np.abs(np.asarray(record["would_command"]) - target[0, :6].numpy()).max()))
     print("tcjqfd parity:", worst, "blocks", block_worst)
     assert worst["features"] < 1e-5 and worst["raw"] < 1e-5 and worst["action"] < 1e-5 and worst["target"] < 1e-5
+
+
+def test_joint_only_tool_space_match_training(tmp_path):
+    run, checkpoint, model = _make_run(tmp_path, TILT_NOBLADE_PROJECT, "noblade_parity", seed=41,
+                                       hidden=32, obs_dim=24, out_gain=0.01)
+    bundle = export_checkpoint(checkpoint, tmp_path / "bundle_noblade")
+    assert bundle.manifest["observation"]["layout"] == "joint_only"
+    assert bundle.manifest["observation"]["joint_features"] is True
+    assert bundle.manifest["observation"]["target_source"] == "state"
+    assert bundle.manifest["observation"]["joint_velocity_source"] == "finite_difference"
+    assert bundle.manifest["observation"]["joint_history"] == 64
+    assert bundle.manifest["observation"]["joint_velocity_smoothing"] == 0.3
+    assert bundle.layers == [24, 32, 32, 6]
+    assert bundle.describe_obs() == (
+        "24 = ekf_on_blade[uw]/blade_radius (2) + ekf_velocity_blade[uw]/velocity_scale (2) + "
+        "joint_target_offset/joint_scale (6) + leaky_integral (2) + joint_offset/joint_scale (6) + "
+        "qd*joint_velocity_scale (6)")
+    policy, observation, _, estimators, history = _tilt_training(TILT_NOBLADE_PROJECT.name)
+    from shared.tool_control import piper_x_chain
+    from shared.tool_control.robots import PIPER_X_JOINT_LIMITS
+
+    tilt_kin = importlib.import_module("projects.my_scene_real_so101_tilt_c_jointact_q_fd_noblade.kinematics")
+    chain = piper_x_chain(tilt_kin.BLADE_TOOL, dtype=torch.float64)
+    home = np.asarray(bundle.home_rad, float)
+    lower = np.asarray([a for a, _ in PIPER_X_JOINT_LIMITS], float)
+    upper = np.asarray([b for _, b in PIPER_X_JOINT_LIMITS], float)
+    controller = ToolSpaceEkfController(bundle, lower, upper, np.zeros(6),
+                                        T_control_blade=_pose_matrix(tilt_kin.BLADE_TOOL),
+                                        qd_source="finite_difference")
+    controller.reset()
+    limits = torch.tensor([[[a, b] for a, b in PIPER_X_JOINT_LIMITS]], dtype=torch.float32)
+    runtime = _estimator_runtime(estimators, TILT_NOBLADE_PROJECT / "scene.yaml", history)
+    est_window = history.HistoryWindow(torch.zeros(1, 3), policy.ESTIMATE_HISTORY)
+    joint_window = history.HistoryWindow(torch.zeros(1, 6), policy.JOINT_HISTORY)
+    integrator = policy.TargetIntegrator()
+    executor_output = torch.zeros(1, 8)
+    output = torch.zeros(1, 6)
+    ema = bundle.action["ema"]
+    rng = np.random.default_rng(29)
+    worst = {"features": 0.0, "raw": 0.0, "action": 0.0, "target": 0.0}
+    blocks = [(0, 2), (2, 4), (4, 10), (10, 12), (12, 18), (18, 24)]
+    block_worst = np.zeros(len(blocks))
+    reset_tick = 330
+    for k in range(360):
+        if k == reset_tick:
+            controller.reset()
+            runtime.models["ball"].reset(None, time=0.0)
+            est_window.reset()
+            joint_window.reset()
+            output = torch.zeros_like(output)
+            executor_output = torch.zeros_like(executor_output)
+            episode_t = 0.0
+            q = home + 0.05 * np.sin(0.3 * np.arange(6))
+        else:
+            episode_t = (k if k < reset_tick else k - reset_tick) * DT
+            q = home + 0.06 * np.sin(0.8 * episode_t + np.arange(6))
+        joint_window.push(torch.tensor(q[None], dtype=torch.float32))
+        ball = np.array([0.03 * math.sin(1.1 * episode_t), -0.02 * math.cos(0.8 * episode_t), 0.02])
+        ball[:2] += rng.normal(0.0, 0.002, 2)
+        if k == 40:
+            ball[0] += 0.04
+        state = {"q": q.tolist(), "t": 100.0 + episode_t, "T_world_control": np.eye(4).tolist()}
+        record = controller.step(state, 100.0 + episode_t, {"status": "seen", "on_blade_m": ball.tolist()},
+                                 now=100.0 + episode_t, image_age_s=0.0)
+        assert record["would_command"] is not None, record.get("blocked")
+        position, rotation = chain.pose(torch.tensor([q], dtype=torch.float64))
+        blade = np.eye(4)
+        blade[:3, :3], blade[:3, 3] = rotation[0].numpy(), position[0].numpy()
+        orientation = quaternion_wxyz(blade[:3, :3])
+        measured = blade[:3, :3] @ ball + blade[:3, 3]
+        runtime.update("ball", None, torch.tensor(blade[None, :3, 3], dtype=torch.float32),
+                       torch.tensor(orientation[None], dtype=torch.float32),
+                       measured_position=torch.tensor(measured[None], dtype=torch.float32))
+        est_window.push(runtime.read("ball", "estimated_on_blade"))
+        obs = observation.PolicyObs({
+            "ball.estimated_on_blade": est_window.buffer,
+            "ball.estimated_velocity_blade": runtime.read("ball", "estimated_velocity_blade"),
+            "piper_x.joint_position": joint_window.buffer,
+            "piper_x.joint_velocity": torch.tensor(controller.qd[None], dtype=torch.float32),
+            "executor.output": executor_output,
+            "simulation.time": torch.tensor([[episode_t]], dtype=torch.float32),
+        })
+        with torch.no_grad():
+            features = policy.features(obs)
+            raw = model.net(features)
+            output = ema * raw + (1.0 - ema) * output
+            executor_obs = observation.ExecutorObs({
+                "piper_x.joint_position": torch.tensor(q[None], dtype=torch.float32),
+                "piper_x.joint_limits": limits,
+                "policy.output": output,
+                "simulation.time": torch.tensor([[episode_t]], dtype=torch.float32),
+            })
+            executor_output = integrator(executor_obs)
+            target = policy.decode_action(executor_output, executor_obs)["piper_x"]
+        assert features.shape[1] == 24
+        diff = np.abs(np.asarray(record["features"]) - features[0].numpy())
+        worst["features"] = max(worst["features"], float(diff.max()))
+        for index, (a, b) in enumerate(blocks):
+            block_worst[index] = max(block_worst[index], float(diff[a:b].max()))
+        runner_raw = bundle.forward(np.asarray(record["features"], np.float32))
+        worst["raw"] = max(worst["raw"], float(np.abs(runner_raw - raw[0].numpy()).max()))
+        worst["action"] = max(worst["action"],
+                              float(np.abs(np.asarray(record["action"]) - output[0].numpy()).max()))
+        worst["target"] = max(worst["target"],
+                              float(np.abs(np.asarray(record["would_command"]) - target[0, :6].numpy()).max()))
+    print("noblade parity:", worst, "blocks", block_worst)
+    assert worst["features"] < 1e-5 and worst["raw"] < 1e-5 and worst["action"] < 1e-5 and worst["target"] < 1e-5
+
+
+def test_joint_only_manifest_validation():
+    joint_only = {"format": "tool_space_ekf_v1", "joint_count": 6, "observation": {
+        "layout": "joint_only", "joint_features": True, "target_source": "state",
+        "joint_velocity_source": "finite_difference"}}
+    assert observation_dim(joint_only) == 24
+    assert observation_layout(joint_only) == [
+        ("ekf_on_blade[uw]/blade_radius", 2), ("ekf_velocity_blade[uw]/velocity_scale", 2),
+        ("joint_target_offset/joint_scale", 6), ("leaky_integral", 2),
+        ("joint_offset/joint_scale", 6), ("qd*joint_velocity_scale", 6)]
+    # The tool-space layout is the default and unchanged; joint_only rejects blade-space scales.
+    assert observation_dim({"format": "tool_space_ekf_v1", "joint_count": 6, "observation": {}}) == 24
+    assert observation_dim({"format": "tool_space_ekf_v1", "joint_count": 6,
+                            "observation": {"joint_features": True}}) == 36
+    del joint_only["observation"]["joint_features"]
+    assert observation_dim(joint_only) == 24
 
 
 def test_tool_delta_features_actions_and_l3_match_training(tmp_path):

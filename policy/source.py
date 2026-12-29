@@ -37,9 +37,28 @@ TOOL_JOINT_STATE_CONSTANTS = ("JOINT_POSITION_SCALE", "JOINT_VELOCITY_SCALE")
 POLICY_CONSTANTS_TOOL_TARGET_STATE = tuple(key for key in POLICY_CONSTANTS_TOOL_JOINT
                                            if key != "ACTION_HISTORY") + TOOL_JOINT_STATE_CONSTANTS
 POLICY_CONSTANTS_TOOL_TARGET_STATE_FD = POLICY_CONSTANTS_TOOL_TARGET_STATE + ("JOINT_HISTORY", "QD_ALPHA")
+POLICY_CONSTANTS_TOOL_JOINT_ONLY_FD = (("ACTION_STEP", "MAX_OFFSET", "ACTION_DIM", "ESTIMATE_HISTORY",
+                                        "INTEGRAL_TAU", "VELOCITY_SCALE") + TOOL_JOINT_STATE_CONSTANTS
+                                       + ("JOINT_HISTORY", "QD_ALPHA"))
 POLICY_CONSTANTS_TOOL_DELTA = ("STEP", "BOUNDS") + TOOL_SCALE_CONSTANTS
 TOOL_FEATURES = ["ball_position", "ball_velocity", "pose", "twist_scaled", "target", "integral"]
 TOOL_FEATURES_JOINT_STATE = TOOL_FEATURES + ["joint_offset", "joint_velocity"]
+TOOL_FEATURES_JOINT_ONLY = ["ball_position", "ball_velocity", "target_joint", "integral", "joint_offset",
+                            "joint_velocity"]
+TOOL_FEATURE_ASSIGNMENTS_JOINT_ONLY_FD = {
+    "on_blade": "ball.estimated_on_blade",
+    "ball_position": "on_blade[:, -1, :2] / BLADE_RADIUS",
+    "ball_velocity": "ball.estimated_velocity_blade[:, :2] / VELOCITY_SCALE",
+    "joint_history": "arm.joint_position",
+    "joints": "joint_history[:, -1, :6]",
+    "velocity": "filtered_joint_velocity(joint_history[..., :6])",
+    "reset": "obs.simulation.time[:, 0] <= DECISION_DT / 2",
+    "target_arm": "torch.where(reset[:, None], joints, obs.executor.output[:, :6])",
+    "target_joint": "(target_arm - joints.new_tensor(HOME)) / JOINT_POSITION_SCALE",
+    "integral": "leaky_integral(on_blade[:, :, :2] / BLADE_RADIUS, obs.simulation.time)",
+    "joint_offset": "(joints - joints.new_tensor(HOME)) / JOINT_POSITION_SCALE",
+    "joint_velocity": "velocity * JOINT_VELOCITY_SCALE",
+}
 TOOL_FEATURE_ASSIGNMENTS_COMMON = {
     "on_blade": "ball.estimated_on_blade",
     "ball_position": "on_blade[:, -1, :2] / BLADE_RADIUS",
@@ -628,15 +647,27 @@ class _Resolver:
         raise SnapshotError(f"{self.where}: unsupported constant expression {ast.unparse(node)!r}")
 
 
-def reads_joint_features(policy_path: Path) -> bool:
-    """True when the snapshot's tool-space features append joint_offset and joint_velocity (36 values)."""
+def reads_joint_only(policy_path: Path) -> bool:
+    """True when the snapshot's tool-space features use the 24-value joint-only layout (no blade-space blocks)."""
     if not policy_path.is_file():
         return False
     try:
         _, flat_call = _policy_functions(policy_path)
     except SnapshotError:
         return False
-    return [ast.unparse(argument) for argument in flat_call.args] == TOOL_FEATURES_JOINT_STATE
+    return [ast.unparse(argument) for argument in flat_call.args] == TOOL_FEATURES_JOINT_ONLY
+
+
+def reads_joint_features(policy_path: Path) -> bool:
+    """True when the snapshot's tool-space features include the joint_offset/joint_velocity blocks."""
+    if not policy_path.is_file():
+        return False
+    try:
+        _, flat_call = _policy_functions(policy_path)
+    except SnapshotError:
+        return False
+    return [ast.unparse(argument) for argument in flat_call.args] in (TOOL_FEATURES_JOINT_STATE,
+                                                                     TOOL_FEATURES_JOINT_ONLY)
 
 
 def reads_fd_joint_velocity(policy_path: Path) -> bool:
@@ -674,13 +705,13 @@ def reads_tool_space(policy_path: Path) -> str | None:
     except SnapshotError:
         return None
     args = [ast.unparse(argument) for argument in flat_call.args]
-    if args not in (TOOL_FEATURES, TOOL_FEATURES_JOINT_STATE):
+    if args not in (TOOL_FEATURES, TOOL_FEATURES_JOINT_STATE, TOOL_FEATURES_JOINT_ONLY):
         return None
     assignments = _module_assignments(policy_path)
     if "STEP" in assignments and "BOUNDS" in assignments:
-        if args == TOOL_FEATURES_JOINT_STATE:
-            raise SnapshotError(f"{policy_path}: the joint_offset/joint_velocity feature block is only "
-                                "implemented for tool_space_ekf_v1 (joint action), not tool-delta")
+        if args in (TOOL_FEATURES_JOINT_STATE, TOOL_FEATURES_JOINT_ONLY):
+            raise SnapshotError(f"{policy_path}: the joint feature layout is only implemented for "
+                                "tool_space_ekf_v1 (joint action), not tool-delta")
         return FORMAT_TOOL_DELTA
     if "ACTION_STEP" in assignments and "MAX_OFFSET" in assignments:
         return FORMAT_TOOL_JOINT
@@ -734,23 +765,30 @@ def _check_fd_joint_velocity(policy_path: Path) -> None:
 
 
 def _check_features_tool(policy_path: Path, fmt: str, joint_features: bool = False,
-                         target_state: bool = False, fd_velocity: bool = False) -> None:
+                         target_state: bool = False, fd_velocity: bool = False,
+                         joint_only: bool = False) -> None:
     functions, flat_call = _policy_functions(policy_path)
     args = [ast.unparse(argument) for argument in flat_call.args]
-    expected_args = TOOL_FEATURES_JOINT_STATE if joint_features else TOOL_FEATURES
+    if joint_only:
+        expected_args = TOOL_FEATURES_JOINT_ONLY
+    else:
+        expected_args = TOOL_FEATURES_JOINT_STATE if joint_features else TOOL_FEATURES
     if args != expected_args:
         raise SnapshotError(f"{policy_path}: features() flat(...) order is {args}, expected {expected_args}")
-    expected = dict(TOOL_FEATURE_ASSIGNMENTS_COMMON)
-    if fmt == FORMAT_TOOL_DELTA:
-        expected.update(TOOL_FEATURE_ASSIGNMENTS_DELTA)
-    elif fd_velocity:
-        expected.update(TOOL_FEATURE_ASSIGNMENTS_TARGET_STATE_FD)
-    elif target_state:
-        expected.update(TOOL_FEATURE_ASSIGNMENTS_TARGET_STATE)
+    if joint_only:
+        expected = dict(TOOL_FEATURE_ASSIGNMENTS_JOINT_ONLY_FD)
     else:
-        expected.update(TOOL_FEATURE_ASSIGNMENTS_JOINT)
-        if joint_features:
-            expected.update(TOOL_FEATURE_ASSIGNMENTS_JOINT_STATE)
+        expected = dict(TOOL_FEATURE_ASSIGNMENTS_COMMON)
+        if fmt == FORMAT_TOOL_DELTA:
+            expected.update(TOOL_FEATURE_ASSIGNMENTS_DELTA)
+        elif fd_velocity:
+            expected.update(TOOL_FEATURE_ASSIGNMENTS_TARGET_STATE_FD)
+        elif target_state:
+            expected.update(TOOL_FEATURE_ASSIGNMENTS_TARGET_STATE)
+        else:
+            expected.update(TOOL_FEATURE_ASSIGNMENTS_JOINT)
+            if joint_features:
+                expected.update(TOOL_FEATURE_ASSIGNMENTS_JOINT_STATE)
     features = functions["features"]
     for name, expression in expected.items():
         value = _assignment(features, name)
@@ -1060,14 +1098,20 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
     policy_path = experiment_dir / "policy.py"
     tool_format = reads_tool_space(policy_path)
     joint_features = tool_format == FORMAT_TOOL_JOINT and reads_joint_features(policy_path)
+    joint_only = tool_format == FORMAT_TOOL_JOINT and reads_joint_only(policy_path)
     target_state = tool_format == FORMAT_TOOL_JOINT and reads_target_state(policy_path)
     fd_velocity = target_state and reads_fd_joint_velocity(policy_path)
     if target_state and not joint_features:
         raise SnapshotError(f"{policy_path}: target-state tool-space layout must include joint features")
+    if joint_only and not (joint_features and target_state and fd_velocity):
+        raise SnapshotError(f"{policy_path}: the joint-only layout requires the carried target state and the "
+                            "finite-difference EMA joint velocity")
     ekf = reads_estimator(policy_path)
     if tool_format is not None:
         if tool_format == FORMAT_TOOL_DELTA:
             constants = POLICY_CONSTANTS_TOOL_DELTA
+        elif joint_only:
+            constants = POLICY_CONSTANTS_TOOL_JOINT_ONLY_FD
         elif fd_velocity:
             constants = POLICY_CONSTANTS_TOOL_TARGET_STATE_FD
         elif target_state:
@@ -1093,10 +1137,13 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
     if tool_format is not None:
         if policy["ACTION_DIM"] != 6:
             raise SnapshotError(f"{policy_path}: ACTION_DIM must be 6, got {policy['ACTION_DIM']!r}")
-        scale_keys = ["VELOCITY_SCALE", "POSITION_SCALE", "ROTATION_SCALE", "LINEAR_VELOCITY_SCALE",
-                      "ANGULAR_VELOCITY_SCALE"]
-        if joint_features:
-            scale_keys += list(TOOL_JOINT_STATE_CONSTANTS)
+        if joint_only:
+            scale_keys = ["VELOCITY_SCALE"] + list(TOOL_JOINT_STATE_CONSTANTS)
+        else:
+            scale_keys = ["VELOCITY_SCALE", "POSITION_SCALE", "ROTATION_SCALE", "LINEAR_VELOCITY_SCALE",
+                          "ANGULAR_VELOCITY_SCALE"]
+            if joint_features:
+                scale_keys += list(TOOL_JOINT_STATE_CONSTANTS)
         for key in scale_keys:
             value = policy[key]
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) \
@@ -1224,7 +1271,7 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
                                     f"{declared_joint!r} != policy.py JOINT_HISTORY {policy['JOINT_HISTORY']!r}")
 
     if tool_format is not None:
-        _check_features_tool(policy_path, tool_format, joint_features, target_state, fd_velocity)
+        _check_features_tool(policy_path, tool_format, joint_features, target_state, fd_velocity, joint_only)
         tool_space, l3, robot = _derive_tool_space(experiment_dir, run_dir, tool_format, home)
     else:
         obs_attrs = (_check_features_ekf if ekf else _check_features)(policy_path)
@@ -1242,15 +1289,18 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
             "blade_radius_m": float(paddle["BLADE_RADIUS"]),
             "ball_radius_m": float(paddle["BALL_RADIUS"]),
             "velocity_scale": float(policy["VELOCITY_SCALE"]),
-            "position_scale": float(policy["POSITION_SCALE"]),
-            "rotation_scale": float(policy["ROTATION_SCALE"]),
-            "linear_velocity_scale": float(policy["LINEAR_VELOCITY_SCALE"]),
-            "angular_velocity_scale": float(policy["ANGULAR_VELOCITY_SCALE"]),
             "joint_velocity_smoothing": JOINT_VELOCITY_SMOOTHING,
             "action_history": int(history),
             "integral_tau_s": float(policy["INTEGRAL_TAU"]),
             "estimate_history": int(policy["ESTIMATE_HISTORY"]),
         }
+        if joint_only:
+            observation["layout"] = "joint_only"
+        else:
+            observation["position_scale"] = float(policy["POSITION_SCALE"])
+            observation["rotation_scale"] = float(policy["ROTATION_SCALE"])
+            observation["linear_velocity_scale"] = float(policy["LINEAR_VELOCITY_SCALE"])
+            observation["angular_velocity_scale"] = float(policy["ANGULAR_VELOCITY_SCALE"])
         if joint_features:
             observation["joint_features"] = True
             observation["joint_scale"] = float(policy["JOINT_POSITION_SCALE"])

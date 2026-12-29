@@ -48,8 +48,14 @@ OBSERVATION_KEYS_EKF = ("blade_radius_m", "ball_radius_m", "velocity_scale", "st
 OBSERVATION_KEYS_TOOL = ("blade_radius_m", "ball_radius_m", "velocity_scale", "position_scale",
                          "rotation_scale", "linear_velocity_scale", "angular_velocity_scale",
                          "joint_velocity_smoothing", "action_history", "integral_tau_s", "estimate_history")
-OBSERVATION_KEYS_TOOL_OPTIONAL = ("joint_features", "joint_scale", "joint_velocity_scale",
+OBSERVATION_KEYS_TOOL_OPTIONAL = ("layout", "joint_features", "joint_scale", "joint_velocity_scale",
                                    "target_source", "joint_velocity_source", "joint_history")
+# Opt-in ``layout: "joint_only"``: no measured blade pose/twist or tool-space target blocks; the target is the
+# carried joint target offset and the joint blocks are mandatory. Requires carried target state + FD velocity.
+OBSERVATION_KEYS_TOOL_JOINT_ONLY = ("blade_radius_m", "ball_radius_m", "velocity_scale", "joint_scale",
+                                    "joint_velocity_scale", "joint_velocity_smoothing", "action_history",
+                                    "integral_tau_s", "estimate_history", "layout", "joint_features",
+                                    "target_source", "joint_velocity_source", "joint_history")
 ACTION_KEYS = ("step_rad", "ema", "max_offset_rad")
 ACTION_KEYS_TOOL_DELTA = ("step", "bounds", "ema")
 TOOL_SPACE_KEYS = ("chain", "joint_limits", "home_position", "home_rotation")
@@ -116,6 +122,16 @@ def has_joint_features(manifest: dict) -> bool:
     return bool(manifest.get("observation", {}).get("joint_features", False))
 
 
+def observation_layout_name(manifest: dict) -> str:
+    """The tool-space feature layout: 'tool_space' (default) or 'joint_only' (no blade-space blocks)."""
+    return str(manifest.get("observation", {}).get("layout", "tool_space"))
+
+
+def uses_joint_only_layout(manifest: dict) -> bool:
+    """True for the opt-in joint-only layout: ball, carried joint target, integral and joint offset/velocity."""
+    return observation_layout_name(manifest) == "joint_only"
+
+
 def target_source(manifest: dict) -> str:
     """Where the tool target feature comes from: 'history' (default) or 'state' (controller target)."""
     return str(manifest.get("observation", {}).get("target_source", "history"))
@@ -124,8 +140,11 @@ def target_source(manifest: dict) -> str:
 def observation_dim(manifest: dict) -> int:
     """Length of the observation vector implied by ``format``, ``joint_count`` and ``observation``."""
     if is_tool_space(manifest):
+        n = int(manifest.get("joint_count", 6))
+        if uses_joint_only_layout(manifest):
+            return 6 + 3 * n
         if has_joint_features(manifest):
-            return TOOL_OBS_DIM + 2 * int(manifest.get("joint_count", 6))
+            return TOOL_OBS_DIM + 2 * n
         return TOOL_OBS_DIM
     n = manifest["joint_count"]
     obs = manifest["observation"]
@@ -139,13 +158,17 @@ def observation_dim(manifest: dict) -> int:
 def observation_layout(manifest: dict) -> list[tuple[str, int]]:
     """Ordered ``(name, size)`` blocks of the observation vector."""
     if is_tool_space(manifest):
+        n = int(manifest.get("joint_count", 6))
+        if uses_joint_only_layout(manifest):
+            return [("ekf_on_blade[uw]/blade_radius", 2), ("ekf_velocity_blade[uw]/velocity_scale", 2),
+                    ("joint_target_offset/joint_scale", n), ("leaky_integral", 2),
+                    ("joint_offset/joint_scale", n), ("qd*joint_velocity_scale", n)]
         blocks = [("ekf_on_blade[uw]/blade_radius", 2), ("ekf_velocity_blade[uw]/velocity_scale", 2),
                   ("tool_pose_offset[pos]/position_scale", 3), ("tool_pose_offset[rot]/rotation_scale", 3),
                   ("tool_twist[lin]/linear_velocity_scale", 3), ("tool_twist[ang]/angular_velocity_scale", 3),
                   ("tool_target_offset[pos]/position_scale", 3), ("tool_target_offset[rot]/rotation_scale", 3),
                   ("leaky_integral", 2)]
         if has_joint_features(manifest):
-            n = int(manifest.get("joint_count", 6))
             blocks += [("joint_offset/joint_scale", n), ("qd*joint_velocity_scale", n)]
         return blocks
     n = manifest["joint_count"]
@@ -313,9 +336,19 @@ def validate_manifest(manifest, *, require_network: bool = True, require_source:
 
     obs = _require_mapping(manifest["observation"], "manifest.observation")
     if tool:
-        _require_keys(obs, OBSERVATION_KEYS_TOOL, "manifest.observation", optional=OBSERVATION_KEYS_TOOL_OPTIONAL)
-        positive = ["blade_radius_m", "ball_radius_m", "velocity_scale", "position_scale", "rotation_scale",
-                    "linear_velocity_scale", "angular_velocity_scale"]
+        layout = obs.get("layout", "tool_space")
+        if layout not in ("tool_space", "joint_only"):
+            raise ManifestError(f"manifest.observation.layout must be 'tool_space' or 'joint_only', got {layout!r}")
+        joint_only = layout == "joint_only"
+        if joint_only and delta:
+            raise ManifestError("manifest.observation.layout 'joint_only' is only supported for tool_space_ekf_v1")
+        if joint_only:
+            _require_keys(obs, OBSERVATION_KEYS_TOOL_JOINT_ONLY, "manifest.observation")
+            positive = ["blade_radius_m", "ball_radius_m", "velocity_scale", "joint_scale", "joint_velocity_scale"]
+        else:
+            _require_keys(obs, OBSERVATION_KEYS_TOOL, "manifest.observation", optional=OBSERVATION_KEYS_TOOL_OPTIONAL)
+            positive = ["blade_radius_m", "ball_radius_m", "velocity_scale", "position_scale", "rotation_scale",
+                        "linear_velocity_scale", "angular_velocity_scale"]
         joint_features = obs.get("joint_features", False)
         if not isinstance(joint_features, bool):
             raise ManifestError(f"manifest.observation.joint_features must be a boolean, got {joint_features!r}")
@@ -327,6 +360,11 @@ def validate_manifest(manifest, *, require_network: bool = True, require_source:
                 raise ManifestError("manifest.observation.target_source 'state' is only supported for tool_space_ekf_v1")
             if not joint_features:
                 raise ManifestError("manifest.observation.target_source 'state' requires joint_features")
+        if joint_only:
+            if not joint_features:
+                raise ManifestError("manifest.observation.layout 'joint_only' requires joint_features true")
+            if source != "state":
+                raise ManifestError("manifest.observation.layout 'joint_only' requires target_source 'state'")
         if joint_features:
             if delta:
                 raise ManifestError("manifest.observation.joint_features is only supported for tool_space_ekf_v1")
@@ -343,6 +381,9 @@ def validate_manifest(manifest, *, require_network: bool = True, require_source:
         if velocity_source not in ("default", "finite_difference"):
             raise ManifestError("manifest.observation.joint_velocity_source must be 'default' or "
                                 f"'finite_difference', got {velocity_source!r}")
+        if joint_only and velocity_source != "finite_difference":
+            raise ManifestError("manifest.observation.layout 'joint_only' requires joint_velocity_source "
+                                "'finite_difference'")
         if velocity_source == "finite_difference":
             if delta or not joint_features:
                 raise ManifestError("manifest.observation.joint_velocity_source 'finite_difference' requires "
