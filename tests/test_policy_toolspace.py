@@ -131,6 +131,48 @@ def test_kinematics_and_l3_match_torch_tool_control():
     assert np.array_equal(info["limit_clamped"], einfo["limit_clamped"].numpy())
 
 
+def test_kinematics_and_l3_new_options_match_torch_tool_control():
+    if str(RLINF) not in sys.path:
+        sys.path.insert(0, str(RLINF))
+    from shared.tool_control import ToolSpaceController as TorchController
+    from shared.tool_control import compose_pose, piper_x_chain
+    from shared.tool_control.robots import PIPER_X_JOINT_LIMITS, PIPER_X_LINKS
+    attachment = ((6.938893903907228e-18, -0.01581073022201701, 0.2176287077978956),
+                  (0.5000000000000001, -0.5, -0.49999999999999994, -0.5000000000000002))
+    blade_local = ((0.028, 0.0, 0.012), (0.0, 1.0, 0.0, 0.0))
+    blade_tool = compose_pose(attachment, blade_local)
+    home = (-0.047456, 0.532308, -0.327319, -0.117897, -0.106971, 0.0)
+    lower = np.asarray([pair[0] for pair in PIPER_X_JOINT_LIMITS], float)
+    upper = np.asarray([pair[1] for pair in PIPER_X_JOINT_LIMITS], float)
+    params = dict(max_tilt=math.radians(10.0), max_joint_step=0.18, damping=0.02, iterations=16,
+                  iteration_max_step=0.35, position_weight=1.0, orientation_weight=1.0, null_gain=0.0,
+                  max_joint_offset=[[-1.3, 1.3], [-1.1, 1.1], [-0.75, 0.75],
+                                    [-1.3, 1.3], [-0.85, 1.1], [-0.75, 0.75]],
+                  joint_weights=[2.0, 1.0, 1.0, 1.0, 2.0, 1.0], home_gain=0.0005,
+                  seed_measured_blend=0.5)
+    rng = np.random.default_rng(9)
+    q = rng.uniform(-0.3, 0.3, (16, 6))
+    measured = rng.uniform(-0.3, 0.3, (16, 6))
+    target = rng.uniform(-0.1, 0.1, (16, 6))
+    target[:, :3] *= 0.5
+    for dtype, tdt in ((np.float64, torch.float64), (np.float32, torch.float32)):
+        numpy_chain = SerialChain([(t, qv, ax) for t, qv, ax in PIPER_X_LINKS], blade_tool, dtype=dtype)
+        torch_chain = piper_x_chain(blade_tool, dtype=tdt)
+        numpy_ctl = ToolSpaceController(numpy_chain, home, lower, upper, dtype=dtype, **params)
+        torch_ctl = TorchController(torch_chain, home, lower, upper, dtype=tdt, **params)
+        got, info = numpy_ctl.solve_offset(q, target, measured_joints=measured, return_info=True)
+        expected, einfo = torch_ctl.solve_offset(
+            torch.tensor(q, dtype=tdt), torch.tensor(target, dtype=tdt),
+            measured_joints=torch.tensor(measured, dtype=tdt), return_info=True)
+        assert np.abs(got - expected.numpy()).max() < 1e-5
+        for key in ("position_error", "rotation_error", "ik_position_error", "ik_rotation_error"):
+            assert np.abs(info[key] - einfo[key].numpy()).max() < 1e-5
+        assert np.array_equal(info["speed_limited"], einfo["speed_limited"].numpy())
+        assert np.array_equal(info["limit_clamped"], einfo["limit_clamped"].numpy())
+        # Hard HOME bounds and per-joint weighting are actually applied.
+        assert np.all(got >= numpy_ctl.lower_bound - 1e-6) and np.all(got <= numpy_ctl.upper_bound + 1e-6)
+
+
 def test_export_tool_space_bundles_and_refuse_mismatch(tmp_path):
     for project, name, expected_format, expect_l3 in ((TILT_PROJECT, "tilt", "tool_space_ekf_v1", False),
                                                        (FLOAT_PROJECT, "float", "tool_space_ekf_tooldelta_v1", True)):
@@ -142,6 +184,11 @@ def test_export_tool_space_bundles_and_refuse_mismatch(tmp_path):
         assert spec["tool_space"]["chain"]["links"] and len(spec["tool_space"]["joint_limits"]) == 6
         if expect_l3:
             assert spec["l3"]["max_joint_step"] == 0.18 and spec["l3"]["iterations"] == 16
+            assert spec["l3"]["seed_measured_blend"] == 0.5
+            assert spec["l3"]["joint_weights"] == [2.0, 1.0, 1.0, 1.0, 2.0, 1.0]
+            assert spec["l3"]["max_joint_offset"] == [[-1.3, 1.3], [-1.1, 1.1], [-0.75, 0.75],
+                                                       [-1.3, 1.3], [-0.85, 1.1], [-0.75, 0.75]]
+            assert spec["l3"]["home_gain"] == 0.0005
             assert spec["action"]["step"][:3] == [0.012, 0.012, 0.020]
         else:
             assert spec["action"]["step_rad"] == 0.04 and spec["action"]["max_offset_rad"] == 0.35
@@ -348,7 +395,7 @@ def test_tool_delta_features_actions_and_l3_match_training(tmp_path):
             previous_joint = torch.tensor(q[None], dtype=torch.float32)
         torch_target, _ = target_controller.solve_offset(
             previous_joint, torch.tensor(np.asarray(record["tool_target_offset"])[None], dtype=torch.float32),
-            return_info=True)
+            measured_joints=torch.tensor(q[None], dtype=torch.float32), return_info=True)
         previous_joint = torch_target
         worst["l3"] = max(worst["l3"],
                           float(np.abs(np.asarray(record["l3_joint_targets"]) - torch_target[0].numpy()).max()))

@@ -87,7 +87,8 @@ TOOL_INTEGRATED_DELTA_STATEMENTS = (
 )
 L3_DEFAULTS = {"max_tilt": math.radians(10.0), "max_joint_step": 0.18, "damping": 0.02, "iterations": 16,
                "null_gain": 0.0, "iteration_max_step": 0.35, "position_weight": 1.0,
-               "orientation_weight": 1.0}
+               "orientation_weight": 1.0, "max_joint_offset": None, "joint_weights": None,
+               "home_gain": 0.0, "seed_measured_blend": 0.0}
 EKF_FEATURES = ["position", "velocity", "std", "age", "joints", "joint_velocity", "policy.output", "integral"]
 # features() statements the EKF controller implements (ast.unparse of each assignment's value).
 EKF_ASSIGNMENTS = {
@@ -759,7 +760,8 @@ def _derive_l3(roots: list[Path], chain_key: str, blade_tool, home) -> dict:
                 keywords = {}
                 for kw in call.keywords:
                     if kw.arg not in ("max_tilt", "max_joint_step", "damping", "iterations", "null_gain",
-                                      "iteration_max_step", "position_weight", "orientation_weight"):
+                                      "iteration_max_step", "position_weight", "orientation_weight",
+                                      "max_joint_offset", "joint_weights", "home_gain", "seed_measured_blend"):
                         continue
                     keywords[kw.arg] = resolver._eval(kw.value)
                 l3 = dict(L3_DEFAULTS)
@@ -767,9 +769,32 @@ def _derive_l3(roots: list[Path], chain_key: str, blade_tool, home) -> dict:
                 l3["damping"] = float(keywords.get("damping", resolver.value("IK_DAMPING")))
                 l3["iterations"] = int(keywords.get("iterations", resolver.value("IK_ITERATIONS")))
                 l3["null_gain"] = float(keywords.get("null_gain", resolver.value("NULL_GAIN")))
-                for key in ("max_tilt", "iteration_max_step", "position_weight", "orientation_weight"):
+                for key in ("max_tilt", "iteration_max_step", "position_weight", "orientation_weight",
+                            "home_gain", "seed_measured_blend"):
                     if key in keywords:
                         l3[key] = float(keywords[key])
+                for key, constant in (("max_joint_offset", "MAX_JOINT_OFFSET"),
+                                      ("joint_weights", "JOINT_WEIGHTS"),
+                                      ("home_gain", "HOME_GAIN"),
+                                      ("seed_measured_blend", "SEED_MEASURED_BLEND")):
+                    if key in keywords:
+                        value = keywords[key]
+                    elif resolver.has(constant):
+                        value = resolver.value(constant)
+                    else:
+                        value = l3[key]
+                    if key in ("max_joint_offset", "joint_weights"):
+                        if value is None:
+                            l3[key] = None
+                        elif isinstance(value, (int, float)) and key == "max_joint_offset":
+                            l3[key] = float(value)
+                        elif (key == "max_joint_offset" and value and
+                              all(isinstance(item, (list, tuple)) for item in value)):
+                            l3[key] = [[float(pair[0]), float(pair[1])] for pair in value]
+                        else:
+                            l3[key] = [float(item) for item in value]
+                    else:
+                        l3[key] = float(value)
                 candidates.append((path.parent.name, l3))
             except (SnapshotError, KeyError, TypeError, ValueError):
                 continue

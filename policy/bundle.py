@@ -54,6 +54,7 @@ TOOL_SPACE_KEYS = ("chain", "joint_limits", "home_position", "home_rotation")
 CHAIN_KEYS = ("links", "tool")
 L3_KEYS = ("max_joint_step", "damping", "iterations", "null_gain", "max_tilt", "iteration_max_step",
            "position_weight", "orientation_weight")
+L3_OPTIONAL_KEYS = ("max_joint_offset", "joint_weights", "home_gain", "seed_measured_blend")
 TOOL_OBS_DIM = 24
 NETWORK_KEYS = ("activation", "layers")
 
@@ -199,9 +200,9 @@ def _validate_tool_space(spec, n: int, where: str) -> None:
         raise ManifestError(f"{where}.home_rotation must be an orthonormal rotation matrix")
 
 
-def _validate_l3(spec, where: str) -> None:
+def _validate_l3(spec, where: str, joints: int | None = None) -> None:
     l3 = _require_mapping(spec, where)
-    _require_keys(l3, L3_KEYS, where)
+    _require_keys(l3, L3_KEYS, where, optional=L3_OPTIONAL_KEYS)
     for key in ("max_joint_step", "damping", "max_tilt", "iteration_max_step", "position_weight",
                 "orientation_weight"):
         if _number(l3[key], f"{where}.{key}") <= 0:
@@ -211,6 +212,45 @@ def _validate_l3(spec, where: str) -> None:
     iterations = _integer(l3["iterations"], f"{where}.iterations")
     if iterations < 1:
         raise ManifestError(f"{where}.iterations must be >= 1, got {iterations}")
+    if "home_gain" in l3 and _number(l3["home_gain"], f"{where}.home_gain") < 0:
+        raise ManifestError(f"{where}.home_gain must be >= 0, got {l3['home_gain']!r}")
+    if "seed_measured_blend" in l3:
+        blend = _number(l3["seed_measured_blend"], f"{where}.seed_measured_blend")
+        if not 0.0 <= blend <= 1.0:
+            raise ManifestError(f"{where}.seed_measured_blend must be in [0, 1], got {blend!r}")
+    if l3.get("max_joint_offset") is not None:
+        value = l3["max_joint_offset"]
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            if _number(value, f"{where}.max_joint_offset") < 0:
+                raise ManifestError(f"{where}.max_joint_offset must be >= 0")
+        elif isinstance(value, (list, tuple)) and value and all(
+                isinstance(item, (list, tuple)) and len(item) == 2 for item in value):
+            for index, pair in enumerate(value):
+                low = _number(pair[0], f"{where}.max_joint_offset[{index}][0]")
+                high = _number(pair[1], f"{where}.max_joint_offset[{index}][1]")
+                if low > high:
+                    raise ManifestError(f"{where}.max_joint_offset[{index}] must have low <= high")
+            if joints is not None and len(value) != joints:
+                raise ManifestError(f"{where}.max_joint_offset must have {joints} pairs, got {len(value)}")
+            if joints is None and len(value) != 1:
+                raise ManifestError(f"{where}.max_joint_offset pair list must have one entry per joint")
+        else:
+            if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+                raise ManifestError(f"{where}.max_joint_offset must be null, a number, a per-joint list or [low, high] pairs")
+            numbers = [_number(item, f"{where}.max_joint_offset[{index}]") for index, item in enumerate(value)]
+            if any(number < 0 for number in numbers):
+                raise ManifestError(f"{where}.max_joint_offset values must be >= 0")
+            if len(numbers) not in ((1,) if joints is None else (1, joints)):
+                raise ManifestError(f"{where}.max_joint_offset must have 1 or {joints} values")
+    if l3.get("joint_weights") is not None:
+        value = l3["joint_weights"]
+        if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+            raise ManifestError(f"{where}.joint_weights must be null or a per-joint list")
+        numbers = [_number(item, f"{where}.joint_weights[{index}]") for index, item in enumerate(value)]
+        if any(number <= 0 for number in numbers):
+            raise ManifestError(f"{where}.joint_weights values must be > 0")
+        if joints is not None and len(numbers) != joints:
+            raise ManifestError(f"{where}.joint_weights must have {joints} values, got {len(numbers)}")
 
 
 def validate_manifest(manifest, *, require_network: bool = True, require_source: bool = True) -> dict:
@@ -313,7 +353,7 @@ def validate_manifest(manifest, *, require_network: bool = True, require_source:
     if tool:
         _validate_tool_space(manifest["tool_space"], n, "manifest.tool_space")
     if delta:
-        _validate_l3(manifest["l3"], "manifest.l3")
+        _validate_l3(manifest["l3"], "manifest.l3", manifest.get("joint_count"))
 
     if require_source and "source" in manifest:
         _require_mapping(manifest["source"], "manifest.source")

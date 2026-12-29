@@ -19,6 +19,7 @@ Public API:
 
 from __future__ import annotations
 
+import copy
 import math
 
 import numpy as np
@@ -253,7 +254,7 @@ class SerialChain:
 def damped_least_squares(kinematics, joints, target_position, target_rotation, *, home_joints=None,
                          damping=0.05, null_gain=0.0, position_weight=1.0, orientation_weight=1.0,
                          max_step=0.35, iterations=1, lower=None, upper=None, joint_weight=None,
-                         return_info=False):
+                         home_gain=0.0, return_info=False):
     """Batched DLS IK of the tool pose (same algorithm as shared.tool_control.damped_least_squares).
 
     Returns ``(joints [B, J], position_error [B], rotation_error_rad [B])`` and, with
@@ -303,6 +304,8 @@ def damped_least_squares(kinematics, joints, target_position, target_rotation, *
         if home is not None and null_gain:
             null_projector = identity - pseudoinverse @ weighted
             step = step + (null_projector @ (null_gain * (home - joints))[..., None])[..., 0]
+        if home is not None and home_gain:
+            step = step + home_gain * (home - joints)
         largest = np.max(np.abs(step), axis=-1, keepdims=True)
         step = step * np.minimum(max_step / np.maximum(largest, 1e-12), 1.0)
         wanted = joints + step
@@ -324,6 +327,20 @@ def damped_least_squares(kinematics, joints, target_position, target_rotation, *
     return joints, position_error, rotation_error_value
 
 
+def _double_chain(chain):
+    """Copy of a ``SerialChain`` with float64 link parameters for float64 IK math."""
+    if np.dtype(chain.dtype) == np.float64:
+        return chain
+    if not (hasattr(chain, "links") and hasattr(chain, "tool_translation") and hasattr(chain, "tool_rotation")):
+        return chain
+    result = copy.copy(chain)
+    result.dtype = np.dtype(np.float64)
+    result.links = [tuple(np.asarray(value, dtype=np.float64) for value in link) for link in chain.links]
+    result.tool_translation = np.asarray(chain.tool_translation, dtype=np.float64)
+    result.tool_rotation = np.asarray(chain.tool_rotation, dtype=np.float64)
+    return result
+
+
 class ToolSpaceController:
     """Tool-space controller: measured pose/twist and DLS IK toward a pose offset in HOME axes.
 
@@ -334,6 +351,7 @@ class ToolSpaceController:
     def __init__(self, chain, home_joints, lower, upper, *, home_position=None, home_rotation=None,
                  max_tilt=math.radians(10.0), max_joint_step=0.06, damping=0.02, iterations=16,
                  iteration_max_step=0.35, position_weight=1.0, orientation_weight=1.0, null_gain=0.1,
+                 max_joint_offset=None, joint_weights=None, home_gain=0.0, seed_measured_blend=0.0,
                  dtype=float):
         self.chain = chain
         self.dtype = np.dtype(dtype)
@@ -354,6 +372,62 @@ class ToolSpaceController:
         self.position_weight = float(position_weight)
         self.orientation_weight = float(orientation_weight)
         self.null_gain = float(null_gain)
+        self.home_gain = float(home_gain)
+        self.seed_measured_blend = float(seed_measured_blend)
+        if not 0.0 <= self.seed_measured_blend <= 1.0:
+            raise ValueError(f"seed_measured_blend must be in [0, 1], got {self.seed_measured_blend}")
+        if not self.home_gain >= 0.0:
+            raise ValueError(f"home_gain must be >= 0, got {self.home_gain}")
+        if max_joint_offset is None:
+            self.max_joint_offset = None
+            self.lower_bound, self.upper_bound = self.lower, self.upper
+        else:
+            offset = np.asarray(max_joint_offset, dtype=self.dtype)
+            joints_count = self.home_joints.shape[0]
+            if offset.ndim == 0:
+                low = high = np.full(joints_count, float(offset), dtype=self.dtype)
+            elif offset.ndim == 1 and offset.shape[0] == joints_count:
+                low, high = -offset, offset
+            elif offset.ndim == 2 and offset.shape == (joints_count, 2):
+                low, high = offset[:, 0], offset[:, 1]
+            else:
+                raise ValueError("max_joint_offset must be a scalar, one value per joint, or [low, high] per joint")
+            if not np.isfinite(low).all() or not np.isfinite(high).all() or np.any(low > high):
+                raise ValueError("max_joint_offset bounds must be finite with low <= high")
+            self.max_joint_offset = np.stack((low, high), axis=-1)
+            self.lower_bound = np.maximum(self.lower, self.home_joints + low)
+            self.upper_bound = np.minimum(self.upper, self.home_joints + high)
+            if np.any(self.lower_bound > self.upper_bound):
+                raise ValueError("max_joint_offset leaves an empty joint range")
+        if joint_weights is None:
+            self.joint_weights = np.ones_like(self.home_joints)
+        else:
+            weights = np.asarray(joint_weights, dtype=self.dtype).reshape(-1)
+            if weights.shape != self.home_joints.shape or not np.isfinite(weights).all() or np.any(weights <= 0):
+                raise ValueError("joint_weights must be positive values, one per joint")
+            self.joint_weights = weights
+        # Solve the IK in float64 so the NumPy and torch implementations agree to float32 rounding.
+        self.math_chain = _double_chain(chain)
+        self.math_home_joints = self.home_joints.astype(np.float64)
+        self.math_lower = self.lower.astype(np.float64)
+        self.math_upper = self.upper.astype(np.float64)
+        self.math_lower_bound = self.lower_bound.astype(np.float64)
+        self.math_upper_bound = self.upper_bound.astype(np.float64)
+        self.math_joint_weights = self.joint_weights.astype(np.float64)
+        self.math_home_position = self.home_position.astype(np.float64)
+        self.math_home_rotation = self.home_rotation.astype(np.float64)
+
+    def _math_target_pose(self, offset):
+        offset = np.asarray(offset, dtype=np.float64)
+        position = self.math_home_position[None] + offset[:, :3] @ self.math_home_rotation.T
+        rotation = self.math_home_rotation[None] @ exp_rotation(offset[:, 3:6])
+        return position, rotation
+
+    def _math_limit_weight(self, joints, margin=0.05, penalty=9.0):
+        span = np.maximum(self.math_upper - self.math_lower, 1e-9)
+        ratio = (joints - self.math_lower) / span
+        distance = np.minimum(ratio, 1.0 - ratio)
+        return (1.0 + penalty * np.clip(1.0 - distance / margin, 0.0, 1.0)) * self.math_joint_weights
 
     def target_rotation(self, tilt):
         tilt = np.asarray(tilt, dtype=self.dtype)
@@ -406,68 +480,83 @@ class ToolSpaceController:
         span = np.maximum(self.upper - self.lower, 1e-9)
         ratio = (joints - self.lower) / span
         distance = np.minimum(ratio, 1.0 - ratio)
-        return 1.0 + penalty * np.clip(1.0 - distance / margin, 0.0, 1.0)
+        return (1.0 + penalty * np.clip(1.0 - distance / margin, 0.0, 1.0)) * self.joint_weights
 
-    def solve_offset(self, joints, offset, *, return_info=False):
+    def _seed(self, joints, measured_joints):
+        seed = joints
+        if measured_joints is not None and self.seed_measured_blend > 0.0:
+            measured = np.asarray(measured_joints, dtype=self.dtype)
+            seed = joints + self.seed_measured_blend * (measured - joints)
+        return seed
+
+    def solve_offset(self, joints, offset, *, measured_joints=None, return_info=False):
         joints = np.asarray(joints, dtype=self.dtype)
         if joints.ndim == 1:
             joints = joints[None]
         offset = np.asarray(offset, dtype=self.dtype)
         if offset.ndim == 1:
             offset = offset[None]
-        target_position, target_rotation = self.target_pose(offset)
-        weight = self.limit_weight(joints)
+        base = np.clip(joints, self.lower_bound, self.upper_bound).astype(np.float64)
+        seed = np.clip(self._seed(joints, measured_joints), self.lower_bound, self.upper_bound).astype(np.float64)
+        target_position, target_rotation = self._math_target_pose(offset.astype(np.float64))
+        weight = self._math_limit_weight(seed)
         solution, ik_position_error, ik_rotation_error, solver_info = damped_least_squares(
-            self.chain, joints, target_position, target_rotation, home_joints=self.home_joints,
-            damping=self.damping, null_gain=self.null_gain, position_weight=self.position_weight,
-            orientation_weight=self.orientation_weight, max_step=self.iteration_max_step,
-            iterations=self.iterations, lower=self.lower, upper=self.upper, joint_weight=weight,
-            return_info=True)
-        delta = solution - joints
+            self.math_chain, seed, target_position, target_rotation, home_joints=self.math_home_joints,
+            damping=self.damping, null_gain=self.null_gain, home_gain=self.home_gain,
+            position_weight=self.position_weight, orientation_weight=self.orientation_weight,
+            max_step=self.iteration_max_step, iterations=self.iterations,
+            lower=self.math_lower_bound, upper=self.math_upper_bound, joint_weight=weight, return_info=True)
+        delta = solution - base
         largest = np.max(np.abs(delta), axis=-1, keepdims=True)
         scale = np.minimum(self.max_joint_step / np.maximum(largest, 1e-12), 1.0)
-        targets = np.clip(joints + delta * scale, self.lower, self.upper)
+        targets = np.clip(base + delta * scale, self.math_lower_bound, self.math_upper_bound).astype(self.dtype)
         if not return_info:
             return targets
-        final_position, final_rotation = self.chain.pose(targets)
+        final_position, final_rotation = self.math_chain.pose(targets.astype(np.float64))
         info = {
-            "position_error": np.linalg.norm(target_position - final_position, axis=-1),
-            "rotation_error": np.linalg.norm(rotation_error(target_rotation, final_rotation), axis=-1),
+            "position_error": np.linalg.norm(target_position - final_position, axis=-1).astype(self.dtype),
+            "rotation_error": np.linalg.norm(rotation_error(target_rotation, final_rotation), axis=-1).astype(self.dtype),
             "speed_limited": scale[:, 0] < 1.0,
             "limit_clamped": solver_info["limit_clamped"],
-            "ik_position_error": ik_position_error,
-            "ik_rotation_error": ik_rotation_error,
+            "ik_position_error": ik_position_error.astype(self.dtype),
+            "ik_rotation_error": ik_rotation_error.astype(self.dtype),
         }
         return targets, info
 
-    def solve(self, joints, tilt, *, return_info=False):
+    def solve(self, joints, tilt, *, measured_joints=None, return_info=False):
         joints = np.asarray(joints, dtype=self.dtype)
         if joints.ndim == 1:
             joints = joints[None]
+        base = np.clip(joints, self.lower_bound, self.upper_bound).astype(np.float64)
+        seed = np.clip(self._seed(joints, measured_joints), self.lower_bound, self.upper_bound).astype(np.float64)
         tilt = np.asarray(tilt, dtype=self.dtype)
         if tilt.ndim == 1:
             tilt = tilt[None]
-        target_rotation = self.target_rotation(tilt)
-        target_position = np.broadcast_to(self.home_position, (joints.shape[0], 3))
+        tilt_clamped = np.clip(tilt.astype(np.float64), -self.max_tilt, self.max_tilt)
+        target_rotation = self.math_home_rotation[None] @ exp_rotation(
+            np.concatenate((tilt_clamped, np.zeros_like(tilt_clamped[:, :1])), axis=-1))
+        target_position = np.broadcast_to(self.math_home_position, (seed.shape[0], 3))
         solution, ik_position_error, ik_rotation_error, solver_info = damped_least_squares(
-            self.chain, joints, target_position, target_rotation, home_joints=self.home_joints,
-            damping=self.damping, null_gain=self.null_gain, position_weight=self.position_weight,
-            orientation_weight=self.orientation_weight, max_step=self.iteration_max_step,
-            iterations=self.iterations, lower=self.lower, upper=self.upper, return_info=True)
-        delta = solution - joints
+            self.math_chain, seed, target_position, target_rotation, home_joints=self.math_home_joints,
+            damping=self.damping, null_gain=self.null_gain, home_gain=self.home_gain,
+            position_weight=self.position_weight, orientation_weight=self.orientation_weight,
+            max_step=self.iteration_max_step, iterations=self.iterations,
+            lower=self.math_lower_bound, upper=self.math_upper_bound,
+            joint_weight=self._math_limit_weight(seed), return_info=True)
+        delta = solution - base
         largest = np.max(np.abs(delta), axis=-1, keepdims=True)
         scale = np.minimum(self.max_joint_step / np.maximum(largest, 1e-12), 1.0)
-        targets = np.clip(joints + delta * scale, self.lower, self.upper)
+        targets = np.clip(base + delta * scale, self.math_lower_bound, self.math_upper_bound).astype(self.dtype)
         if not return_info:
             return targets
-        final_position, final_rotation = self.chain.pose(targets)
+        final_position, final_rotation = self.math_chain.pose(targets.astype(np.float64))
         info = {
-            "position_error": np.linalg.norm(self.home_position[None] - final_position, axis=-1),
-            "rotation_error": np.linalg.norm(rotation_error(target_rotation, final_rotation), axis=-1),
+            "position_error": np.linalg.norm(self.math_home_position[None] - final_position, axis=-1).astype(self.dtype),
+            "rotation_error": np.linalg.norm(rotation_error(target_rotation, final_rotation), axis=-1).astype(self.dtype),
             "speed_limited": scale[:, 0] < 1.0,
             "limit_clamped": solver_info["limit_clamped"],
-            "ik_position_error": ik_position_error,
-            "ik_rotation_error": ik_rotation_error,
+            "ik_position_error": ik_position_error.astype(self.dtype),
+            "ik_rotation_error": ik_rotation_error.astype(self.dtype),
         }
         return targets, info
 

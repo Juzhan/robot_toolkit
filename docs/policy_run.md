@@ -151,7 +151,8 @@ integrator for `tool_space_ekf_tooldelta_v1`). The manifest carries all scales, 
 history lengths, the exported kinematic chain (`tool_space.chain`: link translations/wxyz/axes and the
 blade tool mount), HOME pose, joint limits, and for tool-delta the L3 parameters
 (`l3`: `max_joint_step`, `damping`, `iterations`, `null_gain`, `max_tilt`, `iteration_max_step`,
-`position_weight`, `orientation_weight`). Export reads these from the frozen snapshot
+`position_weight`, `orientation_weight`, plus optional `max_joint_offset`, `joint_weights`,
+`home_gain`, `seed_measured_blend`; missing optional values keep the old behaviour). Export reads these from the frozen snapshot
 `kinematics.py`/`paddle.py`, `shared/tool_control` chain definitions and the matching robot tilt-C
 project (verified `BLADE_TOOL`, HOME, chain and tool-space controller call); a changed feature order,
 scale or decode statement is refused by `ast` checks.
@@ -181,6 +182,53 @@ Bundles are self-contained (`policy.json`, `actor.npz`, `estimator.json`, `estim
   `ekf_age_s`, timing/timestamps);
 - `summary.json` `metadata`: bundle hash and per-file hashes, deploy config hash (file or canonical
   config hash), calibration and mount hashes, HOME and shift, format, toolkit/station version/status.
+
+### Tool-space L3 v2 (bounded, weighted, measured-seeded IK)
+
+The first `piper_float_500` live run diverged along the near-singular y-translation/yaw direction at
+HOME (Jacobian singular value 0.083): the unbounded IK sent j1 -0.90 / j5 -0.95 / j4 +0.62 rad in
+1.5 s and the station stopped on its link4-link6 self-collision check. `ToolSpaceController` (both
+`shared/tool_control` in rlinf and the NumPy port in `policy/kinematics.py`) now takes four opt-in
+parameters, all defaulting to the old behaviour:
+
+- `max_joint_offset`: per-joint hard bounds around HOME: a non-negative scalar (`+/- value`), one
+  symmetric value per joint, or one `[low, high]` offset pair per joint; intersected with the
+  hardware limits and applied inside every IK iteration and to the returned target;
+- `joint_weights`: base DLS joint weights (multiplied with the joint-limit proximity weights);
+- `home_gain`: joint-space regularisation toward HOME added to each DLS step;
+- `seed_measured_blend`: the IK is seeded from `(1 - blend) * previous_target + blend * measured`
+  while the returned target stays relative to the previous target and honours `max_joint_step`.
+
+`my_scene_real_so101_tilt_c/kinematics.py` sets `MAX_JOINT_OFFSET = ((-1.3, 1.3), (-1.1, 1.1),
+(-0.75, 0.75), (-1.3, 1.3), (-0.85, 1.1), (-0.75, 0.75))`, `JOINT_WEIGHTS = (2, 1, 1, 1, 2, 1)`,
+`HOME_GAIN = 0.0005`, `SEED_MEASURED_BLEND = 0.5`; the exported bundle `piper_float_500_l3v2`
+carries these in `l3`. A uniform HOME +/-0.35 bound makes the float policy fail badly (rlinf level
+success drops from ~0.78 to 0.0 and tilt_2deg from ~0.68 to 0.13) because its target offsets need
+j1/j2/j4/j5 offsets up to ~1.0-1.3. The exported bounds cover that working range while keeping the
+Piper link4-link6 self-collision clear (Drake mesh check, 3 mm threshold): j5 is capped at -0.85
+and +1.1 rad around HOME over the j6 +/-0.75 range, giving at least 3.6 mm mesh gap; the third live
+run stopped at a -0.967 rad j5 offset (3 mm from link6). This j5 keep-out is stricter than the
+unbounded training policy: on the 64-env rlinf evaluation level/level_lpf/tilt_1deg_lpf stay at
+0.791 / 0.875 / 0.859 (unbounded 0.785 / 0.862 / 0.821), while the aggressive tilt and near-real
+conditions are lower because the unbounded policy drove j5 to -1.34 rad (tilt_2deg 0.568,
+tilt_2deg_lpf 0.652, tilt_3deg_lpf 0.231, near_real_piper 0.151, near_real_cal 30 s 0.547 vs
+unbounded 0.676 / 0.791 / 0.352 / 0.190 / 0.691); configurations beyond j5 -0.85 collide by
+construction and cannot be executed on the Piper. The IK linear algebra runs in float64 internally
+in both implementations (outputs cast back to float32), keeping NumPy/torch parity below 1e-5.
+
+```bash
+# check and dry/standby shadow with the l3v2 bundle (read-only)
+PYTHONPATH=/home/jz/ws /home/jz/ws/RealSense-Stereo-Trial/.venv-linux/bin/python -m robot_toolkit.policy check \
+  --bundle /home/jz/ws/StrangeLoop/data/real-robot/pingpong/policies/piper_float_500_l3v2 --deploy piper_pingpong
+PYTHONPATH=/home/jz/ws /home/jz/ws/RealSense-Stereo-Trial/.venv-linux/bin/python -m robot_toolkit.policy run \
+  --bundle /home/jz/ws/StrangeLoop/data/real-robot/pingpong/policies/piper_float_500_l3v2 --deploy piper_pingpong \
+  --standby --seconds 120
+
+# live (MOVES THE REAL PIPER; watch the active contact thresholds and the bounded j5 range)
+PYTHONPATH=/home/jz/ws /home/jz/ws/RealSense-Stereo-Trial/.venv-linux/bin/python -m robot_toolkit.policy run \
+  --bundle /home/jz/ws/StrangeLoop/data/real-robot/pingpong/policies/piper_float_500_l3v2 --deploy piper_pingpong \
+  --live --standby --seconds 300
+```
 
 Sim-station rehearsal: sim stations report `timestamp_clock: "simulation"`; the runner then fuses
 each frame one decision old on the sim clock (decision-locked sim station advances one decision per

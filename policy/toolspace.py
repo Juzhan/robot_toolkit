@@ -150,10 +150,14 @@ class ToolSpaceEkfController(EkfJointDeltaController):
             l3_params = {key: l3[key] for key in ("max_tilt", "max_joint_step", "damping", "iterations",
                                                    "iteration_max_step", "position_weight", "orientation_weight",
                                                    "null_gain")}
+            l3_params.update({key: l3.get(key) for key in ("max_joint_offset", "joint_weights")})
+            l3_params["home_gain"] = float(l3.get("home_gain", 0.0))
+            l3_params["seed_measured_blend"] = float(l3.get("seed_measured_blend", 0.0))
         else:
             l3_params = {"max_tilt": math.radians(10.0), "max_joint_step": 0.18, "damping": 0.02,
                          "iterations": 1, "iteration_max_step": 0.35, "position_weight": 1.0,
-                         "orientation_weight": 1.0, "null_gain": 0.0}
+                         "orientation_weight": 1.0, "null_gain": 0.0, "max_joint_offset": None,
+                         "joint_weights": None, "home_gain": 0.0, "seed_measured_blend": 0.0}
         # Verify the exported chain reproduces the exported HOME blade pose (up to float32 rounding).
         position, rotation = self.chain.pose(np.asarray(bundle.home_rad, dtype=self.dtype)[None])
         if (np.abs(position[0] - self.home_pose[0]).max() > 2e-3
@@ -322,7 +326,8 @@ class ToolSpaceEkfController(EkfJointDeltaController):
         target_offset = np.clip(target_offset, -self.action_bounds, self.action_bounds).astype(np.float32)
         self.target_offset = target_offset
         seed = q_policy if self.ik_seed is None else self.ik_seed.astype(self.dtype)
-        targets, info = self.l3_tool.solve_offset(seed[None], target_offset[None], return_info=True)
+        targets, info = self.l3_tool.solve_offset(seed[None], target_offset[None],
+                                                  measured_joints=q_policy[None], return_info=True)
         targets = targets[0].astype(self.dtype)
         self.ik_seed = targets.copy()
         self.hist = np.roll(self.hist, 1, axis=0)
