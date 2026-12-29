@@ -509,10 +509,14 @@ class RemoteStation:
     def servo_start(self, rate_hz: float = 100.0, max_speed_rad_s: float | None = None,
                     hold_timeout_s: float = 0.2, response: str = 'planned',
                     max_accel_rad_s2: float | None = None, mode: str = 'position',
-                    max_jerk_rad_s3: float = 30., contact_stop: bool | None = None) -> dict:
+                    max_jerk_rad_s3: float = 30., contact_stop: bool | None = None,
+                    contact_min_threshold_nm=None) -> dict:
         extra = {} if mode == 'position' else {'mode': mode, 'max_jerk_rad_s3': max_jerk_rad_s3}
         if contact_stop is not None:
             extra['contact_stop'] = bool(contact_stop)
+        if contact_min_threshold_nm is not None:
+            extra['contact_min_threshold_nm'] = [float(v) for v in np.asarray(
+                contact_min_threshold_nm, float).ravel()]
         return self._call('servo_start', rate_hz=rate_hz, max_speed_rad_s=max_speed_rad_s,
                           hold_timeout_s=hold_timeout_s, response=response,
                           max_accel_rad_s2=max_accel_rad_s2, **extra)

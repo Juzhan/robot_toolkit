@@ -154,7 +154,7 @@
     "control_frequency_hz": 1.0,
     "max_episode_steps": 200,
     "contact_calibration": "robot_toolkit/configs/calibration/piper_x_contact.json",
-    "contact_options": {"scale": 1.0, "min_threshold_nm": [2.5, 4.5, 3.5, 1.0, 0.6, 0.6], "consecutive": 5},
+    "contact_options": {"scale": 1.0, "min_threshold_nm": [2.5, 4.5, 3.5, 1.0, 0.6, 0.6], "consecutive": 5, "policy_max_threshold_nm": [3.5, 6.0, 5.0, 2.5, 1.5, 1.5]},
     "idle": {"after_s": 30},
     "home_joints_rad": [-0.0586, 0.5261, -1.0381, 1.2926, -0.0363, -0.2477]
   }

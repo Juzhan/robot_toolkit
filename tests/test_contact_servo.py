@@ -153,3 +153,55 @@ def test_ur_samples_fit_without_a_urdf(tmp_path):
     assert model.signal == 'external_effort' and model.urdf is None and model.joint_names == NAMES
     assert model.parameters[0] == pytest.approx([0, 1.5, 2.0, 0.3], abs=0.1)
     assert np.all(model.thresholds < 0.5)
+
+
+def test_per_session_contact_override_clamps_and_restores(monkeypatch):
+    station, wall = _station_against_a_wall(monkeypatch)
+    station._contact_policy_max_nm = np.array([3.5, 6.0, 5.0, 2.5, 1.5, 1.5])
+    base = station.contact_model.thresholds.copy()
+    requested = [9.0, 6.0, 5.0, 2.5, 1.5, 1.5]
+    expected = [3.5, 6.0, 5.0, 2.5, 1.5, 1.5]
+    report = station.servo_start(max_speed_rad_s=0.5, contact_min_threshold_nm=requested)
+    assert report['contact_stop'] is True
+    assert report['contact_thresholds_nm'] == pytest.approx(expected)
+    assert station.contact_status()['thresholds_nm'] == pytest.approx(expected)
+    assert station._servo_contact.model is not station.contact_model
+    np.testing.assert_allclose(station.contact_model.thresholds, base)
+    stopped = station.servo_stop()
+    assert stopped['contact_thresholds_nm'] == pytest.approx(expected)
+    np.testing.assert_allclose(station.contact_model.thresholds, base)
+
+    # Default session afterwards uses the station's original thresholds again.
+    default = station.servo_start(max_speed_rad_s=0.5)
+    assert default['contact_thresholds_nm'] == pytest.approx(base.tolist())
+    assert station._servo_contact.model is station.contact_model
+    assert station.contact_status()['thresholds_nm'] == pytest.approx(base.tolist())
+    station.servo_stop()
+    station.close()
+
+
+def test_policy_override_raises_the_stop_line_for_that_session(monkeypatch):
+    station, wall = _station_against_a_wall(monkeypatch, wall_ahead=0.01, stiffness=200.0)
+    station._contact_policy_max_nm = np.full(6, 4.0)
+    station.servo_start(max_speed_rad_s=0.5, contact_min_threshold_nm=[3.0] * 6)
+    assert 'contact_detected' in _jog(station, +1)
+    x_stop = float(station.robot.state().tcp[0])
+    # Default 2.0 N·m would stop at wall + 0.010; the 3.0 N·m override goes clearly beyond it.
+    assert 200.0 * (x_stop - wall) > 2.4
+    station.servo_stop()
+    np.testing.assert_allclose(station.contact_model.thresholds, 2.0)
+    station.close()
+
+
+def test_policy_override_needs_limits_and_a_watched_session(monkeypatch):
+    station, _ = _station_against_a_wall(monkeypatch)
+    with pytest.raises(Rejected, match='policy_max_threshold_nm'):
+        station.servo_start(contact_min_threshold_nm=[2.0] * 6)
+    station._contact_policy_max_nm = np.full(6, 3.0)
+    with pytest.raises(Rejected, match='non-negative number per joint'):
+        station.servo_start(contact_min_threshold_nm=[2.0] * 5)
+    with pytest.raises(Rejected, match='non-negative number per joint'):
+        station.servo_start(contact_min_threshold_nm=[-1.0] + [2.0] * 5)
+    with pytest.raises(Rejected, match='watched'):
+        station.servo_start(contact_stop=False, contact_min_threshold_nm=[2.0] * 6)
+    station.close()

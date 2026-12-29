@@ -65,6 +65,7 @@ class ServoSession:
         self.reason = ''
         self.error = ''
         self.contact = None              # what a contact monitor saw when it set ``abort``
+        self.contact_thresholds_nm = None  # active contact stop thresholds for this session, if watched
 
     @property
     def _abort_reason(self) -> str:
@@ -169,7 +170,8 @@ class ServoSession:
                 'response': self.response,
                 'ticks': self._stream.ticks, 'rate_hz': round(1.0 / self.dt, 3),
                 'max_tracking_error_rad': round(float(self._stream.max_tracking_error), 5),
-                'contact': self.contact, 'stream': report}
+                'contact': self.contact, 'contact_thresholds_nm': self.contact_thresholds_nm,
+                'stream': report}
 
 
 class VelocityServoSession(ServoSession):

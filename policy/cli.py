@@ -48,8 +48,17 @@ def _run(args) -> int:
     bundle = _load(args)
     if args.live and not args.standby:
         print("LIVE: the robot will move (clamp/check, move home, stream servo targets)", flush=True)
+    thresholds = None
+    if args.contact_min_nm is not None:
+        try:
+            thresholds = [float(part) for part in args.contact_min_nm.split(",")]
+        except ValueError as error:
+            raise ValueError("--contact-min-nm must be comma-separated numbers, e.g. "
+                             "2.5,4.5,3.5,2.0,1.2,1.2") from error
+        if not thresholds or any(not math.isfinite(v) or v < 0 for v in thresholds):
+            raise ValueError("--contact-min-nm values must be finite and non-negative")
     runner.run(bundle, args.deploy, live=args.live, seconds=args.seconds, standby=args.standby,
-               url=args.url)
+               url=args.url, contact_min_threshold_nm=thresholds)
     return 0
 
 
@@ -207,6 +216,9 @@ def main(argv=None) -> int:
     run_parser.add_argument("--standby", action="store_true",
                             help="wait for the ball for the whole session; go home when lost, wait for the next")
     run_parser.add_argument("--url", default=None, help="station URL (overrides the deploy config)")
+    run_parser.add_argument("--contact-min-nm", default=None, metavar="T1,T2,...",
+                            help="opt-in per-joint minimum contact thresholds in N·m for this servo "
+                                 "session (clamped by the station's policy_max_threshold_nm)")
     run_parser.set_defaults(func=_run)
 
     export_parser = sub.add_parser("export", help="write a policy.json + actor.npz bundle cache (estimator "

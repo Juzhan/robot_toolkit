@@ -155,6 +155,14 @@ def test_contact_options_relax_the_fitted_thresholds(tmp_path):
     np.testing.assert_allclose(relaxed.contact_model.thresholds,
                                np.maximum(2 * model.thresholds, 0.6), atol=1e-3)
     assert relaxed._contact_watch().consecutive == 5
+    assert relaxed._contact_policy_max_nm is None
+    capped = build({'scale': 2.0, 'min_threshold_nm': 0.6, 'consecutive': 5,
+                    'policy_max_threshold_nm': [1.5] * 6})
+    np.testing.assert_allclose(capped._contact_policy_max_nm, [1.5] * 6)
+    with pytest.raises(ConfigurationError):
+        build({'policy_max_threshold_nm': [1.5] * 5})
+    with pytest.raises(ConfigurationError):
+        build({'policy_max_threshold_nm': [-1.0] + [1.5] * 5})
     with pytest.raises(ConfigurationError):
         build({'sensitivity': 1})
     base.close()

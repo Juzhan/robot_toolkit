@@ -1186,16 +1186,26 @@ class Station:
 
     def _tunables(self, options: AgentOptions) -> dict:
         """Validated motion profile and contact settings of ``options``; changes nothing."""
-        tunables = {'contact_model': None, 'contact_monitor': {}}
+        tunables = {'contact_model': None, 'contact_monitor': {}, 'contact_policy_max_nm': None}
         if options.contact_calibration:
             from ..control.contact import ContactModel
             model = ContactModel.load(_resolve(options.contact_calibration))
             settings = dict(options.contact_options)
-            unknown = set(settings) - {'scale', 'min_threshold_nm', 'consecutive', 'rate_hz'}
+            unknown = set(settings) - {'scale', 'min_threshold_nm', 'consecutive', 'rate_hz',
+                                       'policy_max_threshold_nm'}
             if unknown:
                 raise ConfigurationError(f'agent.contact_options does not accept {sorted(unknown)}')
             model.thresholds = np.maximum(float(settings.get('scale', 1.0)) * model.thresholds,
                                           np.asarray(settings.get('min_threshold_nm', 0.0), float))
+            policy_max = settings.get('policy_max_threshold_nm')
+            if policy_max is not None:
+                values = np.asarray(policy_max, float)
+                if (values.ndim != 1 or values.shape != model.thresholds.shape
+                        or not np.isfinite(values).all() or np.any(values < 0)):
+                    raise ConfigurationError(
+                        'agent.contact_options.policy_max_threshold_nm must be one non-negative number '
+                        'per joint')
+                tunables['contact_policy_max_nm'] = values
             tunables['contact_model'] = model
             tunables['contact_monitor'] = {'consecutive': int(settings.get('consecutive', 3)),
                                            'rate_hz': float(settings.get('rate_hz', 100.0))}
@@ -1227,6 +1237,7 @@ class Station:
     def _set_tunables(self, tunables: dict) -> None:
         self.contact_model = tunables['contact_model']
         self._contact_monitor = tunables['contact_monitor']
+        self._contact_policy_max_nm = tunables.get('contact_policy_max_nm')
         self.speed, self.accel = tunables['speed'], tunables['accel']
 
     def reload_options(self) -> dict:
@@ -1333,10 +1344,22 @@ class Station:
         watching = monitor is not None and monitor.active
         latest = (monitor.latest if watching else None) or {}
         return {'watching': watching, 'ratio': latest.get('ratio'), 'joint': latest.get('joint'),
+                'thresholds_nm': (None if not watching
+                                  else np.round(monitor.model.thresholds, 3).tolist()),
+                'default_thresholds_nm': np.round(self.contact_model.thresholds, 3).tolist(),
+                'policy_max_threshold_nm': (None if self._contact_policy_max_nm is None
+                                            else np.round(self._contact_policy_max_nm, 3).tolist()),
                 'blocked_direction': None if block is None else np.round(block['direction'], 3).tolist()}
 
-    def _watch_servo(self, session):
-        """Watch a servo session for contact from here (at rest) on; ends with the session."""
+    def _watch_servo(self, session, contact_min_threshold_nm=None):
+        """Watch a servo session for contact from here (at rest) on; ends with the session.
+
+        ``contact_min_threshold_nm`` (per joint, N·m) overrides the thresholds for this session
+        only, clamped to ``agent.contact_options.policy_max_threshold_nm``; the station's own
+        model is copied, so the default thresholds are untouched when the session ends.
+        """
+        import copy
+
         from ..control.contact import ContactMonitor
 
         def stop(hit):
@@ -1346,7 +1369,14 @@ class Station:
             session.contact = hit
             self._abort.set()
 
-        monitor = ContactMonitor(self.contact_model, self.robot, stop, memory=self._contact_memory,
+        model = self.contact_model
+        if contact_min_threshold_nm is not None:
+            request = np.asarray(contact_min_threshold_nm, float)
+            active = np.minimum(request, self._contact_policy_max_nm)
+            model = copy.copy(self.contact_model)
+            model.thresholds = active.copy()
+        session.contact_thresholds_nm = [float(value) for value in model.thresholds]
+        monitor = ContactMonitor(model, self.robot, stop, memory=self._contact_memory,
                                  follow_rests=True, **self._contact_monitor)
         self._servo_contact = monitor.__enter__()
         if monitor.memory is None:
@@ -1717,7 +1747,8 @@ class Station:
     def servo_start(self, rate_hz: float = 100.0, max_speed_rad_s: float | None = None,
                     hold_timeout_s: float = 0.2, response: str = 'planned',
                     max_accel_rad_s2: float | None = None, mode: str = 'position',
-                    max_jerk_rad_s3: float = 30., contact_stop: bool | None = None) -> dict:
+                    max_jerk_rad_s3: float = 30., contact_stop: bool | None = None,
+                    contact_min_threshold_nm=None) -> dict:
         """Start streaming toward client targets (``servo_target``) at ``rate_hz``.
 
         Joint speed is capped at ``max_speed_rad_s`` (default: the station's motion profile
@@ -1734,6 +1765,12 @@ class Station:
         resistance, on a station with a contact calibration. By default planned position streams
         (jogging) are watched, and direct or velocity streams are not: the thresholds come from
         slow motion, and fast accelerations alone can exceed them.
+
+        ``contact_min_threshold_nm`` (one N·m value per joint, opt-in) raises/lowers the contact
+        stop line for this session only, clamped to ``agent.contact_options.policy_max_threshold_nm``;
+        the station's configured thresholds are restored when the session ends. It needs a
+        watched session (planned position stream with contact_stop not False) and a configured
+        policy maximum.
         """
         from .servo import NativeVelocitySession, ServoSession, VelocityServoSession
 
@@ -1773,19 +1810,39 @@ class Station:
                                response=response, max_accel_rad_s2=max_accel_rad_s2, **extra)
         watch = self.contact_model is not None and (
             contact_stop if contact_stop is not None else mode == 'position' and response == 'planned')
-        monitor = self._watch_servo(session) if watch else None
+        request = None
+        if contact_min_threshold_nm is not None:
+            if self.contact_model is None:
+                raise Rejected('contact_min_threshold_nm needs agent.contact_calibration on this station')
+            if not watch:
+                raise Rejected('contact_min_threshold_nm needs a watched contact session '
+                               '(contact_stop is off for this stream)')
+            if self._contact_policy_max_nm is None:
+                raise Rejected('contact_min_threshold_nm needs '
+                               'agent.contact_options.policy_max_threshold_nm on this station')
+            request = np.asarray(contact_min_threshold_nm, float).ravel()
+            if (request.shape != self.contact_model.thresholds.shape or not np.isfinite(request).all()
+                    or np.any(request < 0)):
+                raise Rejected(f'contact_min_threshold_nm must be one non-negative number per joint '
+                               f'({self.contact_model.thresholds.shape[0]} values)')
+        monitor = self._watch_servo(session, request) if watch else None
         try:
             session.start()
         except BaseException:
             self._end_servo_watch(None)
             raise
         self._servo = session
-        _log.info('servo: started at %.0f Hz, max %.2f rad/s, %s response', 1.0 / session.dt,
-                  session.max_step / session.dt, response)
+        active_thresholds = None if not watch else session.contact_thresholds_nm
+        _log.info('servo: started at %.0f Hz, max %.2f rad/s, %s response%s', 1.0 / session.dt,
+                  session.max_step / session.dt, response,
+                  '' if active_thresholds is None else
+                  f'; contact thresholds {np.round(active_thresholds, 3).tolist()} Nm'
+                  + (' (policy override clamped)' if request is not None else ''))
         return {'active': True, 'mode': mode, 'rate_hz': round(1.0 / session.dt, 3),
                 'max_speed_rad_s': round(session.max_step / session.dt, 4),
                 'max_accel_rad_s2': max_accel_rad_s2, 'response': response,
                 'contact_stop': monitor is not None and monitor.active,
+                'contact_thresholds_nm': active_thresholds,
                 'hold_timeout_s': session.hold_timeout_s}
 
     def servo_observe(self, camera: str, marker: dict | None = None, stamp: float | None = None) -> dict:

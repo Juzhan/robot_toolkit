@@ -12,6 +12,9 @@ deploy mount; bundles without an estimator use ``JointDeltaController`` unchange
 
 from __future__ import annotations
 
+HOME_RETURN_MAX_SPEED_RAD_S = 1.0
+HOME_RETURN_MAX_ACCEL_RAD_S2 = 2.0
+
 import hashlib
 import json
 import math
@@ -90,6 +93,16 @@ class EstimatorDeployConfig:
     fallback_image_age_s: float = 1.0 / 30.0  # image age used then
 
 
+def _parse_contact_thresholds(value, label: str) -> tuple[float, ...]:
+    """Validate an explicit per-joint minimum contact threshold vector (N·m)."""
+    if isinstance(value, (str, bytes)) or not hasattr(value, "__iter__"):
+        raise DeployError(f"{label} must be a list of non-negative numbers")
+    values = np.asarray(value, float).ravel()
+    if values.size == 0 or not np.isfinite(values).all() or np.any(values < 0):
+        raise DeployError(f"{label} must be one or more finite non-negative numbers")
+    return tuple(float(item) for item in values)
+
+
 @dataclass
 class DeployConfig:
     station_url: str = "http://127.0.0.1:8770"
@@ -108,6 +121,9 @@ class DeployConfig:
     target_lpf_s: float = 0.0
     max_home_move_rad: float = 0.4
     home_speed_rad_s: float = 0.8
+    # Opt-in per-session minimum contact thresholds (N·m per joint); the station clamps them to
+    # its agent.contact_options.policy_max_threshold_nm and restores its own thresholds afterwards.
+    contact_min_threshold_nm: tuple[float, ...] | None = None
     arm_frames: int = 3
     max_lost_s: float = 0.8
     short_dropout_ticks: int = 2
@@ -132,7 +148,8 @@ class DeployConfig:
             raise DeployError("deploy config must be a JSON object")
         known = {"station_url", "camera", "calibration", "mount", "T_tcp_blade", "home_shift_rad", "ball", "gripper",
                  "mount_check", "servo", "target_lpf_s", "max_home_move_rad", "home_speed_rad_s",
-                 "arm_frames", "max_lost_s", "short_dropout_ticks", "limit_spare_rad", "max_refused",
+                 "contact_min_threshold_nm", "arm_frames", "max_lost_s", "short_dropout_ticks",
+                 "limit_spare_rad", "max_refused",
                  "output_root", "max_view_angle_deg", "wait_ball_s", "estimator", "notes",
                  "camera_extrinsics_adjust", "max_blade_lift_m", "max_joint_offset_rad"}
         extra = sorted(set(data) - known)
@@ -226,6 +243,10 @@ class DeployConfig:
             adjust = np.asarray(data["camera_extrinsics_adjust"], float)
             if adjust.shape != (4, 4) or not np.isfinite(adjust).all():
                 raise DeployError("deploy.camera_extrinsics_adjust must be a finite 4x4 matrix")
+        contact_thresholds = data.get("contact_min_threshold_nm")
+        if contact_thresholds is not None:
+            contact_thresholds = _parse_contact_thresholds(
+                contact_thresholds, "deploy.contact_min_threshold_nm")
         def _optional_number(key):
             value = data.get(key)
             if value is None:
@@ -249,6 +270,7 @@ class DeployConfig:
             target_lpf_s=_number(data, "target_lpf_s", "deploy", 0.0),
             max_home_move_rad=_number(data, "max_home_move_rad", "deploy", 0.4),
             home_speed_rad_s=_number(data, "home_speed_rad_s", "deploy", 0.8),
+            contact_min_threshold_nm=contact_thresholds,
             arm_frames=arm_frames,
             max_lost_s=_number(data, "max_lost_s", "deploy", 0.8),
             short_dropout_ticks=drop,
@@ -499,24 +521,51 @@ def joint_at(history, t: float) -> np.ndarray:
 
 
 class HomeRamp:
-    """Targets that move toward HOME at no more than ``speed_rad_s`` per joint, from the last target
-    sent (or the measured joints), so a return after a lost ball does not trip the station's servo
-    tracking-error limit."""
+    """Planned targets that move toward HOME from the last target sent (or the measured joints).
 
-    def __init__(self, speed_rad_s: float = 0.8, dt: float = 1.0 / 30.0, clock=time.monotonic):
-        self.speed, self.dt, self.clock = float(speed_rad_s), float(dt), clock
-        self.last, self.t = None, None
+    The return speed is capped at ``HOME_RETURN_MAX_SPEED_RAD_S`` (1 rad/s) and acceleration-limited
+    to ``HOME_RETURN_MAX_ACCEL_RAD_S2`` (2 rad/s², the station's planned move profile), starting
+    from rest whenever a normal policy target was sent, so returning after a lost ball does not
+    make the dynamic-torque contact stop fire. ``sent`` marks an externally sent policy target
+    (starts the next return from rest); ``toward`` advances its own planned trajectory.
+    """
+
+    def __init__(self, speed_rad_s: float = 0.8, dt: float = 1.0 / 30.0, clock=time.monotonic,
+                 accel_rad_s2: float = HOME_RETURN_MAX_ACCEL_RAD_S2):
+        self.speed = min(max(float(speed_rad_s), 1e-6), HOME_RETURN_MAX_SPEED_RAD_S)
+        self.accel, self.dt, self.clock = float(accel_rad_s2), float(dt), clock
+        self.last, self.t, self.velocity = None, None, None
+
+    def _store(self, target, t):
+        self.last, self.t = np.asarray(target, float).copy(), t
 
     def sent(self, target):
-        self.last, self.t = np.asarray(target, float).copy(), self.clock()
+        self._store(target, self.clock())
+        self.velocity = None
 
     def toward(self, home, q):
         now = self.clock()
         start = np.asarray(q, float) if self.last is None else self.last
         dt = self.dt if self.t is None else min(max(now - self.t, 1e-3), 0.1)
-        step = np.clip(np.asarray(home, float) - start, -self.speed * dt, self.speed * dt)
-        self.sent(start + step)
-        return self.last.tolist()
+        error = np.asarray(home, float) - start
+        if self.velocity is None:
+            velocity = np.zeros_like(error)
+        else:
+            velocity = np.asarray(self.velocity, float)
+        # Planned speed: never faster than the cap, and slow enough to stop on arrival with the
+        # discrete linear deceleration (v²/(2a) + v dt/2 = |error|).
+        half = 0.5 * self.accel * dt
+        stop_speed = -half + np.sqrt(half * half + 2.0 * self.accel * np.abs(error))
+        desired = np.sign(error) * np.minimum(np.minimum(self.speed, stop_speed), np.abs(error) / dt)
+        velocity = np.clip(desired, velocity - self.accel * dt, velocity + self.accel * dt)
+        step = np.clip(velocity * dt, -np.abs(error), np.abs(error))
+        arrived = np.abs(error) <= 1e-9
+        step[arrived] = 0.0
+        velocity[arrived] = 0.0
+        target = start + step
+        self._store(target, now)
+        self.velocity = velocity
+        return target.tolist()
 
 
 def clamp_paddle(station, force: float, summary: dict, width_range, held_max_width: float, reclamp: bool,
@@ -674,7 +723,7 @@ def install_sigterm() -> None:
 
 def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bool = False,
         station=None, url: str | None = None, wait_ball_s: float | None = None,
-        clock=time.monotonic, sleep=time.sleep) -> dict:
+        contact_min_threshold_nm=None, clock=time.monotonic, sleep=time.sleep) -> dict:
     """Run one policy session; returns the summary dict (also written to the output directory).
 
     ``bundle``: ``PolicyBundle`` (from a checkpoint, legacy controller or cache); ``deploy``: ``DeployConfig`` or
@@ -688,6 +737,11 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
         raise ValueError(f"seconds must be > 0, got {seconds}")
     wait = deploy.wait_ball_s if wait_ball_s is None else float(wait_ball_s)
     geometry = load_geometry(deploy, bundle.joint_count)
+    contact_thresholds = (deploy.contact_min_threshold_nm if contact_min_threshold_nm is None
+                          else _parse_contact_thresholds(contact_min_threshold_nm, "contact_min_threshold_nm"))
+    if contact_thresholds is not None and len(contact_thresholds) != bundle.joint_count:
+        raise DeployError(f"contact_min_threshold_nm needs {bundle.joint_count} values, "
+                          f"got {len(contact_thresholds)}")
     external = geometry.camera_kind == "external"
     # The wrist camera rides on the blade, so the view angle is fixed and checkable up front; an
     # external camera's view of the blade depends on the pose and is checked on the first frame.
@@ -720,6 +774,8 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
         "format": bundle.format,
         "robot_toolkit_version": toolkit_version,
         "station_url": station_url,
+        "contact_min_threshold_nm": (None if contact_thresholds is None
+                                     else list(contact_thresholds)),
     }
     summary = {"directory": str(directory), "live": bool(live), "standby": bool(standby), "stop_reason": None,
                "targets_sent": 0, "bundle": str(bundle.path) if bundle.path else None,
@@ -731,7 +787,10 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
                "camera": deploy.camera, "camera_kind": geometry.camera_kind,
                "T_camera_blade": geometry.T_camera_blade.tolist(), "view_angle_deg": angle,
                "home_shift_rad": geometry.home_shift.tolist(), "home_rad": home.tolist(),
-               "target_lpf_s": deploy.target_lpf_s, "metadata": metadata}
+               "target_lpf_s": deploy.target_lpf_s,
+              "contact_min_threshold_nm": (None if contact_thresholds is None
+                                           else list(contact_thresholds)),
+              "metadata": metadata}
     if bundle.estimator is not None:
         summary["estimator"] = {"spec": bundle.estimator, "estimation_dir": str(bundle.estimation_dir),
                                 "max_blind_s": deploy.estimator.max_blind_s,
@@ -909,14 +968,57 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
         else:
             summary["gripper_width_m"] = client.read()["gripper_width"]
 
+        # Probe the station's contact configuration even in a dry run so the requested/effective
+        # per-session thresholds are visible before any motion. Older stations or fakes may lack it.
+        contact_info = status.get("contact") if isinstance(status, dict) else None
+        if contact_info is None:
+            probe_contact = getattr(client, "contact_status", None)
+            if callable(probe_contact):
+                try:
+                    contact_info = probe_contact()
+                except Exception:  # noqa: BLE001 - optional status route
+                    contact_info = None
+        if isinstance(contact_info, dict) or contact_thresholds is not None:
+            info = contact_info if isinstance(contact_info, dict) else {}
+            requested = None if contact_thresholds is None else [float(v) for v in contact_thresholds]
+            default_nm = info.get("default_thresholds_nm")
+            max_nm = info.get("policy_max_threshold_nm")
+            expected = None
+            if requested is not None:
+                expected = (requested if max_nm is None
+                            else [round(float(v), 4) for v in np.minimum(requested, max_nm)])
+            summary["contact_thresholds"] = {
+                "requested_nm": requested, "station_default_nm": default_nm,
+                "station_policy_max_nm": max_nm, "expected_active_nm": expected,
+                "watching": info.get("watching")}
+            if requested is not None:
+                print(f"CONTACT THRESHOLDS requested {requested} Nm; station default {default_nm} Nm, "
+                      f"max {max_nm} Nm; active (clamped) {expected} Nm", flush=True)
+            elif default_nm is not None:
+                print(f"CONTACT THRESHOLDS station default {default_nm} Nm", flush=True)
         started = None
         try:
             controller.reset()
             if live:
-                summary["servo"] = client.servo_start(rate_hz=deploy.servo.rate_hz,
-                                                      max_speed_rad_s=deploy.servo.max_speed_rad_s,
-                                                      hold_timeout_s=deploy.servo.hold_timeout_s,
-                                                      contact_stop=deploy.servo.contact_stop)
+                servo_options = {"rate_hz": deploy.servo.rate_hz,
+                                 "max_speed_rad_s": deploy.servo.max_speed_rad_s,
+                                 "hold_timeout_s": deploy.servo.hold_timeout_s,
+                                 "contact_stop": deploy.servo.contact_stop}
+                if contact_thresholds is not None:
+                    servo_options["contact_min_threshold_nm"] = list(contact_thresholds)
+                summary["servo"] = client.servo_start(**servo_options)
+                active = (summary["servo"].get("contact_thresholds_nm")
+                          if isinstance(summary["servo"], dict) else None)
+                if isinstance(summary.get("contact_thresholds"), dict):
+                    summary["contact_thresholds"]["active_nm"] = active
+                if contact_thresholds is not None:
+                    print(f"CONTACT MIN THRESHOLDS requested {list(contact_thresholds)} Nm; "
+                          f"station active {active} Nm", flush=True)
+                    expected = summary.get("contact_thresholds", {}).get("expected_active_nm")
+                    if (active is not None and expected is not None
+                            and not np.allclose(active, expected, atol=1e-3)):
+                        print(f"WARNING: station active contact thresholds {active} Nm differ from the "
+                              f"expected clamped values {expected} Nm", flush=True)
                 print(f"SERVO ACTIVE {summary['servo']}", flush=True)
             started, tick, lost, refused, lost_since = clock(), 0, 0, 0, None
             lpf_state, lpf_t = None, None

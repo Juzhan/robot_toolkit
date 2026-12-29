@@ -875,3 +875,95 @@ def test_external_geometry_requires_tcp_blade_and_rejects_mount(tmp_path):
     with pytest.raises(DeployError, match="camera_extrinsics_adjust"):
         DeployConfig.from_dict({"calibration": str(calibration), "T_tcp_blade": T_tcp_blade.tolist(),
                                 "camera_extrinsics_adjust": [[1.0, 2.0]]})
+
+
+def test_deploy_and_runner_contact_threshold_override(tmp_path):
+    from robot_toolkit.policy.runner import DeployConfig, DeployError
+
+    K, T = _camera_and_transform()
+    ball = np.array([0.015, -0.01, 0.02])
+    calibration = tmp_path / "calibration.json"
+    calibration.write_text(json.dumps({"cameras": {"wrist_camera": {
+        "intrinsics": K.tolist(), "width": 640, "height": 480, "tcp_camera": np.eye(4).tolist()}}}))
+    mount = tmp_path / "mount.json"
+    mount.write_text(json.dumps({"T_camera_blade": T.tolist(), "home_shift_rad": [0.0] * 6,
+                                 "face": "red"}))
+    manifest = _manifest(layers=[36, 16, 6])
+    manifest["observation"]["blade_radius_m"] = 0.08
+    manifest["action"]["ema"] = 0.5
+    bundle = PolicyBundle.save(tmp_path / "bundle", manifest, _random_weights([36, 16, 6]))
+    data = {"calibration": str(calibration), "mount": str(mount), "mount_check": None,
+            "gripper": {"mode": "none"}, "output_root": str(tmp_path / "runs"),
+            "contact_min_threshold_nm": [2.5, 4.5, 3.5, 2.0, 1.2, 1.2]}
+    deploy = DeployConfig.from_dict(data)
+    assert deploy.contact_min_threshold_nm == (2.5, 4.5, 3.5, 2.0, 1.2, 1.2)
+    with pytest.raises(DeployError):
+        DeployConfig.from_dict({**data, "contact_min_threshold_nm": "2.5,4.5"})
+    with pytest.raises(DeployError):
+        DeployConfig.from_dict({**data, "contact_min_threshold_nm": [2.5, -1.0]})
+    with pytest.raises(DeployError, match="needs 6 values"):
+        run(bundle, deploy, live=False, seconds=0.1, station=object(), wait_ball_s=0.01,
+            contact_min_threshold_nm=[1.0, 2.0])
+
+    class LiveFakeStation(FakeStation):
+        def __init__(self):
+            super().__init__(K, T, ball, HOME)
+            self.servo_kwargs = None
+            self.targets = []
+
+        def call(self, method, *args, **kwargs):
+            self.calls.append((method, args, kwargs))
+            if method == "station.move_joints":
+                return {"outcome": "completed"}
+            return super().call(method, *args, **kwargs)
+
+        def servo_start(self, *args, **kwargs):
+            self.servo_kwargs = dict(kwargs)
+            return {"active": True, "contact_stop": True,
+                    "contact_thresholds_nm": kwargs.get("contact_min_threshold_nm")}
+
+        def servo_target(self, *args, **kwargs):
+            self.targets.append(kwargs.get("joints"))
+            return {"active": True, "tracking_rad": 0.0}
+
+        def servo_stop(self):
+            return {"reason": "stopped", "contact_thresholds_nm": None}
+
+    station = LiveFakeStation()
+    summary = run(bundle, deploy, live=True, seconds=0.12, station=station, wait_ball_s=0.2,
+                  contact_min_threshold_nm=[3.5, 6.0, 5.0, 2.5, 1.5, 1.5], sleep=time.sleep)
+    assert summary["contact_min_threshold_nm"] == [3.5, 6.0, 5.0, 2.5, 1.5, 1.5]
+    assert station.servo_kwargs["contact_min_threshold_nm"] == [3.5, 6.0, 5.0, 2.5, 1.5, 1.5]
+    assert summary["metadata"]["contact_min_threshold_nm"] == [3.5, 6.0, 5.0, 2.5, 1.5, 1.5]
+    assert station.targets
+
+    # Without any override the runner does not send the optional keyword at all.
+    station = LiveFakeStation()
+    deploy_default = DeployConfig.from_dict({**data, "contact_min_threshold_nm": None})
+    run(bundle, deploy_default, live=True, seconds=0.12, station=station, wait_ball_s=0.2,
+        sleep=time.sleep)
+    assert "contact_min_threshold_nm" not in station.servo_kwargs
+
+
+def test_home_ramp_is_acceleration_limited_and_speed_capped():
+    from robot_toolkit.policy.runner import HomeRamp
+
+    now = [0.0]
+    ramp = HomeRamp(speed_rad_s=3.0, dt=0.01, clock=lambda: now[0])
+    home, q = np.zeros(6), np.full(6, 1.0)
+    ramp.sent(q)
+    targets = []
+    for _ in range(160):
+        now[0] += 0.01
+        targets.append(np.asarray(ramp.toward(home, q), float))
+    path = np.vstack([q, targets])
+    steps = np.abs(np.diff(path, axis=0))
+    speeds = steps / 0.01
+    assert speeds.max() <= 1.0 + 1e-9                    # capped at 1.0 rad/s even though 3.0 requested
+    assert np.max(np.abs(np.diff(speeds, axis=0)) / 0.01) <= 2.0 + 1e-6  # accelerations <= 2 rad/s²
+    assert steps[0].max() <= 2.0 * 0.01 * 0.01 + 1e-12  # starts from rest
+    # A normal policy target resets the return ramp to rest.
+    ramp.sent(np.full(6, 0.8))
+    now[0] += 0.01
+    resumed = np.abs(np.asarray(ramp.toward(home, q)) - 0.8)
+    assert resumed.max() <= 2.0 * 0.01 * 0.01 + 1e-12

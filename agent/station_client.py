@@ -351,7 +351,8 @@ class StationClient:
     def servo_start(self, rate_hz: float = 100.0, max_speed_rad_s: float | None = None,
                     hold_timeout_s: float = 0.2, response: str = 'planned',
                     max_accel_rad_s2: float | None = None, mode: str = 'position',
-                    max_jerk_rad_s3: float = 30., contact_stop: bool | None = None) -> dict:
+                    max_jerk_rad_s3: float = 30., contact_stop: bool | None = None,
+                    contact_min_threshold_nm=None) -> dict:
         """Stream toward the newest ``servo_target``; holds still when targets stop coming.
 
         ``response='direct'`` (with ``max_accel_rad_s2``) has the arm follow the stream at once
@@ -359,10 +360,15 @@ class StationClient:
 
         ``contact_stop``: end the session with ``contact_detected`` when the arm meets resistance
         (default: on for planned position streams of a station calibrated for it; pass ``False``
-        for fast dynamic control)."""
+        for fast dynamic control). ``contact_min_threshold_nm`` requests per-joint minimum
+        contact thresholds for this session only; the station clamps them to its configured
+        policy maximum and restores its defaults afterwards."""
         extra = {} if mode == 'position' else {'mode': mode, 'max_jerk_rad_s3': max_jerk_rad_s3}
         if contact_stop is not None:
             extra['contact_stop'] = bool(contact_stop)
+        if contact_min_threshold_nm is not None:
+            extra['contact_min_threshold_nm'] = [float(v) for v in np.asarray(
+                contact_min_threshold_nm, float).ravel()]
         return self.call('station.servo_start', rate_hz=rate_hz, max_speed_rad_s=max_speed_rad_s,
                          hold_timeout_s=hold_timeout_s, response=response,
                          max_accel_rad_s2=max_accel_rad_s2, **extra)

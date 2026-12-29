@@ -237,7 +237,8 @@ against the robot_toolkit repo root; absolute paths are allowed.
 | `servo` | `rate_hz`, `max_speed_rad_s`, `hold_timeout_s` |
 | `target_lpf_s` | first-order low-pass on sent targets (soft-servo emulation; 0 = off) |
 | `max_home_move_rad` | refuse a planned move to HOME larger than this on any joint |
-| `home_speed_rad_s` | max joint speed of returns to HOME after a ball loss |
+| `home_speed_rad_s` | requested max joint speed of returns to HOME after a ball loss (the runner caps returns at 1.0 rad/s and plans them at 2 rad/s²) |
+| `contact_min_threshold_nm` | opt-in per-joint minimum contact thresholds (N·m) for the live servo session; the station clamps them to its `agent.contact_options.policy_max_threshold_nm` and restores its default thresholds when the session ends. `null`/absent keeps the station defaults. Enabled in `piper_pingpong.json` as `[2.5, 4.5, 3.5, 2.0, 1.2, 1.2]` (station max `[3.5, 6, 5, 2.5, 1.5, 1.5]`); `--contact-min-nm` overrides the deploy value |
 | `arm_frames` | standby: consecutive seen frames before control |
 | `max_lost_s`, `short_dropout_ticks` | ball-loss handling: hold `short_dropout_ticks`, level at HOME, end the episode after `max_lost_s` |
 | `limit_spare_rad`, `max_refused` | targets stay `limit_spare_rad` inside the station margin; consecutive refused targets stop the run |
@@ -259,6 +260,10 @@ rtk policy run --checkpoint <run>/<experiment>/checkpoints/global_step_200 --dep
 
 # live (MOVES THE ROBOT): clamp/check gripper, move to HOME, mount check, stream servo targets
 rtk policy run --checkpoint <run>/<experiment>/checkpoints/global_step_200 --deploy piper_pingpong --live --seconds 20 --standby
+
+# optional one-off contact threshold override for this servo session (clamped by the station)
+rtk policy run --bundle bundles/piper_float500 --deploy piper_pingpong \
+  --contact-min-nm 2.5,4.5,3.5,2.0,1.2,1.2 --live --standby --seconds 300
 ```
 
 `python -m robot_toolkit.policy ...` is the same as `rtk policy ...`. Each run writes `run.jsonl`,
@@ -276,10 +281,44 @@ rtk policy run --checkpoint <run>/<experiment>/checkpoints/global_step_200 --dep
 - Targets are clipped to `HOME +/- max_offset_rad` (from the derived spec, as in training) and inside
   the station limits minus `limit_spare_rad`. A refused servo target keeps the previous one; after
   `max_refused` in a row the run stops.
-- Ball loss: after `short_dropout_ticks` the paddle levels at HOME (ramped at `home_speed_rad_s`);
-  after `max_lost_s` the non-standby run stops; with `--standby` the arm returns home and waits.
+- Ball loss: after `short_dropout_ticks` the paddle levels at HOME; after `max_lost_s` the
+  non-standby run stops, and with `--standby` the arm returns home and waits. Returns are planned:
+  at most 1.0 rad/s (even if `home_speed_rad_s` asks for more) and 2 rad/s², starting from rest,
+  so the dynamic-torque contact stop is not tripped by the return itself.
 - Stops on time limit, station fault, gripper width drift, Ctrl-C or SIGTERM (recorded as
   `stop_reason` in `summary.json`; `servo_stop` always runs in the live cleanup).
+
+### Per-session contact threshold override (opt-in)
+
+`ContactModel` predicts gravity and static `[k, c, v, b]` friction only, without an inertial (q̈)
+term, so fast small balancing oscillations leave unexplained inertial torque (observed ~1.2 Nm on
+Piper joint 4) above the default `agent.contact_options.min_threshold_nm` line of 1.0 Nm. A policy
+run can request per-joint minimum thresholds for its live servo session only:
+
+- Deploy key `contact_min_threshold_nm` (see `configs/policy/piper_pingpong.json`:
+  `[2.5, 4.5, 3.5, 2.0, 1.2, 1.2]`), or CLI `--contact-min-nm 2.5,4.5,3.5,2.0,1.2,1.2`
+  (overrides the deploy value).
+- The station (`agent/station.py`) validates length/finiteness/non-negativity and clamps each
+  value to `agent.contact_options.policy_max_threshold_nm` (currently
+  `[3.5, 6, 5, 2.5, 1.5, 1.5]` in `configs/tasks/piper_agent.json`). An override without a
+  configured policy maximum, a wrong-length vector, or an unwatched stream is rejected.
+- The override is applied to a per-session copy of the contact model inside `servo_start`; the
+  station logs the active thresholds, returns them as `contact_thresholds_nm` in the start reply
+  and `servo_stop`, and `contact_status()` reports `default_thresholds_nm` /
+  `policy_max_threshold_nm` / active `thresholds_nm`. The station's default model is unchanged,
+  so thresholds are restored automatically after the session.
+- The runner and a dry run report the requested, station-default, station-max and expected clamped
+  thresholds (in the console and `summary.json` -> `contact_thresholds`). `--live` sends the
+  override in `station.servo_start`; the station must be restarted after changing its config or
+  `agent/station.py` for the route and `policy_max_threshold_nm` to take effect.
+
+Restart the Piper station (no motion) after updating `agent/station.py` /
+`configs/tasks/piper_agent.json`:
+
+```bash
+kill -TERM <old station pid>
+cd /home/jz/ws && /home/jz/ws/RealSense-Stereo-Trial/.venv-linux/bin/python -u -m robot_toolkit.agent.remote   serve piper_agent --execute --image-channels --host 0.0.0.0 --port 8770   >> StrangeLoop/data/real-robot/station.log 2>&1 &
+```
 
 ## Switching camera or home pose
 

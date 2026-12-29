@@ -143,3 +143,19 @@ def test_scaled_path_uses_existing_checks_and_never_speeds_up(client):
     scaled = remote.move_joints(path, slowdown=3)['diagnostics']
     assert scaled['slowdown'] == 3
     assert scaled['execution']['samples'] == 3 * (normal['execution']['samples'] - 1) + 1
+
+
+def test_servo_start_forwards_contact_threshold_override_and_restores(client):
+    _, remote, station = client
+    from robot_toolkit.control.contact import ContactModel
+
+    station.contact_model = ContactModel(None, [f'j{i}' for i in range(6)], np.zeros((6, 4)),
+                                         np.full(6, 2.0), signal='external_effort')
+    station._contact_policy_max_nm = np.array([3.0, 4.0, 5.0, 2.5, 1.5, 1.5])
+    expected = [3.0, 4.0, 5.0, 2.5, 1.5, 1.5]
+    report = remote.servo_start(max_speed_rad_s=0.5,
+                                contact_min_threshold_nm=[9.0, 4.0, 5.0, 2.5, 1.5, 1.5])
+    assert report['contact_thresholds_nm'] == pytest.approx(expected)
+    stopped = remote.servo_stop()
+    assert stopped['contact_thresholds_nm'] == pytest.approx(expected)
+    np.testing.assert_allclose(station.contact_model.thresholds, 2.0)
