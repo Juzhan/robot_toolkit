@@ -111,14 +111,14 @@ class JointDeltaController:
     def update_joint_velocity(self, state: dict) -> np.ndarray:
         """Smoothed joint velocity used by the observation.
 
-        ``state["qd"]`` (the station's driver joint velocity, when the station provides it) is preferred;
-        otherwise (or when it is missing/non-finite) the velocity is a smoothed finite difference of
-        consecutive ``state["q"]``/``state["t"]`` (EMA weight ``joint_velocity_smoothing``).  Both paths
-        apply the same low-pass, so the feature noise is comparable on a station that reports qd.
+        By default this is a smoothed finite difference of consecutive ``state["q"]``/``state["t"]``
+        (EMA weight ``joint_velocity_smoothing``), the behaviour every bundle was validated with on the
+        real arm.  ``state["qd"]`` (the station's driver joint velocity) is used only when
+        ``prefer_station_qd`` is set: on the Piper it is far noisier than the finite difference.
         """
         q = np.asarray(state["q"], float)
         t = float(state["t"])
-        driver = state.get("qd")
+        driver = state.get("qd") if getattr(self, "prefer_station_qd", False) else None
         raw = None
         if driver is not None:
             driver = np.asarray(driver, float).ravel()

@@ -131,6 +131,9 @@ class ToolSpaceEkfController(EkfJointDeltaController):
             raise ValueError(f"qd_source must be auto, station or finite_difference, got {qd_source!r}")
         self.is_delta = is_tool_delta(bundle.manifest)
         self.qd_source = qd_source
+        # "auto" keeps the finite-difference velocity every bundle was validated with; only an
+        # explicit "station" reads the (noisier) driver qd.
+        self.prefer_station_qd = qd_source == "station"
         self.dtype = np.dtype(dtype)
         tool_space = bundle.manifest["tool_space"]
         chain = tool_space["chain"]

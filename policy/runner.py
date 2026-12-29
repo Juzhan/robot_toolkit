@@ -124,6 +124,8 @@ class DeployConfig:
     # Opt-in per-session minimum contact thresholds (N·m per joint); the station clamps them to
     # its agent.contact_options.policy_max_threshold_nm and restores its own thresholds afterwards.
     contact_min_threshold_nm: tuple[float, ...] | None = None
+    # Tool-space bundles: where joint velocity comes from ("auto", "station", "finite_difference").
+    qd_source: str = "auto"
     arm_frames: int = 3
     max_lost_s: float = 0.8
     short_dropout_ticks: int = 2
@@ -148,7 +150,7 @@ class DeployConfig:
             raise DeployError("deploy config must be a JSON object")
         known = {"station_url", "camera", "calibration", "mount", "T_tcp_blade", "home_shift_rad", "ball", "gripper",
                  "mount_check", "servo", "target_lpf_s", "max_home_move_rad", "home_speed_rad_s",
-                 "contact_min_threshold_nm", "arm_frames", "max_lost_s", "short_dropout_ticks",
+                 "contact_min_threshold_nm", "qd_source", "arm_frames", "max_lost_s", "short_dropout_ticks",
                  "limit_spare_rad", "max_refused",
                  "output_root", "max_view_angle_deg", "wait_ball_s", "estimator", "notes",
                  "camera_extrinsics_adjust", "max_blade_lift_m", "max_joint_offset_rad"}
@@ -271,6 +273,7 @@ class DeployConfig:
             max_home_move_rad=_number(data, "max_home_move_rad", "deploy", 0.4),
             home_speed_rad_s=_number(data, "home_speed_rad_s", "deploy", 0.8),
             contact_min_threshold_nm=contact_thresholds,
+            qd_source=_qd_source(data),
             arm_frames=arm_frames,
             max_lost_s=_number(data, "max_lost_s", "deploy", 0.8),
             short_dropout_ticks=drop,
@@ -377,6 +380,13 @@ def _load_external_geometry(deploy: DeployConfig, joint_count: int, K: np.ndarra
                     deploy.camera_extrinsics_adjust)
 
 
+def _qd_source(data: dict) -> str:
+    value = data.get("qd_source", "auto")
+    if value not in ("auto", "station", "finite_difference"):
+        raise DeployError(f"deploy qd_source must be auto, station or finite_difference, got {value!r}")
+    return value
+
+
 def make_controller(bundle: PolicyBundle, deploy: DeployConfig, geometry: Geometry, lower, upper):
     """Controller for the bundle format: joint delta, EKF joint delta, or tool-space EKF."""
     if bundle.format in (FORMAT_TOOL_JOINT, FORMAT_TOOL_DELTA):
@@ -385,7 +395,8 @@ def make_controller(bundle: PolicyBundle, deploy: DeployConfig, geometry: Geomet
         T_control_blade = geometry.T_control_blade if geometry.T_control_blade is not None else np.eye(4)
         return ToolSpaceEkfController(bundle, lower, upper, geometry.home_shift,
                                       T_control_blade=T_control_blade,
-                                      max_blind_s=deploy.estimator.max_blind_s)
+                                      max_blind_s=deploy.estimator.max_blind_s,
+                                      qd_source=deploy.qd_source)
     if bundle.estimator is None:
         return JointDeltaController(bundle, lower, upper, geometry.home_shift)
     from .estimator import EkfJointDeltaController
@@ -710,6 +721,47 @@ def _write_records_npz(directory: Path, records: list[dict], obs_dim: int) -> Pa
     return path
 
 
+PREFLIGHT_TOLERANCE_MARGIN_RAD = 0.01
+
+
+def _preflight_problems(state: dict, limits: dict, status: dict, live: bool) -> list[str]:
+    """Read-only start checks: hardware joint limits, leader/freedrive mode, disabled joints, station block."""
+    problems: list[str] = []
+    extra = state.get("extra") if isinstance(state, dict) else None
+    extra = extra if isinstance(extra, dict) else {}
+    feedback = str(extra.get("feedback") or "").lower()
+    if feedback == "leader" or extra.get("freedrive") is True:
+        problems.append("the arm reports leader/freedrive mode (it ignores joint targets): exit it with "
+                        "station.freedrive(False) or station.recover() before starting")
+    elif extra.get("enabled") is False:
+        problems.append("the arm reports a joint not enabled (enabled=false), so a move to HOME would stall "
+                        "on a tracking error: call station.recover() (or station.freedrive(False)) and retry")
+    q = state.get("q") if isinstance(state, dict) else None
+    lower, upper = (limits or {}).get("lower"), (limits or {}).get("upper")
+    if q is not None and lower is not None and upper is not None:
+        q = np.asarray(q, float).ravel()
+        lower = np.asarray(lower, float).ravel()
+        upper = np.asarray(upper, float).ravel()
+        excess = np.maximum(np.maximum(lower - q, q - upper), 0.0)
+        tolerance = float((status or {}).get("start_limit_tolerance_rad",
+                                             (limits or {}).get("start_limit_tolerance_rad", 0.05)))
+        allowed = max(0.0, tolerance - PREFLIGHT_TOLERANCE_MARGIN_RAD)
+        worst = int(np.argmax(excess)) if excess.size else 0
+        if excess.size and excess[worst] > allowed:
+            problems.append(f"joint {worst + 1} is {excess[worst]:.3f} rad past its limit; push it back by hand "
+                            f"(station start tolerance {tolerance:.3f} rad, pre-flight margin "
+                            f"{PREFLIGHT_TOLERANCE_MARGIN_RAD:.3f} rad)")
+    if live and isinstance(status, dict):
+        if status.get("blocked") is not None:
+            problems.append(f"station is blocked ({status.get('blocked')}): clear the cause and call "
+                            "station.recover()")
+        elif status.get("arm_fault"):
+            problems.append(f"arm fault ({status.get('arm_fault')}): clear the cause and call station.recover()")
+        elif not status.get("execute", True):
+            problems.append("station is read-only (execute=false); start it with execute enabled")
+    return problems
+
+
 def _terminate(signum, frame):
     raise KeyboardInterrupt(f"signal {signum}")
 
@@ -824,6 +876,17 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
             print("WARNING: " + message + " (read-only dry run widens the target clip to HOME)", flush=True)
             lower = np.minimum(lower, home) - deploy.limit_spare_rad
             upper = np.maximum(upper, home) + deploy.limit_spare_rad
+        start_state = client.read()
+        check_limits = limits if not outside else {**limits, "lower": None, "upper": None}
+        problems = _preflight_problems(start_state, check_limits, status, live)
+        summary["preflight"] = {"ok": not problems, "problems": problems,
+                                "q_rad": np.asarray(start_state.get("q", []), float).tolist(),
+                                "feedback": (start_state.get("extra") or {}).get("feedback")
+                                if isinstance(start_state.get("extra"), dict) else None,
+                                "enabled": (start_state.get("extra") or {}).get("enabled")
+                                if isinstance(start_state.get("extra"), dict) else None}
+        if problems:
+            raise RuntimeError("pre-flight failed: " + "; ".join(problems))
         controller = make_controller(bundle, deploy, geometry, lower, upper)
         estimating = bundle.estimator is not None
         safe_lower = lower + deploy.limit_spare_rad
@@ -914,7 +977,8 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
         grip_width = None
         if live:
             if not status.get("execute") or status.get("blocked") is not None:
-                raise RuntimeError(f"station not ready: {status}")
+                raise RuntimeError(f"station not ready: {status}; if it is blocked, clear the cause and call "
+                                   "station.recover()")
             q_now = np.asarray(client.read()["q"], float)
             move = float(np.max(np.abs(home - q_now)))
             if move > deploy.max_home_move_rad:
@@ -923,7 +987,9 @@ def run(bundle, deploy, *, live: bool = False, seconds: float = 8.0, standby: bo
             receipt = client.call("station.move_joints", list(home))
             summary["home_outcome"] = receipt.get("outcome")
             if receipt.get("outcome") != "completed":
-                raise RuntimeError(f"move to HOME did not complete: {receipt.get('outcome')} {receipt.get('reason')}")
+                raise RuntimeError(f"move to HOME did not complete: {receipt.get('outcome')} {receipt.get('reason')}; "
+                                   "if the arm is in leader/freedrive mode or a joint is not enabled, call "
+                                   "station.recover() or station.freedrive(False) and retry")
             sleep(0.3)
             deadline = clock() + 10.0
             if external:

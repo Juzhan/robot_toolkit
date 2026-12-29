@@ -971,3 +971,139 @@ def test_home_ramp_is_acceleration_limited_and_speed_capped():
     now[0] += 0.01
     resumed = np.abs(np.asarray(ramp.toward(home, q)) - 0.8)
     assert resumed.max() <= 2.0 * 0.01 * 0.01 + 1e-12
+
+
+# --------------------------------------------------------------------------- pre-flight and qd_source
+def test_preflight_rejects_a_joint_past_its_hardware_limit_and_leader_or_disabled_arm():
+    from robot_toolkit.policy.runner import _preflight_problems
+
+    limits = {"lower": [-1.0] * 6, "upper": [1.0] * 6, "margin_rad": 0.09}
+    status = {"execute": True, "blocked": None, "arm_fault": None, "start_limit_tolerance_rad": 0.05}
+    ok = {"q": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], "extra": {"feedback": "follower", "enabled": True}}
+    assert _preflight_problems(ok, limits, status, live=True) == []
+    # excess 0.02 rad is inside the 0.05 - 0.01 safety-margin allowance
+    inside = {"q": [0.0] * 6, "extra": {"enabled": True}}
+    inside["q"][1] = 1.02
+    assert _preflight_problems(inside, limits, status, live=False) == []
+    past = {"q": [0.0] * 6, "extra": {"enabled": True}}
+    past["q"][1] = 1.10
+    problems = _preflight_problems(past, limits, status, live=True)
+    assert any("joint 2 is 0.100 rad past its limit; push it back by hand" in item for item in problems)
+
+    leader = {"q": [0.0] * 6, "extra": {"feedback": "leader", "enabled": True}}
+    problems = _preflight_problems(leader, limits, status, live=True)
+    assert any("leader/freedrive" in item and "station.freedrive(False)" in item for item in problems)
+    disabled = {"q": [0.0] * 6, "extra": {"feedback": "follower", "enabled": False}}
+    problems = _preflight_problems(disabled, limits, status, live=True)
+    assert any("not enabled" in item and "station.recover()" in item for item in problems)
+    blocked = {"execute": True, "blocked": "protective_stop", "arm_fault": None}
+    assert any("station.recover()" in item for item in _preflight_problems(ok, limits, blocked, live=True))
+    assert _preflight_problems(ok, limits, blocked, live=False) == []
+
+
+def test_runner_refuses_to_start_in_leader_mode_or_past_a_joint_limit(tmp_path):
+    K, T = _camera_and_transform()
+    ball = np.array([0.015, -0.01, 0.02])
+    calibration = tmp_path / "calibration.json"
+    calibration.write_text(json.dumps({"cameras": {"wrist_camera": {
+        "intrinsics": K.tolist(), "width": 640, "height": 480, "tcp_camera": np.eye(4).tolist()}}}))
+    mount = tmp_path / "mount.json"
+    mount.write_text(json.dumps({"T_camera_blade": T.tolist(), "home_shift_rad": [0.0] * 6, "face": "red"}))
+    manifest = _manifest(layers=[36, 16, 6])
+    bundle = PolicyBundle.save(tmp_path / "preflight_bundle", manifest, _random_weights([36, 16, 6]))
+    deploy = DeployConfig.from_dict({
+        "calibration": str(calibration), "mount": str(mount),
+        "ball": {"hsv_lo": [10, 150, 110], "hsv_hi": [32, 255, 255]},
+        "gripper": {"mode": "none"}, "mount_check": None,
+        "output_root": str(tmp_path / "runs"),
+    })
+
+    class ModeStation(FakeStation):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.extra = {"feedback": "follower", "enabled": True}
+            self.lower = [-1.0] * 6
+            self.upper = [1.0] * 6
+
+        def call(self, method, *args, **kwargs):
+            if method == "station.joint_limits":
+                return {"lower": self.lower, "upper": self.upper, "margin_rad": 0.09}
+            return super().call(method, *args, **kwargs)
+
+        def read(self):
+            state = super().read()
+            state["extra"] = dict(self.extra)
+            return state
+
+    station = ModeStation(K, T, ball, HOME)
+    station.extra = {"feedback": "leader", "enabled": True}
+    with pytest.raises(RuntimeError, match="pre-flight failed: .*leader/freedrive.*station.freedrive\\(False\\)"):
+        run(bundle, deploy, live=False, seconds=0.05, station=station, wait_ball_s=0.01, sleep=time.sleep)
+    assert not any(method == "station.capture" for method, _, _ in station.calls)
+
+    station = ModeStation(K, T, ball, HOME)
+    station.extra = {"feedback": "follower", "enabled": False}
+    with pytest.raises(RuntimeError, match="pre-flight failed: .*not enabled.*station.recover\\(\\)"):
+        run(bundle, deploy, live=False, seconds=0.05, station=station, wait_ball_s=0.01, sleep=time.sleep)
+
+    station = ModeStation(K, T, ball, HOME)
+    station.q = np.asarray(HOME, float).copy()
+    station.q[1] = 1.1
+    with pytest.raises(RuntimeError, match="joint 2 is 0.100 rad past its limit; push it back by hand"):
+        run(bundle, deploy, live=False, seconds=0.05, station=station, wait_ball_s=0.01, sleep=time.sleep)
+    assert not any(method in {"station.capture", "station.servo_start"} for method, _, _ in station.calls)
+
+
+def test_qd_source_is_validated_and_matches_the_finite_difference_deploy_path(tmp_path):
+    from robot_toolkit.policy.runner import DeployError, _qd_source
+
+    assert _qd_source({}) == "auto"
+    assert _qd_source({"qd_source": "finite_difference"}) == "finite_difference"
+    with pytest.raises(DeployError, match="qd_source"):
+        _qd_source({"qd_source": "driver"})
+    deploy = DeployConfig.from_dict({
+        "calibration": "/tmp/does_not_need_to_exist.json", "T_tcp_blade": np.eye(4).tolist(),
+        "gripper": {"mode": "none"}, "mount_check": None, "qd_source": "finite_difference",
+    })
+    assert deploy.qd_source == "finite_difference"
+    repo_config = Path(__file__).resolve().parents[1] / "configs" / "policy" / "piper_pingpong_fdqd.json"
+    if repo_config.is_file():
+        assert DeployConfig.load(repo_config).qd_source == "finite_difference"
+
+    from robot_toolkit.policy.toolspace import ToolSpaceEkfController
+    if not (Path("/home/jz/ws/rlinf-workspace/projects/paddle_float_balance/policy.py").is_file()):
+        pytest.skip("needs the rlinf training workspace")
+    from tests.test_policy_toolspace import FLOAT_PROJECT, _make_run  # noqa: F401
+    if str(Path("/home/jz/ws/rlinf-workspace")) not in sys.path:
+        sys.path.insert(0, "/home/jz/ws/rlinf-workspace")
+    run_dir, checkpoint, _ = _make_run(tmp_path, FLOAT_PROJECT, "qd_source", seed=7, hidden=16)
+    bundle = PolicyBundle.load(export_checkpoint(checkpoint, tmp_path / "qd_bundle").path)
+    lower, upper = np.full(6, -6.28), np.full(6, 6.28)
+    q0 = np.asarray(bundle.home_rad, float)
+    q1 = q0 + 0.003
+    dt = 1.0 / 30.0
+    fd = ToolSpaceEkfController(bundle, lower, upper, np.zeros(6), T_control_blade=np.eye(4),
+                                qd_source="finite_difference")
+    fd.update_joint_velocity({"q": q0, "t": 1.0, "qd": np.full(6, 4.0)})
+    fd.update_joint_velocity({"q": q1, "t": 1.0 + dt, "qd": np.full(6, 4.0)})
+    alpha = float(bundle.observation.get("joint_velocity_smoothing", 0.0)) or 1.0
+    assert fd.qd_from_station is False
+    assert np.allclose(fd.qd, alpha * (q1 - q0) / dt, atol=1e-5)
+
+    station = ToolSpaceEkfController(bundle, lower, upper, np.zeros(6), T_control_blade=np.eye(4),
+                                     qd_source="station")
+    station.update_joint_velocity({"q": q0, "t": 1.0, "qd": np.full(6, 4.0)})
+    station.update_joint_velocity({"q": q1, "t": 1.0 + dt, "qd": np.full(6, 4.0)})
+    assert station.qd_from_station is True
+    assert np.allclose(station.qd, 4.0 * (1.0 - (1.0 - alpha) ** 2), atol=1e-6)
+    # "auto" keeps the cleaner finite-difference path even when the station reports qd
+    auto = ToolSpaceEkfController(bundle, lower, upper, np.zeros(6), T_control_blade=np.eye(4))
+    auto.update_joint_velocity({"q": q0, "t": 1.0})
+    assert auto.qd_from_station is False
+    auto.update_joint_velocity({"q": q1, "t": 1.0 + dt, "qd": np.ones(6)})
+    assert auto.qd_from_station is False
+    assert np.allclose(auto.qd, alpha * (q1 - q0) / dt, atol=1e-5)
+
+    with pytest.raises(ValueError, match="no qd"):
+        ToolSpaceEkfController(bundle, lower, upper, np.zeros(6), T_control_blade=np.eye(4),
+                               qd_source="station").update_joint_velocity({"q": q0, "t": 1.0})
