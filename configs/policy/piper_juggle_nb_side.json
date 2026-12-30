@@ -83,7 +83,7 @@
     "max_image_age_s": 0.5,
     "fallback_image_age_s": 0.0667
   },
-  "notes": "Fixed eye-to-hand side_camera (RealSense D435, metric depth) for the Piper juggle_nb policy (26-feature joint_only_ball3d layout: EKF ball (u, w, h) + blade-frame velocity (u, w, h), carried joint target, leaky integral, joint offset, FD+EMA joint velocity; hybrid flight/impact/contact EKF with free measurement height). Same T_tcp_blade / home_shift_rad / camera_extrinsics_adjust as piper_pingpong_side.json (the side base_camera is re-calibrated directly and must restart with that calibration, then camera_extrinsics_adjust -> identity). target_lpf_s 0.12 matches the training target low-pass randomization 0.10-0.14 s; contact_stop false for the fast strokes. Juggle behaviour: arm_frames 1 and engage_max_speed_m_s null engage on first sight without a resting/calm gate (the ball starts in flight); flight_max_m 0.45 covers the 10-40 cm drop and the ~0.2 m bounce apex; short_dropout_ticks null keeps the paddle on the policy target through short detector gaps (the hybrid EKF predicts through them) instead of levelling at HOME; max_lost_s 1.5 tolerates a bounce; max_blade_lift_m 0.15 allows the +/- 10 cm juggling stroke above HOME.",
+  "notes": "Fixed eye-to-hand side_camera (RealSense D435, metric depth) for the Piper juggle_nb policy (26-feature joint_only_ball3d layout: EKF ball (u, w, h) + blade-frame velocity (u, w, h), carried joint target, leaky integral, joint offset, FD+EMA joint velocity; hybrid flight/impact/contact EKF with free measurement height). Same T_tcp_blade / home_shift_rad / camera_extrinsics_adjust as piper_pingpong_side.json (the side base_camera is re-calibrated directly and must restart with that calibration, then camera_extrinsics_adjust -> identity). target_lpf_s 0.12 matches the training target low-pass randomization 0.10-0.14 s; contact_stop false for the fast strokes. Juggle behaviour: arm_frames 1 and engage_max_speed_m_s null engage on first sight without a resting/calm gate (the ball starts in flight); flight_max_m 0.45 covers the 10-40 cm drop and the ~0.2 m bounce apex; short_dropout_ticks null keeps the paddle on the policy target through short detector gaps (the hybrid EKF predicts through them) instead of levelling at HOME; max_lost_s 1.5 tolerates a bounce; max_blade_lift_m 0.25 covers the policy's own stroke (sim single-episode blade z above HOME: p50 0.107-0.118, p95 0.152-0.172, max 0.202-0.209 m; 0.15 stopped the real run at +0.183 m). T_tcp_control (+0.12 m along link6 z) composes with T_tcp_blade into the last-link blade frame used by the tool-space FK (2026-12-30 diagnosis report).",
   "camera_extrinsics_adjust": [
     [
       0.99999845,
@@ -112,6 +112,32 @@
   ],
   "engage_max_speed_m_s": null,
   "engage_calm_frames": 1,
-  "max_blade_lift_m": 0.15,
-  "flight_max_m": 0.45
+  "max_blade_lift_m": 0.25,
+  "flight_max_m": 0.45,
+  "T_tcp_control": [
+    [
+      1,
+      0,
+      0,
+      0
+    ],
+    [
+      0,
+      1,
+      0,
+      0
+    ],
+    [
+      0,
+      0,
+      1,
+      0.12
+    ],
+    [
+      0,
+      0,
+      0,
+      1
+    ]
+  ]
 }

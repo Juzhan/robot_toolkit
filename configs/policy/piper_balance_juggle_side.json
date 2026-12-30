@@ -28,7 +28,7 @@
       "flight_max_m": 0.45,
       "short_dropout_ticks": null,
       "max_lost_s": 1.5,
-      "max_blade_lift_m": 0.15
+      "max_blade_lift_m": 0.25
     }
   ],
   "notes": "Unified launcher for the side-camera Piper: shared geometry/camera/servo/safety from piper_pingpong_side.json; balance (24-feature joint_only, step 0.04, contact-plane EKF, engage gate) and juggle (26-feature joint_only_ball3d, step 0.06, hybrid EKF, flight_max 0.45) alternate every 15 s. --segment balance / --segment juggle run one policy alone exactly like a single-bundle run; no --segment alternates them in one process/station/camera loop. The shared detector uses the largest flight_max_m (0.45). balance->juggle switches immediately, juggle->balance waits (max 1 s) for the juggle EKF height <= 0.08 m and descending. repeat null cycles until the ball is lost or the session limit; standby restarts at segment 0 when a new ball arrives."

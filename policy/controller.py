@@ -120,10 +120,12 @@ class JointDeltaController:
     def update_joint_velocity(self, state: dict) -> np.ndarray:
         """Smoothed joint velocity used by the observation.
 
-        By default this is a smoothed finite difference of consecutive ``state["q"]``/``state["t"]``
-        (EMA weight ``joint_velocity_smoothing``), the behaviour every bundle was validated with on the
-        real arm.  ``state["qd"]`` (the station's driver joint velocity) is used only when
-        ``prefer_station_qd`` is set: on the Piper it is far noisier than the finite difference.
+        By default this is a smoothed finite difference of consecutive ``state["q"]`` samples divided by
+        the fixed decision period ``self.dt`` (training's ``DECISION_DT``, 1/30 s), matching the
+        simulator's decision-rate ``(q_k - q_{k-1}) / DECISION_DT``; the state timestamp only gates a
+        repeated sample. EMA weight ``joint_velocity_smoothing``.  ``state["qd"]`` (the station's
+        driver joint velocity) is used only when ``prefer_station_qd`` is set: on the Piper it is far
+        noisier than the finite difference.
         """
         q = np.asarray(state["q"], float)
         t = float(state["t"])
@@ -136,7 +138,7 @@ class JointDeltaController:
         self.qd_from_station = raw is not None
         if raw is None:
             if self.q_prev is not None and t > self.q_prev[0]:
-                raw = (q - self.q_prev[1]) / max(t - self.q_prev[0], 1e-3)
+                raw = (q - self.q_prev[1]) / self.dt
             else:
                 raw = np.zeros(self.n)
         self.qd_raw = raw.copy()

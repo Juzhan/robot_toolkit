@@ -572,7 +572,13 @@ def test_juggle_deploy_config_and_runner_options():
     assert juggle.arm_frames == 1
     assert juggle.max_lost_s >= 1.0
     assert juggle.short_dropout_ticks is None
-    assert 0.10 <= juggle.max_blade_lift_m <= 0.20
+    # Sim single-episode blade lift above HOME: p50 0.107-0.118, p95 0.152-0.172, max 0.202-0.209 m
+    # (2026-12-30 diagnosis report); the real run stopped at +0.183 m with the old 0.15 m limit.
+    assert juggle.max_blade_lift_m == 0.25
+    tcp_control = np.eye(4)
+    tcp_control[2, 3] = 0.12
+    assert np.allclose(juggle.T_tcp_control, tcp_control)
+    assert np.allclose(side.T_tcp_control, tcp_control)
     # The existing side config is unchanged: default flight range, 2-tick dropout and a resting engage gate.
     assert side.flight_max_m == 0.15
     assert side.short_dropout_ticks == 2
@@ -584,3 +590,97 @@ def test_juggle_deploy_config_and_runner_options():
         bad = dict(data, **{key: value})
         with pytest.raises(Exception, match=match):
             DeployConfig.from_dict(bad)
+
+
+def test_deploy_blade_pose_composes_tcp_control_for_external_camera(tmp_path):
+    """A fixed-camera T_tcp_blade is in the station control frame (T_tcp_control out of link6); the
+    tool-space EKF FK must compose it into the last-link frame. Parity against the bundle's exported sim
+    chain and the station's control_pose convention (2026-12-30 diagnosis report section 2.2)."""
+    if not (RLINF / "projects" / ABS_PROJECT_NAME / "policy.py").is_file():
+        pytest.skip(f"missing project {ABS_PROJECT_NAME}")
+    if str(RLINF) not in sys.path:
+        sys.path.insert(0, str(RLINF))
+    from shared.tool_control.robots import PIPER_X_JOINT_LIMITS
+
+    from robot_toolkit.policy.runner import DeployConfig, load_geometry, make_controller
+    _, checkpoint, _ = _make_run(tmp_path, seed=23, obs_dim=20, project=ABS_PROJECT_NAME)
+    bundle = PolicyBundle.load(export_checkpoint(checkpoint, tmp_path / "bundle").path)
+    configs = Path(__file__).resolve().parents[1] / "configs" / "policy"
+    deploy = DeployConfig.load(configs / "piper_juggle_nb_side.json")
+    geometry = load_geometry(deploy, 6)
+    lower = np.asarray([pair[0] for pair in PIPER_X_JOINT_LIMITS], float)
+    upper = np.asarray([pair[1] for pair in PIPER_X_JOINT_LIMITS], float)
+    controller = make_controller(bundle, deploy, geometry, lower, upper)
+    T_tcp_control = np.asarray(deploy.T_tcp_control, float)
+    T_tcp_blade = np.asarray(deploy.T_tcp_blade, float)
+    assert np.allclose(geometry.T_control_blade, T_tcp_blade)             # station control frame
+    assert np.allclose(geometry.T_link_blade, T_tcp_control @ T_tcp_blade)  # link6 frame for FK
+
+    def link6_pose(q):
+        position, rotation, _, _ = controller.chain_link6.forward(q[None])
+        matrix = np.eye(4)
+        matrix[:3, :3], matrix[:3, 3] = rotation[0], position[0]
+        return matrix
+
+    home = np.asarray(bundle.home_rad, float)
+    q_home = home + np.asarray(geometry.home_shift, float)
+    for q in (q_home, q_home + np.array([0.1, -0.08, 0.05, 0.07, -0.04, 0.1])):
+        T_world_link6 = link6_pose(q)
+        expected = T_world_link6 @ T_tcp_control @ T_tcp_blade
+        # station convention: control_pose(q) = FK_link6(q) @ T_tcp_control, blade = control_pose @ T_tcp_blade
+        station_blade = (T_world_link6 @ T_tcp_control) @ T_tcp_blade
+        blade_position, blade_orientation = controller.blade_pose({"q": q.tolist()})
+        assert np.allclose(blade_position, station_blade[:3, 3], atol=1e-9)
+        assert np.allclose(blade_position, expected[:3, 3], atol=1e-9)
+        assert np.allclose(blade_orientation, quaternion_wxyz(expected[:3, :3]), atol=1e-9)
+        missing_control = T_world_link6 @ T_tcp_blade   # the pre-fix composition
+        assert np.linalg.norm(missing_control[:3, 3] - blade_position) > 0.10
+    assert np.allclose(controller.home_blade_matrix(), link6_pose(q_home) @ T_tcp_control @ T_tcp_blade,
+                       atol=1e-9)
+
+    # The sim chain's nominal blade frame (bundle tool = BLADE_TOOL, link6 -> blade) agrees with the fitted
+    # link6 blade within the measured fit offsets (1.2 cm, 3.5 deg), not the 0.12 m control-site offset.
+    sim_position, sim_rotation = controller.chain.pose(q_home[None])
+    sim_blade = link6_pose(q_home) @ T_tcp_control @ T_tcp_blade
+    assert 0.005 < np.linalg.norm(sim_position[0] - sim_blade[:3, 3]) < 0.03
+    angle = np.degrees(np.arccos(np.clip(
+        (np.trace(sim_rotation[0].T @ sim_blade[:3, :3]) - 1.0) / 2.0, -1.0, 1.0)))
+    assert 1.0 < angle < 5.0
+    # A wrist mount (flange -> blade) is already in the last-link frame and is left unchanged.
+    wrist = load_geometry(DeployConfig.load(configs / "piper_pingpong.json"), 6)
+    if wrist.camera_kind == "wrist":
+        assert np.allclose(wrist.T_link_blade, wrist.T_control_blade)
+
+
+def test_qd_finite_difference_uses_training_decision_dt(tmp_path):
+    """Deployment qd uses the fixed 1/30 s decision period as training (filtered_joint_velocity), not
+    the jittered wall-clock interval between station reads (2026-12-30 diagnosis report section 2.3)."""
+    from robot_toolkit.policy.runner import seed_joint_velocity
+
+    if not (RLINF / "projects" / ABS_PROJECT_NAME / "policy.py").is_file():
+        pytest.skip(f"missing project {ABS_PROJECT_NAME}")
+    policy, *_ = _training(ABS_PROJECT_NAME)
+    _, checkpoint, _ = _make_run(tmp_path, seed=31, obs_dim=20, project=ABS_PROJECT_NAME)
+    bundle = PolicyBundle.load(export_checkpoint(checkpoint, tmp_path / "bundle").path)
+    controller = ToolSpaceEkfController(bundle, np.full(6, -6.28), np.full(6, 6.28), np.zeros(6),
+                                        T_control_blade=np.eye(4), qd_source="finite_difference")
+    controller.reset()
+    home = np.asarray(bundle.home_rad, float)
+    alpha = float(bundle.observation.get("joint_velocity_smoothing", 0.0))
+    q0 = home.copy()
+    q1 = q0 + np.array([0.004, -0.012, 0.02, 0.008, -0.004, 0.016])
+    # Wall-clock ticks are 45 ms apart (30-50 ms jitter measured on the station); the fixed 1/30 s dt applies.
+    controller.update_joint_velocity({"q": q0, "t": 10.0})
+    controller.update_joint_velocity({"q": q1, "t": 10.045})
+    history = torch.tensor(np.stack([q0, q1])[None], dtype=torch.float32)
+    expected = policy.filtered_joint_velocity(history)[0].numpy()
+    assert np.allclose(controller.qd_raw, (q1 - q0) / DT, atol=1e-6)
+    assert np.allclose(controller.qd, expected, atol=1e-6)
+    assert np.allclose(controller.qd, alpha * (q1 - q0) / DT, atol=1e-6)
+    # A repeated station timestamp is gated (raw zero, EMA decays), not divided by a tiny dt.
+    previous = controller.qd.copy()
+    controller.update_joint_velocity({"q": q1, "t": 10.045})
+    assert np.allclose(controller.qd_raw, 0.0) and np.allclose(controller.qd, (1.0 - alpha) * previous)
+    # Handover seeding replays the same fixed-dt recurrence.
+    seeded = seed_joint_velocity(controller, [(10.0, q0), (10.045, q1)], max_age_s=1.0)
+    assert np.allclose(seeded, expected, atol=1e-6)

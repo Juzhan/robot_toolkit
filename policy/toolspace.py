@@ -138,9 +138,10 @@ def integrated_joint_target(actions, elapsed, reset_joints, lower, upper, step_r
 class ToolSpaceEkfController(EkfJointDeltaController):
     """EKF controller with the 24-value tool-space observation for both tool-space bundle formats.
 
-    ``T_control_blade`` is still required by the base estimator signature but the modelled blade pose
-    for the EKF is computed from the bundle's exported chain FK at the measured joints (physical
-    q; exact on Piper/UR5 and independent of station control-site offsets).  ``qd_source`` selects
+    ``T_control_blade`` is the blade pose in the bundle chain's last-link frame (``FK_link6(q) @
+    T_control_blade``; the runner composes an external camera's control-frame ``T_tcp_blade`` with the
+    station's ``T_tcp_control``).  The modelled blade pose for the EKF is computed from the bundle's
+    exported chain FK at the measured joints (physical q; exact on Piper/UR5).  ``qd_source`` selects
     ``"auto"`` (station ``qd`` when present, else EMA finite difference), ``"station"`` or
     ``"finite_difference"``; tests set ``finite_difference`` to mirror training's simulator velocity.
     """
@@ -262,9 +263,9 @@ class ToolSpaceEkfController(EkfJointDeltaController):
     def blade_pose(self, state: dict) -> tuple[np.ndarray, np.ndarray]:
         """Physical blade pose in the station world frame: FK_link6(q) @ T_control_blade.
 
-        ``T_control_blade`` is the deploy geometry's blade frame in the last link frame (calibration
-        ``tcp_camera @ T_camera_blade`` for a wrist camera, ``T_tcp_blade`` for an external camera),
-        the same frame the detector expresses ``on_blade_m`` in.
+        ``T_control_blade`` is the deploy geometry's blade frame in the last-link (link6) frame: the wrist
+        calibration ``tcp_camera @ T_camera_blade``, or for an external camera ``T_tcp_control @ T_tcp_blade``
+        (``T_tcp_blade`` is expressed in the station control frame, ``T_tcp_control`` out of link6).
         """
         q = np.asarray(state["q"], float).reshape(-1)[: self.n]
         position, rotation, _, _ = self.chain_link6.forward(q[None])

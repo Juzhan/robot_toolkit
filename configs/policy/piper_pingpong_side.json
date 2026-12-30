@@ -111,5 +111,31 @@
     ]
   ],
   "engage_max_speed_m_s": 0.35,
-  "engage_calm_frames": 3
+  "engage_calm_frames": 3,
+  "T_tcp_control": [
+    [
+      1,
+      0,
+      0,
+      0
+    ],
+    [
+      0,
+      1,
+      0,
+      0
+    ],
+    [
+      0,
+      0,
+      1,
+      0.12
+    ],
+    [
+      0,
+      0,
+      0,
+      1
+    ]
+  ]
 }

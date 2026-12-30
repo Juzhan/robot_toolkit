@@ -110,6 +110,11 @@ class DeployConfig:
     calibration: Path = Path()
     mount: Path | None = None
     T_tcp_blade: np.ndarray | None = None
+    # Last link (flange) -> control site, as the station's control_pose uses it (piper_agent.json
+    # agent.T_tcp_control: +0.12 m along link6 z). Fixed-camera configs express T_tcp_blade in the
+    # station control frame, so tool-space EKF controllers that run the bundle's FK chain compose
+    # T_tcp_control @ T_tcp_blade into the last-link frame (None = identity).
+    T_tcp_control: np.ndarray | None = None
     # Joint offset added to the bundle HOME (and removed from policy observations) for the
     # T_tcp_blade path; a mount.json carries its own home_shift_rad.
     home_shift_rad: np.ndarray | None = None
@@ -169,7 +174,7 @@ class DeployConfig:
                  "limit_spare_rad", "max_refused",
                  "output_root", "max_view_angle_deg", "wait_ball_s", "estimator", "notes",
                  "camera_extrinsics_adjust", "wrist_mount", "ball_rest_height_m",
-                 "max_blade_lift_m", "max_joint_offset_rad", "flight_max_m"}
+                 "max_blade_lift_m", "max_joint_offset_rad", "flight_max_m", "T_tcp_control"}
         extra = sorted(set(data) - known)
         if extra:
             raise DeployError(f"deploy config: unknown keys {extra}")
@@ -247,6 +252,11 @@ class DeployConfig:
                 raise DeployError("deploy.T_tcp_blade must be a finite 4x4 matrix")
         if (mount is None) == (tcp_blade is None):
             raise DeployError("deploy needs exactly one of 'mount' (mount.json) or 'T_tcp_blade'")
+        tcp_control = None
+        if data.get("T_tcp_control") is not None:
+            tcp_control = np.asarray(data["T_tcp_control"], float)
+            if tcp_control.shape != (4, 4) or not np.isfinite(tcp_control).all():
+                raise DeployError("deploy.T_tcp_control must be a finite 4x4 matrix")
         engage_calm_frames = data.get("engage_calm_frames", 5)
         if isinstance(engage_calm_frames, bool) or not isinstance(engage_calm_frames, int) or engage_calm_frames < 1:
             raise DeployError(f"deploy.engage_calm_frames must be a positive integer, got {engage_calm_frames!r}")
@@ -293,6 +303,7 @@ class DeployConfig:
             calibration=calibration,
             mount=mount,
             T_tcp_blade=tcp_blade,
+            T_tcp_control=tcp_control,
             home_shift_rad=home_shift,
             hsv_lo=hsv_lo,
             hsv_hi=hsv_hi,
@@ -353,6 +364,7 @@ class Geometry:
     adjust: np.ndarray | None = None             # calibration base frame -> station base frame
     T_wrist_camera_blade: np.ndarray | None = None  # wrist mount frame for the fixed-camera measurement convention
     ball_rest_height_m: float | None = None      # resting ball centre height in the deployed blade frame
+    T_tcp_control: np.ndarray | None = None      # last link (flange) -> control site (deploy config)
 
     @property
     def T_control_blade(self) -> np.ndarray | None:
@@ -360,6 +372,21 @@ class Geometry:
         if self.camera_kind == "external":
             return self.T_tcp_blade
         return None if self.T_control_camera is None else self.T_control_camera @ self.T_camera_blade
+
+    @property
+    def T_link_blade(self) -> np.ndarray | None:
+        """Blade pose in the last link frame, for FK chains (``FK_link6(q) @ T_link_blade``).
+
+        An external camera's ``T_tcp_blade`` is in the station control frame, ``T_tcp_control`` out of
+        link6, so it is composed with ``T_tcp_control``; a wrist mount (``tcp_camera`` from the flange)
+        is already relative to the last link.
+        """
+        blade = self.T_control_blade
+        if blade is None:
+            return None
+        if self.camera_kind == "external" and self.T_tcp_control is not None:
+            return self.T_tcp_control @ blade
+        return blade
 
 
 def load_geometry(deploy: DeployConfig, joint_count: int) -> Geometry:
@@ -396,7 +423,7 @@ def load_geometry(deploy: DeployConfig, joint_count: int) -> Geometry:
         raise DeployError(f"home_shift_rad must have {joint_count} values, got shape {shift.shape}")
     tcp_blade = None if deploy.T_tcp_blade is None else np.asarray(deploy.T_tcp_blade, float)
     return Geometry(T, shift, face, iou_ref, K, shape, distortion, tcp_camera, "wrist", tcp_blade,
-                    deploy.camera_extrinsics_adjust)
+                    deploy.camera_extrinsics_adjust, T_tcp_control=deploy.T_tcp_control)
 
 
 def _load_external_geometry(deploy: DeployConfig, joint_count: int, K: np.ndarray, shape, distortion,
@@ -424,7 +451,8 @@ def _load_external_geometry(deploy: DeployConfig, joint_count: int, K: np.ndarra
         if wrist_camera_blade.shape != (4, 4) or not np.isfinite(wrist_camera_blade).all():
             raise DeployError("deploy.wrist_mount: T_camera_blade must be a finite 4x4 matrix")
     return Geometry(base_camera, shift, "red", None, K, shape, distortion, None, "external", T_tcp_blade,
-                    deploy.camera_extrinsics_adjust, wrist_camera_blade, deploy.ball_rest_height_m)
+                    deploy.camera_extrinsics_adjust, wrist_camera_blade, deploy.ball_rest_height_m,
+                    T_tcp_control=deploy.T_tcp_control)
 
 
 def _ball_calm(record: dict, detection: dict, deploy: DeployConfig, ball_radius_m: float,
@@ -455,9 +483,11 @@ def make_controller(bundle: PolicyBundle, deploy: DeployConfig, geometry: Geomet
     if bundle.format in (FORMAT_TOOL_JOINT, FORMAT_TOOL_DELTA):
         from .toolspace import ToolSpaceEkfController
 
-        T_control_blade = geometry.T_control_blade if geometry.T_control_blade is not None else np.eye(4)
+        # The tool-space controller runs the bundle's FK chain from the last link (link6), so the blade
+        # transform must be in that frame; an external camera's control-frame T_tcp_blade gets T_tcp_control.
+        T_link_blade = geometry.T_link_blade if geometry.T_link_blade is not None else np.eye(4)
         return ToolSpaceEkfController(bundle, lower, upper, geometry.home_shift,
-                                      T_control_blade=T_control_blade,
+                                      T_control_blade=T_link_blade,
                                       max_blind_s=deploy.estimator.max_blind_s,
                                       qd_source=deploy.qd_source)
     if bundle.estimator is None:
@@ -899,6 +929,8 @@ def seed_joint_velocity(controller, points, *, max_points: int = 30, max_age_s: 
 
     Replays the controller's own finite-difference + EMA recurrence over the recent history so a
     handover continues the joint velocity the previous controller observed instead of starting at zero.
+    The step denominator is the controller's fixed decision period ``controller.dt`` (training's
+    ``DECISION_DT``); the sample timestamps only gate repeated samples.
     """
     qd = np.zeros(controller.n)
     if not points:
@@ -906,9 +938,9 @@ def seed_joint_velocity(controller, points, *, max_points: int = 30, max_age_s: 
     last_t = float(points[-1][0])
     window = [item for item in points if last_t - float(item[0]) <= max_age_s][-max_points:]
     alpha = float(getattr(controller, "qd_alpha", 0.0))
+    dt = float(controller.dt)
     for (t0, q0), (t1, q1) in zip(window, window[1:]):
-        dt = float(t1) - float(t0)
-        if dt <= 0.0:
+        if float(t1) <= float(t0):
             continue
         raw = (np.asarray(q1, float).reshape(-1)[: controller.n]
                - np.asarray(q0, float).reshape(-1)[: controller.n]) / dt

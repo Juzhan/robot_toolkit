@@ -83,5 +83,31 @@
     "max_image_age_s": 0.6,
     "fallback_image_age_s": 0.0667
   },
-  "notes": "Fixed eye-to-hand external_camera (overhead) for the Piper ping-pong paddle; same T_tcp_blade as piper_pingpong_side.json. Cross-check at HOME: 2D face IoU 0.96, normal within 1.1 deg, view angle ~60 deg. Note: external_camera is listed in piper_agent.json agent.stereo_depth, so station.capture(depth=True) runs the network stereo depth (~250 ms RTT) and its depth scale is non-metric at the paddle (red disc radius fitted 67.5 mm vs 77.9 mm with side_camera's RealSense depth); use this config for shadow/offline checks or expect ~4 Hz frames. 2026-12-29: T_tcp_blade follows piper_pingpong_side.json (paddle face fitted from side-camera depth over 9 poses)."
+  "notes": "Fixed eye-to-hand external_camera (overhead) for the Piper ping-pong paddle; same T_tcp_blade as piper_pingpong_side.json. Cross-check at HOME: 2D face IoU 0.96, normal within 1.1 deg, view angle ~60 deg. Note: external_camera is listed in piper_agent.json agent.stereo_depth, so station.capture(depth=True) runs the network stereo depth (~250 ms RTT) and its depth scale is non-metric at the paddle (red disc radius fitted 67.5 mm vs 77.9 mm with side_camera's RealSense depth); use this config for shadow/offline checks or expect ~4 Hz frames. 2026-12-29: T_tcp_blade follows piper_pingpong_side.json (paddle face fitted from side-camera depth over 9 poses).",
+  "T_tcp_control": [
+    [
+      1,
+      0,
+      0,
+      0
+    ],
+    [
+      0,
+      1,
+      0,
+      0
+    ],
+    [
+      0,
+      0,
+      1,
+      0.12
+    ],
+    [
+      0,
+      0,
+      0,
+      1
+    ]
+  ]
 }

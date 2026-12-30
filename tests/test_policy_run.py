@@ -379,7 +379,9 @@ def test_parity_with_reference_so_controller(tmp_path):
         ball = np.array([0.01, -0.005, 0.02])
         checked_commands = 0
         for tick in range(40):
-            dt = 0.03 + rng.uniform(-0.002, 0.002)
+            # Fixed decision period as in training (the runner's qd divides by decision_dt_s, not the
+            # wall-clock tick interval; the jittered-timestamp case is tested in test_policy_juggle.py).
+            dt = 1.0 / 30.0
             t += dt
             q = q + rng.normal(0, 0.002, 6)
             if tick % 5 == 0:

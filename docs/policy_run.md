@@ -188,7 +188,8 @@ The juggle deploy config is `configs/policy/piper_juggle_nb_side.json`: the side
 `piper_pingpong_side.json`, `target_lpf_s: 0.12` (training target low-pass 0.10-0.14 s), `flight_max_m`
 0.45 m, `arm_frames: 1` with `engage_max_speed_m_s: null` (engage on first sight, the ball starts in
 flight), `short_dropout_ticks: null` (no HOME levelling during flight; the hybrid EKF predicts through
-short gaps), `max_lost_s: 1.5` for bounces and `max_blade_lift_m: 0.15` for the +/-10 cm stroke.
+short gaps), `max_lost_s: 1.5` for bounces and `max_blade_lift_m: 0.25` (the policy's own stroke
+reaches 0.10-0.21 m above HOME in sim; the 2026-12-30 real run stopped at +0.183 m with the old 0.15 m).
 `tests/test_policy_juggle.py` checks the 26 features and decoded targets against the project's own
 `features()`/`TargetIntegrator`/`decode_action` over 380 decisions with two resets, and the runner's
 bundled hybrid EKF against `shared/estimation` directly on synthetic bouncing measurements with a
@@ -226,12 +227,16 @@ The runner computes FK/J locally in NumPy (`policy/kinematics.py`, numeric port 
 `shared.tool_control`; unit-tested to <=1e-12 in float64 and float32 values to <=1e-5 against the
 torch controller) - no per-tick `station.control_pose`/`station.jacobian` RPCs. The exported Piper
 chain matches the real station's `control_pose` (link6 + 0.120 m `T_tcp_control`) and `jacobian` to
-~1.4e-6. The EKF contact plane uses the physical blade frame
-`FK_link6(q) @ T_control_blade` (the calibration/mount frame the detector measures in), while the
-policy's 24 features use the nominal training HOME frame. Station state/`station.read` now also
-reports `qd` (the driver joint velocity, `AgxPiper` finite difference clipped to +/-20 rad/s); the
-controller uses it smoothed with the same `joint_velocity_smoothing` EMA (0.3) when present, else the
-same EMA over consecutive measured joints. At standstill on the real Piper (300 reads at 30 Hz) the
+~1.4e-6. The EKF contact plane uses the physical blade frame `FK_link6(q) @ T_link_blade`, where
+`T_link_blade` is in the last-link frame: the wrist calibration `tcp_camera @ T_camera_blade` or, for a
+fixed camera, `T_tcp_control @ T_tcp_blade` (`T_tcp_blade` is fitted in the station control frame,
+`T_tcp_control` out of link6; 2026-12-30 diagnosis report section 2.2). The policy's 24 features use
+the nominal training HOME frame. The joint-velocity feature is the fixed decision-period finite
+difference `(q_k - q_{k-1}) / DECISION_DT` (1/30 s, as training's `filtered_joint_velocity`) with the
+`joint_velocity_smoothing` EMA (0.3); the state timestamp only gates a repeated sample (the 30-50 ms
+station tick jitter no longer scales qd; 2026-12-30 report section 2.3). `station.read` also reports
+`qd` (the driver joint velocity, `AgxPiper` finite difference clipped to +/-20 rad/s); the controller
+uses it only with `qd_source: "station"`. At standstill on the real Piper (300 reads at 30 Hz) the
 reported q was constant and both driver qd and EMA finite difference were 0.000 rad/s.
 
 Bundles are self-contained (`policy.json`, `actor.npz`, `estimator.json`, `estimation/`,
@@ -345,6 +350,7 @@ against the robot_toolkit repo root; absolute paths are allowed.
 | `calibration` | calibration JSON (`cameras.<camera>.intrinsics`; wrist: `tcp_camera`; external: `base_camera`) |
 | `mount` | wrist only: `mount.json`: `T_camera_blade`, `home_shift_rad`, optional `face`, `mount_iou_ref` |
 | `T_tcp_blade` | control site -> blade. Wrist: `T_camera_blade = inv(tcp_camera) @ T_tcp_blade` (alternative to `mount`). External: mandatory (blade pose = FK(q) @ T_tcp_blade) |
+| `T_tcp_control` | last link (link6) -> station control site (the task's `agent.T_tcp_control`, Piper +0.12 m along link6 z). External configs use it to compose their control-frame `T_tcp_blade` into the last-link frame (`T_tcp_control @ T_tcp_blade`) for the tool-space EKF FK; absent = identity |
 | `camera_extrinsics_adjust` | external only: 4x4 applied on the left of the calibration's `base_camera` (moves a stale calibration frame onto the station's robot base frame) |
 | `ball` | `hsv_lo`, `hsv_hi` for the orange blob |
 | `flight_max_m` | detector search height above the blade face: the ROI is projected to this height and detections above it are rejected (default 0.15 m; `piper_juggle_nb_side.json` uses 0.45 m for the 10-40 cm drop) |
