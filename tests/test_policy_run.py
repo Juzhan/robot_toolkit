@@ -1195,3 +1195,134 @@ def test_engage_gate_waits_for_a_resting_slow_ball():
     assert not _ball_calm({"ekf": {"velocity_blade_m_s": [0.0, 0.0, 0.0]}}, lifted, deploy, 0.02)
     assert not _ball_calm({}, seen, deploy, 0.02)
     assert _ball_calm({}, seen, SimpleNamespace(engage_max_speed_m_s=None), 0.02)
+
+
+@pytest.mark.parametrize("ball", [[0.015, -0.012, 0.02], [-0.05, 0.03, 0.02], [0.0, 0.06, 0.02]])
+def test_color_detector_places_a_resting_ball_without_depth(ball):
+    from robot_toolkit.policy.ball import ColorBallDetector
+
+    K, T_world_optical, T_world_control, T_tcp_blade = _external_setup()
+    T_world_blade = T_world_control @ T_tcp_blade
+    rgb, _ = _render_external(K, T_world_optical, T_world_blade, ball)
+    detector = ColorBallDetector(K, rgb.shape[:2], 0.075, 0.02)
+    detector.set_pose(np.linalg.inv(T_world_optical) @ T_world_blade, T_world_optical)
+    result = detector.detect(rgb)
+    assert result["status"] == "seen"
+    assert np.linalg.norm(np.asarray(result["on_blade_m"]) - ball) < 0.002
+    assert np.linalg.norm(np.asarray(result["world_m"]) - (T_world_blade @ np.r_[ball, 1.0])[:3]) < 0.002
+
+
+class FakeColorStation(FakeExternalStation):
+    """Publishes the rendered image in a shared-memory ring, as ``serve --image-channels`` does."""
+
+    def __init__(self, *args, ring=None, seq_offset=0):
+        super().__init__(*args)
+        self.ring, self.seq_offset = ring, seq_offset
+        self.rgb = _render_external(self.K, self.T_base_camera, self.T_world_blade, self.ball_blade)[0]
+
+    def publish(self):
+        now = time.perf_counter()
+        self.ring.write(self.rgb, {"frame_number": 1, "capture_t": now - 0.02, "host_time": now})
+
+    def call(self, method, *args, **kwargs):
+        if method == "station.capture":
+            assert kwargs == {"depth": False}                  # colour only: never pay for depth
+            self.calls.append((method, args, kwargs))
+            return {"external_camera": {"rgb": self.rgb, "t": time.perf_counter(), "K": self.K,
+                                        "T_world_optical": self.T_base_camera}}
+        if method == "station.image_channels":
+            if self.ring is None:
+                return {}
+            entry = self.ring.describe()
+            return {"external_camera": {**entry, "latest_seq": entry["latest_seq"] + self.seq_offset}}
+        return super().call(method, *args, **kwargs)
+
+    def read(self):
+        if self.ring is not None:
+            self.publish()
+        return super().read()
+
+
+@pytest.mark.parametrize("ring, seq_offset, source", [(True, 0, "shared_memory"), (True, 5000, "http"),
+                                                      (False, 0, "http")])
+def test_color_runner_reads_shared_memory_or_falls_back(tmp_path, ring, seq_offset, source):
+    from robot_toolkit.camera.shm import FrameRing
+
+    K, T_world_optical, T_world_control, T_tcp_blade = _external_setup()
+    ball = np.array([0.012, -0.015, 0.02])
+    manifest = _manifest(layers=[36, 16, 6])
+    manifest["observation"]["blade_radius_m"] = 0.075
+    manifest["action"]["ema"] = 0.5
+    bundle = PolicyBundle.save(tmp_path / "bundle", manifest, _random_weights([36, 16, 6]))
+    deploy = _external_config(tmp_path, T_world_optical, T_tcp_blade, ball_measurement="color")
+    channel = FrameRing(f"rtktest_{time.time_ns()}", 480, 640) if ring else None
+    station = FakeColorStation(K, T_world_optical, T_world_control, T_world_control @ T_tcp_blade, ball, HOME,
+                               ring=channel, seq_offset=seq_offset)
+    try:
+        summary = run(bundle, deploy, live=False, seconds=0.2, station=station, wait_ball_s=0.2)
+    finally:
+        if channel is not None:
+            channel.close()
+    assert summary["frame_source"] == source and summary["ball_seen_ticks"] >= 2
+    assert np.linalg.norm(np.asarray(summary["ball_on_blade_median_m"]) - ball) < 0.002
+    if source == "shared_memory":
+        assert sum(method == "station.capture" for method, _, _ in station.calls) == 1
+        assert summary["image_age_ms_p50"] >= 20                # the age counts from the exposure
+
+
+def test_color_and_depth_agree_only_with_a_good_calibration(tmp_path):
+    from robot_toolkit.examples.ur5_ball_color_vs_depth import compare
+
+    K, T_world_optical, T_world_control, T_tcp_blade = _external_setup()
+    station = FakeExternalStation(K, T_world_optical, T_world_control, T_world_control @ T_tcp_blade,
+                                  [0.01, 0.02, 0.02], HOME)
+    good = compare(station, _external_config(tmp_path, T_world_optical, T_tcp_blade), frames=2)
+    assert good["difference_mm"] < 3
+    low = T_tcp_blade.copy()
+    low[2, 3] -= 0.012                                           # the face is 12 mm higher than calibrated
+    bad = compare(station, _external_config(tmp_path, T_world_optical, low), frames=2)
+    assert bad["difference_mm"] > 4 and bad["face_height_error_mm"] == pytest.approx(12, abs=3)
+
+
+def test_image_delay_pairs_the_frame_with_the_pose_it_was_taken_at(tmp_path):
+    """A dropping blade seen in frames 60 ms older than stamped: the resting ball must not move on it."""
+    K, T_world_optical, T_world_control, T_tcp_blade = _external_setup()
+    ball = np.array([0.012, -0.015, 0.02])
+    delay, speed = 0.06, -0.3
+
+    class Dropping(FakeExternalStation):
+        def pose(self, t):
+            T = T_world_control.copy()
+            T[2, 3] += speed * (t - self.started)
+            return T
+
+        def call(self, method, *args, **kwargs):
+            if method == "station.capture":
+                now = time.monotonic()
+                rgb, _ = _render_external(self.K, self.T_base_camera, self.pose(now - delay) @ T_tcp_blade, ball)
+                return {"external_camera": {"rgb": rgb, "t": now, "K": self.K, "T_world_optical": self.T_base_camera}}
+            if method == "station.image_channels":
+                return {}
+            return super().call(method, *args, **kwargs)
+
+        def read(self):
+            now = time.monotonic()
+            return {**super().read(), "q": [now - self.started] * 6, "T_world_control": self.pose(now).tolist()}
+
+        def control_pose(self, q):
+            return self.pose(self.started + float(q[0]))
+
+    manifest = _manifest(layers=[36, 16, 6])
+    manifest["observation"]["blade_radius_m"] = 0.075
+    manifest["action"]["ema"] = 0.5
+    bundle = PolicyBundle.save(tmp_path / "bundle", manifest, _random_weights([36, 16, 6]))
+    spread = {}
+    for told in (0.0, delay):
+        deploy = _external_config(tmp_path, T_world_optical, T_tcp_blade, ball_measurement="color", image_delay_s=told)
+        station = Dropping(K, T_world_optical, T_world_control, None, ball, [0.0] * 6)
+        summary = run(bundle, deploy, live=False, seconds=0.35, station=station, wait_ball_s=0.2)
+        lines = (Path(summary["directory"]) / "run.jsonl").read_text().strip().splitlines()
+        seen = [r["ball"]["on_blade_m"] for r in map(json.loads, lines) if r["ball"]["status"] == "seen"][2:]
+        assert len(seen) >= 2
+        spread[told] = np.linalg.norm(np.median(seen, axis=0) - ball)
+    assert spread[delay] < 0.005 < spread[0.0]

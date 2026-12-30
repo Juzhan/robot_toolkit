@@ -217,6 +217,8 @@ class EkfJointDeltaController(JointDeltaController):
         if self.T_control_blade.shape != (4, 4) or not np.isfinite(self.T_control_blade).all():
             raise ValueError("T_control_blade must be a finite 4x4 matrix")
         self.max_blind_s = float(max_blind_s)
+        # Rotation from the station world to a gravity-aligned one (robot base not level); None: level.
+        self.R_level = None
         observation = bundle.observation
         self.ball_radius_scale = float(observation["blade_radius_m"])
         self.std_scale = float(observation.get("std_scale_m", 1.0))
@@ -253,6 +255,8 @@ class EkfJointDeltaController(JointDeltaController):
         if "T_world_control" not in state:
             raise ValueError("the station state has no T_world_control (needed for the EKF contact plane)")
         pose = np.asarray(state["T_world_control"], float) @ self.T_control_blade
+        if self.R_level is not None:
+            pose[:3] = self.R_level @ pose[:3]
         return pose[:3, 3].copy(), quaternion_wxyz(pose[:3, :3])
 
     def _push(self, on_blade):

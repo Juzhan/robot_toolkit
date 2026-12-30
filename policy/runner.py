@@ -28,7 +28,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .ball import (DEFAULT_HSV_HI, DEFAULT_HSV_LO, FLIGHT_MAX_M, RgbdBallDetector, WristBallDetector,
+from .ball import (DEFAULT_HSV_HI, DEFAULT_HSV_LO, FLIGHT_MAX_M, ColorBallDetector, RgbdBallDetector, WristBallDetector,
                    skin_pixels, view_angle_deg)
 from .bundle import (FORMAT_TOOL_DELTA, FORMAT_TOOL_JOINT, PolicyBundle, resolve_deploy,
                      resolve_repo_path)
@@ -153,6 +153,12 @@ class DeployConfig:
     # 4x4 transform applied on the left of the calibration's base_camera to move a fixed camera's
     # calibration frame onto the station's robot base frame (e.g. an external calibration's world).
     camera_extrinsics_adjust: np.ndarray | None = None
+    # Fixed camera: "depth" ranges the ball in the aligned depth image; "color" meets its pixel ray with
+    # the blade plane, like the wrist camera, and reads the image from shared memory on the station's host.
+    ball_measurement: str = "depth"
+    # Fixed camera: how much older its frames are than their stamp says (s). RealSense stamps on Windows are
+    # arrival times; matched with later joints, a dropping paddle makes the ball seem to fly.
+    image_delay_s: float = 0.0
     # Fixed-camera measurement convention: the wrist mount (camera->blade) and the physical rest
     # height of a ball centre in the deployed blade frame; when both are set, resting detections
     # are reported in the wrist detector's z = ball_radius measurement frame.
@@ -160,6 +166,9 @@ class DeployConfig:
     ball_rest_height_m: float | None = None
     # Safety stops (None = off): blade centre rising this far above HOME and |q - HOME| in rad.
     max_blade_lift_m: float | None = None
+    # True up in the station world (gravity), when the robot base does not stand level; None: +z.
+    # The ball estimator needs it: 6 deg of unknown tilt is 1 m/s^2 of unexplained ball acceleration.
+    up_world: np.ndarray | None = None
     max_joint_offset_rad: float | None = None
     notes: str | None = None
     path: Path | None = None
@@ -173,8 +182,8 @@ class DeployConfig:
                  "contact_min_threshold_nm", "qd_source", "arm_frames", "engage_max_speed_m_s", "engage_calm_frames", "max_lost_s", "short_dropout_ticks",
                  "limit_spare_rad", "max_refused",
                  "output_root", "max_view_angle_deg", "wait_ball_s", "estimator", "notes",
-                 "camera_extrinsics_adjust", "wrist_mount", "ball_rest_height_m",
-                 "max_blade_lift_m", "max_joint_offset_rad", "flight_max_m", "T_tcp_control"}
+                 "camera_extrinsics_adjust", "ball_measurement", "image_delay_s", "wrist_mount", "ball_rest_height_m",
+                 "max_blade_lift_m", "max_joint_offset_rad", "up_world", "flight_max_m", "T_tcp_control"}
         extra = sorted(set(data) - known)
         if extra:
             raise DeployError(f"deploy config: unknown keys {extra}")
@@ -297,6 +306,20 @@ class DeployConfig:
             if number < 0:
                 raise DeployError(f"deploy.{key} must be >= 0, got {number}")
             return number
+        up_world = None
+        if data.get("up_world") is not None:
+            up_world = np.asarray(data["up_world"], float)
+            if up_world.shape != (3,) or not np.isfinite(up_world).all() or not up_world[2] > 0.9 * np.linalg.norm(up_world):
+                raise DeployError("deploy.up_world must be a 3-vector within about 25 deg of +z")
+            up_world = up_world / np.linalg.norm(up_world)
+        ball_measurement = data.get("ball_measurement", "depth")
+        if ball_measurement not in ("depth", "color"):
+            raise DeployError(f"deploy.ball_measurement must be depth or color, got {ball_measurement!r}")
+        image_delay = _number(data, "image_delay_s", "deploy", 0.0)
+        if not 0 <= image_delay <= 0.3:
+            raise DeployError(f"deploy.image_delay_s must be in [0, 0.3] s, got {image_delay}")
+        if ball_measurement == "color" and wrist_mount is not None:
+            raise DeployError("deploy.wrist_mount re-expresses depth measurements; it needs ball_measurement depth")
         return cls(
             station_url=str(data.get("station_url", "http://127.0.0.1:8770")),
             camera=str(data.get("camera", "wrist_camera")),
@@ -329,9 +352,12 @@ class DeployConfig:
             wait_ball_s=_number(data, "wait_ball_s", "deploy", 15.0),
             estimator=estimator,
             camera_extrinsics_adjust=adjust,
+            ball_measurement=ball_measurement,
+            image_delay_s=image_delay,
             wrist_mount=wrist_mount,
             ball_rest_height_m=ball_rest_height,
             max_blade_lift_m=_optional_number("max_blade_lift_m"),
+            up_world=up_world,
             max_joint_offset_rad=_optional_number("max_joint_offset_rad"),
             notes=data.get("notes"),
             path=path,
@@ -478,14 +504,33 @@ def _qd_source(data: dict) -> str:
     return value
 
 
+def level_rotation(up_world) -> np.ndarray:
+    """Smallest rotation taking the unit vector ``up_world`` to +z."""
+    x, y, z = np.asarray(up_world, float)
+    k = 1.0 / (1.0 + z)
+    return np.array([[1 - k * x * x, -k * x * y, -x], [-k * x * y, 1 - k * y * y, -y], [x, y, z]])
+
+
 def make_controller(bundle: PolicyBundle, deploy: DeployConfig, geometry: Geometry, lower, upper):
     """Controller for the bundle format: joint delta, EKF joint delta, or tool-space EKF."""
+    controller = _make_controller(bundle, deploy, geometry, lower, upper)
+    if deploy.up_world is not None:
+        if bundle.estimator is None or getattr(controller, "station_blade_pose", True) is False:
+            raise DeployError("deploy.up_world needs an estimator bundle that takes the blade pose from the station")
+        controller.R_level = level_rotation(deploy.up_world)
+    return controller
+
+
+def _make_controller(bundle: PolicyBundle, deploy: DeployConfig, geometry: Geometry, lower, upper):
     if bundle.format in (FORMAT_TOOL_JOINT, FORMAT_TOOL_DELTA):
         from .toolspace import ToolSpaceEkfController
 
         # The tool-space controller runs the bundle's FK chain from the last link (link6), so the blade
         # transform must be in that frame; an external camera's control-frame T_tcp_blade gets T_tcp_control.
-        T_link_blade = geometry.T_link_blade if geometry.T_link_blade is not None else np.eye(4)
+        # On a UR the controller takes the blade pose from the station's control pose, not from that chain.
+        T_link_blade = (geometry.T_control_blade if ToolSpaceEkfController.uses_station_pose(bundle)
+                        else geometry.T_link_blade)
+        T_link_blade = np.eye(4) if T_link_blade is None else T_link_blade
         return ToolSpaceEkfController(bundle, lower, upper, geometry.home_shift,
                                       T_control_blade=T_link_blade,
                                       max_blind_s=deploy.estimator.max_blind_s,
@@ -553,12 +598,13 @@ def wrist_frame(station, camera: str, geometry: Geometry | None = None):
     return rgb, float(frame["t"]), K
 
 
-def external_frame(station, camera: str, geometry: Geometry, clock=time.perf_counter) -> dict:
-    """RGB-D frame from a fixed station camera plus its world pose (calibration ``base_camera``,
+def external_frame(station, camera: str, geometry: Geometry, clock=time.perf_counter, *, depth: bool = True) -> dict:
+    """RGB(-D) frame from a fixed station camera plus its world pose (calibration ``base_camera``,
     moved onto the station base frame by ``deploy.camera_extrinsics_adjust`` when set)."""
     began = clock()
+    want_depth = bool(depth)
     try:
-        frames = station.call("station.capture", [camera], depth=True)
+        frames = station.call("station.capture", [camera], depth=want_depth)
     except Exception as error:  # noqa: BLE001 - retry only the old capture signature
         text = str(error)
         if "depth" not in text and "unexpected keyword" not in text:
@@ -577,6 +623,61 @@ def external_frame(station, camera: str, geometry: Geometry, clock=time.perf_cou
         T_world_optical = geometry.adjust @ T_world_optical
     return {"rgb": rgb, "depth": depth, "t": float(frame["t"]), "T_world_optical": T_world_optical,
             "receipt": receipt, "capture_s": receipt - began}
+
+
+class SharedColorFrames:
+    """A fixed camera's colour frames from the station's shared memory (``serve --image-channels``).
+
+    ``station.capture`` serialises the image through HTTP (~30 ms a frame on the UR5 PC, about one
+    control period); this is a copy. Frames carry their capture time and are rectified as the station
+    does. ``open`` raises with the reason when this process cannot read the station's own live frames.
+    """
+
+    MAX_AGE_S = 0.5
+
+    def __init__(self, reader, geometry: Geometry, T_world_optical):
+        self.reader, self.T_world_optical = reader, np.asarray(T_world_optical, float)
+        self.maps = None
+        if np.any(geometry.distortion):
+            height, width = geometry.shape
+            self.maps = cv2.initUndistortRectifyMap(geometry.K, geometry.distortion, None, geometry.K,
+                                                    (width, height), cv2.CV_32FC1)
+
+    @classmethod
+    def open(cls, station, camera: str, geometry: Geometry, T_world_optical) -> "SharedColorFrames":
+        from ..camera.shm import FrameReader
+
+        channel = (station.call("station.image_channels") or {}).get(camera)
+        if channel is None:
+            raise RuntimeError("the station publishes no image channel (serve it with --image-channels)")
+        reader = FrameReader(channel["name"])         # fails on another computer than the station's
+        try:
+            if tuple(reader.shape) != (*geometry.shape, 3):
+                raise RuntimeError(f"image channel is {reader.shape}, the calibration {geometry.shape}")
+            # A second station here could own a ring of the same name: the counters tell them apart.
+            if not 0 <= reader.latest_seq - int(channel["latest_seq"]) < 200:
+                raise RuntimeError("the local image channel is not the one this station publishes")
+            frames = cls(reader, geometry, T_world_optical)
+            frames.read()
+            return frames
+        except Exception:
+            reader.close()
+            raise
+
+    def read(self, clock=time.perf_counter) -> dict:
+        latest = self.reader.latest()
+        now = time.perf_counter()
+        if latest is None or now - latest[1]["host_time"] > self.MAX_AGE_S:
+            raise RuntimeError("the camera stopped delivering frames to shared memory")
+        rgb, meta = latest
+        stamp = meta["host_time"] if meta["capture_t"] is None else meta["capture_t"]
+        if self.maps is not None:
+            rgb = cv2.remap(rgb, *self.maps, cv2.INTER_LINEAR)
+        return {"rgb": rgb, "depth": None, "t": stamp, "t_local": clock() - (time.perf_counter() - stamp),
+                "T_world_optical": self.T_world_optical}
+
+    def close(self) -> None:
+        self.reader.close()
 
 
 def frame_clock_offset(client, clock, read_rtt: float, frame_t: float, receipt: float,
@@ -1143,6 +1244,8 @@ def _run_plan(plan: RunPlan, *, live: bool, seconds: float, standby: bool, stati
                                   else float(bundle.action["max_offset_rad"])),
                "camera": deploy.camera, "camera_kind": geometry.camera_kind,
                "flight_max_m": plan.flight_max_m,
+               "ball_measurement": deploy.ball_measurement if external else "color",
+               "image_delay_s": deploy.image_delay_s if external else 0.0,
                "T_camera_blade": geometry.T_camera_blade.tolist(), "view_angle_deg": angle,
                "home_shift_rad": geometry.home_shift.tolist(), "home_rad": home.tolist(),
                "target_lpf_s": target_lpf_s, "action_contract": bundle.action_contract,
@@ -1158,8 +1261,11 @@ def _run_plan(plan: RunPlan, *, live: bool, seconds: float, standby: bool, stati
                                 "max_image_age_s": deploy.estimator.max_image_age_s,
                                 "fallback_image_age_s": deploy.estimator.fallback_image_age_s}
     records: list[dict] = []
+    color_only = external and deploy.ball_measurement == "color"
+    shared: SharedColorFrames | None = None
 
     def session(client) -> None:
+        nonlocal shared
         status = client.call("station.status")
         limits = client.call("station.joint_limits")
         metadata["station"] = {
@@ -1233,14 +1339,19 @@ def _run_plan(plan: RunPlan, *, live: bool, seconds: float, standby: bool, stati
                 state = client.read()
                 rgb, t_frame, _ = wrist_frame(client, deploy.camera, geometry)
                 return state, {"rgb": rgb, "t": t_frame, "t_local": t_frame}
-            frame = external_frame(client, deploy.camera, geometry, clock)
+            frame = (shared.read(clock) if shared is not None
+                     else external_frame(client, deploy.camera, geometry, clock, depth=not color_only))
             state = client.read()
             t_state = clock()
             joint_history.append((t_state, np.asarray(state["q"], float)))
-            if clock_offset is None:
-                clock_offset = frame_clock_offset(client, clock, read_rtt, frame["t"], frame["receipt"],
-                                                  frame["capture_s"])
-            t_frame = frame["t"] + clock_offset
+            if "t_local" in frame:
+                t_frame = frame["t_local"]
+            else:
+                if clock_offset is None:
+                    clock_offset = frame_clock_offset(client, clock, read_rtt, frame["t"], frame["receipt"],
+                                                      frame["capture_s"])
+                t_frame = frame["t"] + clock_offset
+            t_frame -= deploy.image_delay_s
             q_capture = joint_at(joint_history, t_frame)
             T_world_blade = control_pose(q_capture) @ geometry.T_tcp_blade
             frame.update({"t_local": t_frame, "q_capture": q_capture, "T_world_blade": T_world_blade,
@@ -1248,7 +1359,8 @@ def _run_plan(plan: RunPlan, *, live: bool, seconds: float, standby: bool, stati
             return state, frame
 
         home_blade_z = None
-        controller_with_home = next((item for item in controllers if hasattr(item, "home_blade_matrix")), None)
+        controller_with_home = next((item for item in controllers if hasattr(item, "home_blade_matrix")
+                                     and not getattr(item, "station_blade_pose", False)), None)
         if controller_with_home is not None:
             try:
                 home_blade_z = float(controller_with_home.home_blade_matrix()[2, 3])
@@ -1256,13 +1368,16 @@ def _run_plan(plan: RunPlan, *, live: bool, seconds: float, standby: bool, stati
                 home_blade_z = None
         elif T_control_blade is not None:
             try:
-                home_blade_z = float((control_pose(home) @ T_control_blade)[2, 3])
+                home_blade = control_pose(home) @ T_control_blade
+                level = getattr(controller, "R_level", None)
+                home_blade_z = float(home_blade[2, 3] if level is None else level[2] @ home_blade[:3, 3])
             except Exception:  # noqa: BLE001 - safety stop disabled when FK is unavailable
                 home_blade_z = None
         if external:
-            detector = RgbdBallDetector(geometry.K, geometry.shape, plan.blade_radius_m,
-                                        plan.ball_radius_m, deploy.hsv_lo, deploy.hsv_hi,
-                                        flight_max_m=plan.flight_max_m)
+            options = {"rest_height_m": geometry.ball_rest_height_m} if color_only else {}
+            detector = (ColorBallDetector if color_only else RgbdBallDetector)(
+                geometry.K, geometry.shape, plan.blade_radius_m, plan.ball_radius_m, deploy.hsv_lo, deploy.hsv_hi,
+                flight_max_m=plan.flight_max_m, **options)
             if geometry.T_wrist_camera_blade is not None and geometry.ball_rest_height_m is not None:
                 detector.set_wrist_measurement(geometry.T_wrist_camera_blade, geometry.ball_rest_height_m)
             state0, frame0 = observe()
@@ -1271,7 +1386,15 @@ def _run_plan(plan: RunPlan, *, live: bool, seconds: float, standby: bool, stati
             angle = detector.view_angle_deg()
             summary.update({"view_angle_deg": angle, "camera_pose_world": frame0["T_world_optical"].tolist(),
                             "frame_clock_offset_s": clock_offset,
-                            "frame_capture_s": frame0["capture_s"]})
+                            "frame_capture_s": frame0["capture_s"], "frame_source": "http"})
+            if color_only:
+                # The first frame came over HTTP and brought the camera's pose, which never changes.
+                try:
+                    shared = SharedColorFrames.open(client, deploy.camera, geometry, frame0["T_world_optical"])
+                    summary["frame_source"] = "shared_memory"
+                except Exception as error:  # noqa: BLE001 - e.g. another computer: slower, still correct
+                    print(f"WARNING: no shared-memory images ({type(error).__name__}: {error}); reading them over "
+                          "HTTP costs about 30 ms a frame, too slow for 30 Hz control", flush=True)
             if angle > deploy.max_view_angle_deg:
                 cv2.imwrite(str(directory / f"{prefix}_start_overlay.png"),
                             detector.overlay(frame0["rgb"], first))
@@ -1811,6 +1934,9 @@ def _run_plan(plan: RunPlan, *, live: bool, seconds: float, standby: bool, stati
                 summary["max_step_rad_p95"] = float(np.percentile([r["max_step_rad"] for r in produced], 95))
                 summary["tick_ms_p95"] = float(np.percentile(
                     [r["tick_ms"] for r in produced if "tick_ms" in r] or [0.0], 95))
+            periods = [r["tick_dt_s"] * 1000 for r in records if r.get("tick_dt_s") is not None]
+            if periods:
+                summary["loop_ms_p50_p95"] = np.percentile(periods, [50, 95]).round(1).tolist()
             with (directory / "run.jsonl").open("x", encoding="utf-8") as output:
                 for record in records:
                     output.write(json.dumps(record, allow_nan=False, default=float) + "\n")
@@ -1821,9 +1947,10 @@ def _run_plan(plan: RunPlan, *, live: bool, seconds: float, standby: bool, stati
             print(json.dumps({k: v for k, v in summary.items() if k != "T_camera_blade"}, indent=2, default=str),
                   flush=True)
 
-    if station is not None:
-        session(station)
-    else:
+    try:
+        if station is not None:
+            session(station)
+            return summary
         from ..agent.station_client import StationClient
 
         address = url or os.environ.get("ROBOT_STATION_URL") or deploy.station_url
@@ -1831,4 +1958,7 @@ def _run_plan(plan: RunPlan, *, live: bool, seconds: float, standby: bool, stati
                  or os.environ.get("UR5_TOKEN", "").strip() or None)
         with StationClient(address, token=token, timeout_s=10) as client:
             session(client)
+    finally:
+        if shared is not None:
+            shared.close()
     return summary

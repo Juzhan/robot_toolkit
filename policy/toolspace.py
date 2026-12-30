@@ -141,10 +141,17 @@ class ToolSpaceEkfController(EkfJointDeltaController):
     ``T_control_blade`` is the blade pose in the bundle chain's last-link frame (``FK_link6(q) @
     T_control_blade``; the runner composes an external camera's control-frame ``T_tcp_blade`` with the
     station's ``T_tcp_control``).  The modelled blade pose for the EKF is computed from the bundle's
-    exported chain FK at the measured joints (physical q; exact on Piper/UR5).  ``qd_source`` selects
+    exported chain FK at the measured joints (physical q; exact on Piper).  On a UR it comes from the
+    station's measured control pose instead, and ``T_control_blade`` is relative to that: the exported
+    chain is the simulated UR5e, whose ``wrist_3_link`` is neither oriented nor placed like the real
+    flange (see ``station_blade_pose``).  ``qd_source`` selects
     ``"auto"`` (station ``qd`` when present, else EMA finite difference), ``"station"`` or
     ``"finite_difference"``; tests set ``finite_difference`` to mirror training's simulator velocity.
     """
+
+    @staticmethod
+    def uses_station_pose(bundle: PolicyBundle) -> bool:
+        return str(bundle.manifest.get("robot", "")).lower().startswith("ur")
 
     def __init__(self, bundle: PolicyBundle, lower, upper, shift=None, *, T_control_blade,
                  max_blind_s: float = 0.1, qd_source: str = "auto", dtype=np.float32):
@@ -153,6 +160,8 @@ class ToolSpaceEkfController(EkfJointDeltaController):
         if qd_source not in ("auto", "station", "finite_difference"):
             raise ValueError(f"qd_source must be auto, station or finite_difference, got {qd_source!r}")
         self.is_delta = is_tool_delta(bundle.manifest)
+        # The exported chain's last link is not the real flange on a UR: it read a level blade as vertical.
+        self.station_blade_pose = self.uses_station_pose(bundle)
         self.joint_velocity_source = str(bundle.observation.get("joint_velocity_source", "default"))
         self.require_finite_difference = self.joint_velocity_source == "finite_difference"
         if self.require_finite_difference and qd_source == "station":
@@ -266,7 +275,10 @@ class ToolSpaceEkfController(EkfJointDeltaController):
         ``T_control_blade`` is the deploy geometry's blade frame in the last-link (link6) frame: the wrist
         calibration ``tcp_camera @ T_camera_blade``, or for an external camera ``T_tcp_control @ T_tcp_blade``
         (``T_tcp_blade`` is expressed in the station control frame, ``T_tcp_control`` out of link6).
+        On a UR: ``T_world_control @ T_control_blade`` of the same state read.
         """
+        if self.station_blade_pose:
+            return super().blade_pose(state)
         q = np.asarray(state["q"], float).reshape(-1)[: self.n]
         position, rotation, _, _ = self.chain_link6.forward(q[None])
         matrix = np.eye(4)

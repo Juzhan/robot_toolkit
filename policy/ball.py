@@ -539,3 +539,34 @@ class RgbdBallDetector:
             cv2.circle(image, tuple(int(x) for x in np.round(result["pixel"])),
                        int(math.sqrt(result["area_px"] / math.pi)), (0, 0, 255), 2)
         return image
+
+
+class ColorBallDetector(RgbdBallDetector):
+    """Ball on the blade from a fixed camera's colour image alone; the blade pose is known at capture.
+
+    Same ray-meets-plane measurement as :class:`WristBallDetector`, with ``set_pose`` per frame. It needs
+    no depth (no alignment, half the USB traffic) but trusts the calibrated height of the face: seen at
+    ``v`` degrees from its normal, a face off by ``d`` moves a resting ball by ``d * tan(v)``.
+    ``min_area_ratio``: real balls fill 0.45 or more of their outline here, the orange sticker at the
+    UR5 paddle's handle up to 0.14. ``resting_margin_m``: size ranging read a rolling ball 15 mm too high
+    with 6 mm noise (2026-12-30); taking it for airborne moves it several cm on the face.
+    """
+
+    def __init__(self, K, shape, blade_radius_m: float, ball_radius_m: float, *args,
+                 radius_ratio_range=RADIUS_RATIO_RANGE, min_area_ratio: float = 0.3,
+                 resting_margin_m: float = 0.045,
+                 min_lift_clearance_m: float = MIN_LIFT_CLEARANCE_M, rest_height_m: float | None = None, **kwargs):
+        super().__init__(K, shape, blade_radius_m, ball_radius_m, *args,
+                         radius_ratio_range=radius_ratio_range, min_area_ratio=min_area_ratio, **kwargs)
+        self.resting_margin_m = float(resting_margin_m)
+        self.min_lift_clearance_m = float(min_lift_clearance_m)
+        self.rest_height = None if rest_height_m is None else float(rest_height_m)
+
+    on_blade = WristBallDetector.on_blade
+
+    def detect(self, rgb, depth=None) -> dict:
+        result = WristBallDetector.detect(self, rgb)
+        if result["status"] == "seen" and self.T_world_optical is not None:
+            centre = self.T_world_optical @ self.T @ np.r_[result["on_blade_m"], 1.0]
+            result["world_m"] = [float(v) for v in centre[:3]]
+        return result

@@ -352,6 +352,7 @@ against the robot_toolkit repo root; absolute paths are allowed.
 | `T_tcp_blade` | control site -> blade. Wrist: `T_camera_blade = inv(tcp_camera) @ T_tcp_blade` (alternative to `mount`). External: mandatory (blade pose = FK(q) @ T_tcp_blade) |
 | `T_tcp_control` | last link (link6) -> station control site (the task's `agent.T_tcp_control`, Piper +0.12 m along link6 z). External configs use it to compose their control-frame `T_tcp_blade` into the last-link frame (`T_tcp_control @ T_tcp_blade`) for the tool-space EKF FK; absent = identity |
 | `camera_extrinsics_adjust` | external only: 4x4 applied on the left of the calibration's `base_camera` (moves a stale calibration frame onto the station's robot base frame) |
+| `ball_measurement` | external only: `depth` (default; ranges the ball in the aligned depth image) or `color` (the pixel ray meets the plane one ball radius above the face, as for the wrist camera; frames come from the station's shared memory) |
 | `ball` | `hsv_lo`, `hsv_hi` for the orange blob |
 | `flight_max_m` | detector search height above the blade face: the ROI is projected to this height and detections above it are rejected (default 0.15 m; `piper_juggle_nb_side.json` uses 0.45 m for the 10-40 cm drop) |
 | `gripper` | `mode`: `hold` (clamp with `force`, `width_range`, `held_max_width`, optional `reclamp`), `watch` (record width and stop on drift > `max_drift`), `none` |
@@ -576,6 +577,60 @@ Nothing in perception or the deploy runner is tied to the wrist camera or to one
   The EKF code, the estimator files and the bundle format are unchanged; only the measurement source differs.
   Mount check / `face_coverage` use the blade pose at HOME (blade projected into the external image) and the
   detector's disc IoU; `max_view_angle_deg` is checked on the first frame and on every capture.
+
+### Colour-only measurement at 30 Hz
+
+An RGB-D frame through `station.capture` costs about 56 ms on the UR5 PC (2 MB as JSON/base64), so the
+30 Hz loop ran at about 13 Hz (79 ms, mock station, 2026-12-30). With `"ball_measurement": "color"` the runner
+copies the colour image from shared memory (`serve --image-channels`, same computer) and stamps it with its
+capture time: 33 ms per tick in the same rehearsal. `summary.json` records `frame_source` (`shared_memory`, or
+`http` with a warning when it cannot be opened) and `loop_ms_p50_p95`.
+
+Colour trusts the calibrated height of the face: at a 61 deg view angle, 1 mm of height error moves the ball
+1.8 mm. Before a live run, and after touching the camera or the paddle, compare it with depth (read-only) with
+the ball resting at the centre and near the edges:
+
+```bash
+python -m robot_toolkit.examples.ur5_ball_color_vs_depth --deploy ur5e_pingpong_ext_low
+```
+
+A few millimetres, the same everywhere, is fine; otherwise recalibrate, or use `depth` meanwhile.
+
+`ur5e_pingpong_ext_low.json` is the deploy config for bundles trained at the levelled HOME (`ur5_noblade_400`):
+that HOME puts the blade above the external image, so `home_shift_rad` lowers it 9.5 cm and keeps it level.
+On a UR the EKF contact plane comes from the station's `T_world_control`; the bundle's simulated UR5e chain
+does not end in the real flange frame.
+
+### Image delay (`image_delay_s`)
+
+RealSense frame stamps on this Windows station are arrival times (wrist camera: 0.7 ms before the host receives the
+frame), so a frame is older than its stamp. The runner places the blade by FK at the capture time; with a wrong time a
+dropping paddle makes the ball look airborne and jump several cm. The first live run of `ur5_noblade_400` (2026-12-30)
+diverged in 1.1 s this way. Re-projecting its recorded pixels with the pose of `t - d` gives the smoothest ball path
+and the steadiest ball height at d = 60-70 ms: `image_delay_s: 0.065` in `ur5e_pingpong_ext_low.json`. It only corrects
+the pairing, the latency itself remains. Fit it again after changing the camera's fps, exposure, cable or computer.
+A closed-loop simulation (bundle, estimator, detector geometry, 90 ms image and 90 ms action delay) loses the ball in
+2.5-6.4 s without it and keeps it for 10 s with it, also when it is 15 ms off.
+
+### After the fixed camera or the paddle was moved
+
+```bash
+python -m robot_toolkit.examples.ur5_camera_from_paddle --bundle <bundle>         # checks the 20 poses only
+python -m robot_toolkit.examples.ur5_camera_from_paddle --bundle <bundle> --yes   # MOVES THE ARM, no ball
+```
+
+It solves the camera pose and `T_tcp_blade` together and writes them to `ur5e_pingpong_ext_low.json` when the poses
+agree. **Then level the paddle by hand**: the face normal comes from the D435's depth, which shows planes tilted by
+several degrees (2026-12-30: table and floor 5-7 deg off the cabinet's vertical edges, the paddle about 4 deg off its
+colour outline). Jog joints 4 and 6 (console, joint mode) until a spirit level or the resting ball says level, then
+
+```bash
+python -m robot_toolkit.examples.ur5_camera_from_paddle --bundle <bundle> --level-here   # nothing moves
+```
+
+records that pose as HOME and corrects the normal. `up_world` is true up in the station world for the estimator's
+gravity; the UR5 base stands within about 1.5 deg of level (vertical edges in the image). The CB3 tool accelerometer
+reads about 6 deg off and must not be used for this.
 
 ### Fitting the mount from an external RGB-D frame
 
