@@ -23,7 +23,8 @@ torch = pytest.importorskip("torch")
 yaml = pytest.importorskip("yaml")
 cv2 = pytest.importorskip("cv2")
 
-from robot_toolkit.policy.bundle import PolicyBundle, observation_dim, observation_layout  # noqa: E402
+from robot_toolkit.policy.bundle import (ManifestError, PolicyBundle, observation_dim,  # noqa: E402
+                                         observation_layout, validate_manifest)
 from robot_toolkit.policy.estimator import build_estimator, code_hashes, quaternion_wxyz  # noqa: E402
 from robot_toolkit.policy.export import export_checkpoint  # noqa: E402
 from robot_toolkit.policy.source import SnapshotError, derive_estimator, derive_spec  # noqa: E402
@@ -31,6 +32,8 @@ from robot_toolkit.policy.toolspace import ToolSpaceEkfController  # noqa: E402
 
 RLINF = Path(os.environ.get("RLINF_WORKSPACE", "/home/jz/ws/rlinf-workspace"))
 PROJECT_NAME = "my_scene_real_so101_juggle_nb"
+STEP15_PROJECT_NAME = "my_scene_real_so101_juggle_nb_step15"
+ABS_PROJECT_NAME = "my_scene_real_so101_juggle_nb_abs"
 PROJECT = RLINF / "projects" / PROJECT_NAME
 ESTIMATION = RLINF / "shared" / "estimation"
 pytestmark = pytest.mark.skipif(
@@ -47,29 +50,30 @@ EXPECTED_OBS = (
     "qd*joint_velocity_scale (6)")
 
 
-def _training():
+def _training(project=PROJECT_NAME):
     if str(RLINF) not in sys.path:
         sys.path.insert(0, str(RLINF))
-    policy = importlib.import_module(f"projects.{PROJECT_NAME}.policy")
-    observation = importlib.import_module(f"projects.{PROJECT_NAME}.observation")
-    kinematics = importlib.import_module(f"projects.{PROJECT_NAME}.kinematics")
+    policy = importlib.import_module(f"projects.{project}.policy")
+    observation = importlib.import_module(f"projects.{project}.observation")
+    kinematics = importlib.import_module(f"projects.{project}.kinematics")
     estimators = importlib.import_module("shared.assembly.estimators")
     history = importlib.import_module("shared.assembly.history")
     return policy, observation, kinematics, estimators, history
 
 
-def _make_run(tmp_path, seed=0, hidden=32, obs_dim=26, out_gain=0.01):
+def _make_run(tmp_path, seed=0, hidden=32, obs_dim=26, out_gain=0.01, project=PROJECT_NAME):
     """A synthetic RLinf run directory with a small randomly initialised actor of the project architecture."""
-    policy, *_ = _training()
+    policy, *_ = _training(project)
+    root = RLINF / "projects" / project
     run = tmp_path / "run"
     experiment = run / "snapshot" / "source" / "_experiment_test"
     experiment.mkdir(parents=True)
     for filename in PROJECT_FILES:
-        if (PROJECT / filename).is_file():
-            shutil.copy2(PROJECT / filename, experiment / filename)
+        if (root / filename).is_file():
+            shutil.copy2(root / filename, experiment / filename)
     (run / "snapshot" / "manifest.json").write_text(json.dumps({
-        "created_at": datetime.now(timezone.utc).isoformat(), "project": PROJECT_NAME,
-        "original_project": str(PROJECT), "package": "_experiment_test"}))
+        "created_at": datetime.now(timezone.utc).isoformat(), "project": project,
+        "original_project": str(root), "package": "_experiment_test"}))
     torch.manual_seed(seed)
 
     class Config:
@@ -81,7 +85,7 @@ def _make_run(tmp_path, seed=0, hidden=32, obs_dim=26, out_gain=0.01):
         model.value_head(torch.zeros(1, obs_dim + 10))
         torch.nn.init.orthogonal_(model.net[-1].weight, out_gain)
         model.net[-1].bias.uniform_(-0.05, 0.05)
-    weights = run / PROJECT_NAME / "checkpoints" / "global_step_50" / "actor" / "model_state_dict"
+    weights = run / project / "checkpoints" / "global_step_50" / "actor" / "model_state_dict"
     weights.mkdir(parents=True)
     torch.save({f"model.{key}": value for key, value in model.state_dict().items()}, weights / "full_weights.pt")
     model.eval()
@@ -190,17 +194,24 @@ def test_juggle_bundle_export_spec_and_estimator(tmp_path):
     (experiment / "scene.yaml").write_text(scene_text)
 
 
-def test_juggle_features_and_targets_match_training(tmp_path):
+@pytest.mark.parametrize("project,step_rad", [(PROJECT_NAME, 0.06), (STEP15_PROJECT_NAME, 0.15)])
+def test_juggle_features_and_targets_match_training(tmp_path, project, step_rad):
     """26 features, filtered action and decoded joint targets vs the project's sim functions (with resets)."""
-    _, checkpoint, model = _make_run(tmp_path, seed=41)
+    if not (RLINF / "projects" / project / "policy.py").is_file():
+        pytest.skip(f"missing project {project}")
+    _, checkpoint, model = _make_run(tmp_path, seed=41, project=project)
+    spec, _, _ = derive_spec(checkpoint)
+    assert spec["observation"]["layout"] == "joint_only_ball3d"
+    assert spec["action"] == {"step_rad": step_rad, "ema": 0.5, "max_offset_rad": 0.35}
     bundle = export_checkpoint(checkpoint, tmp_path / "bundle")
-    policy, observation, kinematics, estimators, history = _training()
+    assert bundle.obs_dim == 26
+    policy, observation, kinematics, estimators, history = _training(project)
     from shared.tool_control import piper_x_chain
     from shared.tool_control.robots import PIPER_X_JOINT_LIMITS
     chain = piper_x_chain(kinematics.BLADE_TOOL, dtype=torch.float64)
     controller = _controller(bundle, kinematics)
     runtime = estimators.EstimatorRuntime(estimators.estimator_declarations(yaml.safe_load(
-        (PROJECT / "scene.yaml").read_text())), 1, "cpu", torch.float32, DT)
+        (RLINF / "projects" / project / "scene.yaml").read_text())), 1, "cpu", torch.float32, DT)
     runtime.reset()
     est_window = history.HistoryWindow(torch.zeros(1, 3), policy.ESTIMATE_HISTORY)
     joint_window = history.HistoryWindow(torch.zeros(1, 6), policy.JOINT_HISTORY)
@@ -349,6 +360,197 @@ def test_hybrid_ekf_runner_matches_shared_estimation_directly(tmp_path):
     # The hybrid EKF predicts through the 3-tick gap (max_blind_s 0.15) instead of blocking the policy.
     assert acted == 200 and blocked == 0 and predicted == len(missed)
     assert max(worst.values()) < 1e-6
+
+
+EXPECTED_OBS_ABS = (
+    "20 = ekf_on_blade[uw]/blade_radius (2) + ekf_on_blade[h-r]/height_scale (1) + "
+    "ekf_velocity_blade[uw]/velocity_scale (2) + ekf_velocity_blade[h]/vertical_velocity_scale (1) + "
+    "leaky_integral (2) + joint_offset/joint_scale (6) + qd*joint_velocity_scale (6)")
+
+
+def test_juggle_abs_bundle_export_and_contract(tmp_path):
+    """20-feature absolute-EMA juggle bundle: layout, framework action contract and manifest validation."""
+    if not (RLINF / "projects" / ABS_PROJECT_NAME / "policy.py").is_file():
+        pytest.skip(f"missing project {ABS_PROJECT_NAME}")
+    _, checkpoint, _ = _make_run(tmp_path, seed=17, obs_dim=20, project=ABS_PROJECT_NAME)
+    spec, _, experiment = derive_spec(checkpoint)
+    assert spec["observation"]["layout"] == "joint_only_ball3d"
+    assert spec["observation"]["target_source"] == "none"
+    assert spec["observation"]["vertical_velocity_scale"] == 2.0
+    assert spec["observation"]["height_scale_m"] == 0.1
+    assert spec["observation"]["joint_velocity_source"] == "finite_difference"
+    assert spec["observation"]["joint_history"] == 64 and spec["observation"]["action_history"] == 0
+    assert spec["action"] == {"mode": "absolute_ema", "window_rad": 0.35, "alpha": 0.5}
+    assert observation_dim(spec) == 20
+    assert observation_layout(spec) == [
+        ("ekf_on_blade[uw]/blade_radius", 2), ("ekf_on_blade[h-r]/height_scale", 1),
+        ("ekf_velocity_blade[uw]/velocity_scale", 2),
+        ("ekf_velocity_blade[h]/vertical_velocity_scale", 1),
+        ("leaky_integral", 2), ("joint_offset/joint_scale", 6), ("qd*joint_velocity_scale", 6)]
+    contract = spec["action_contract"]
+    assert contract["form"] == "absolute" and contract["space"] == "joint"
+    assert contract["step_rad"] is None and contract["ema"] == 0.5
+    assert contract["rate_limit_rad"] is None
+    assert contract["window"]["half_range_rad"] == 0.35
+    assert np.allclose(contract["window"]["center_rad"], spec["home_rad"])
+    assert contract["joint_names"] == [f"joint{index}" for index in range(1, 7)]
+    assert contract["hold"] == {"gripper_joint1": 0.008665005702523668, "gripper_joint2": -0.03210281340866884}
+    assert contract["target_lpf_s"] == pytest.approx(0.12)
+    assert contract["target_lpf_range_s"] == [0.10, 0.14]
+    assert contract["reset"] == {"previous_target": "measured_joints", "action_ema_previous": None}
+    scene = yaml.safe_load((experiment / "scene.yaml").read_text())
+    assert yaml.safe_load((RLINF / "projects" / ABS_PROJECT_NAME / "scene.yaml").read_text())["policy"]["layers"] == \
+        scene["policy"]["layers"]
+    bundle = export_checkpoint(checkpoint, tmp_path / "bundle")
+    assert bundle.obs_dim == 20 and bundle.layers == [20, 32, 32, 6]
+    assert bundle.describe_obs() == EXPECTED_OBS_ABS
+    assert bundle.action_contract == contract
+    loaded = PolicyBundle.load(tmp_path / "bundle")
+    assert loaded.obs_dim == 20 and loaded.action_contract == contract
+    # ball3d + target_source 'none' requires the absolute_ema action, and vice versa
+    bad = json.loads(json.dumps(bundle.manifest))
+    bad["observation"]["target_source"] = "state"
+    with pytest.raises(ManifestError):
+        validate_manifest(bad)
+    bad = json.loads(json.dumps(bundle.manifest))
+    bad["action"] = {"step_rad": 0.15, "ema": 0.5, "max_offset_rad": 0.35}
+    with pytest.raises(ManifestError):
+        validate_manifest(bad)
+
+
+def test_juggle_abs_features_and_targets_match_training(tmp_path):
+    """20 features, raw action and decoded targets vs the project's features() and framework joint_target."""
+    if not (RLINF / "projects" / ABS_PROJECT_NAME / "policy.py").is_file():
+        pytest.skip(f"missing project {ABS_PROJECT_NAME}")
+    run, checkpoint, model = _make_run(tmp_path, seed=43, obs_dim=20, out_gain=0.01, project=ABS_PROJECT_NAME)
+    experiment = run / "snapshot" / "source" / "_experiment_test"
+    bundle = export_checkpoint(checkpoint, tmp_path / "bundle")
+    policy, observation, kinematics, estimators, history = _training(ABS_PROJECT_NAME)
+    from shared.assembly.action import discover_action, joint_target
+    from shared.tool_control import piper_x_chain
+    from shared.tool_control.robots import PIPER_X_JOINT_LIMITS
+    action_spec = discover_action(experiment / "policy.py")
+    assert action_spec["form"] == "absolute" and action_spec["window_rad"] == 0.35
+    assert action_spec["ema"] == 0.5 and action_spec["joint_names"] == [f"joint{i}" for i in range(1, 7)]
+    chain = piper_x_chain(kinematics.BLADE_TOOL, dtype=torch.float64)
+    controller = _controller(bundle, kinematics)
+    runtime = estimators.EstimatorRuntime(estimators.estimator_declarations(yaml.safe_load(
+        (RLINF / "projects" / ABS_PROJECT_NAME / "scene.yaml").read_text())), 1, "cpu", torch.float32, DT)
+    runtime.reset()
+    est_window = history.HistoryWindow(torch.zeros(1, 3), policy.ESTIMATE_HISTORY)
+    joint_window = history.HistoryWindow(torch.zeros(1, 6), policy.JOINT_HISTORY)
+    limits = torch.tensor([[[a, b] for a, b in PIPER_X_JOINT_LIMITS]], dtype=torch.float32)
+    lower = np.asarray([a for a, _ in PIPER_X_JOINT_LIMITS], float)
+    upper = np.asarray([b for _, b in PIPER_X_JOINT_LIMITS], float)
+    home = np.asarray(bundle.home_rad, float)
+    home_t = torch.tensor(home[None], dtype=torch.float32)
+    rng = np.random.default_rng(29)
+    worst = {"features": 0.0, "raw": 0.0, "target": 0.0, "action": 0.0}
+    blocks = [(0, 3), (3, 6), (6, 8), (8, 14), (14, 20)]
+    block_worst = np.zeros(len(blocks))
+    resets = [0, 140, 330]
+    ball = None
+    previous_target = None
+    episode_start = 0
+    for k in range(380):
+        fresh = k in resets
+        if fresh:
+            controller.reset()
+            runtime.models["ball"].reset(None, time=0.0)
+            est_window.reset()
+            joint_window.reset()
+            previous_target = None
+            episode_start = k
+            episode_t = 0.0
+            q = home + 0.01 * np.sin(0.3 * np.arange(6))
+            ball = _BouncingBall(rng)
+        else:
+            episode_t = (k - episode_start) * DT
+            q = home + 0.05 * np.sin(0.8 * episode_t + np.arange(6))
+        joint_window.push(torch.tensor(q[None], dtype=torch.float32))
+        position = ball.step() + rng.normal(0.0, 0.0015, 3)
+        state = {"q": q.tolist(), "t": 100.0 + episode_t, "T_world_control": np.eye(4).tolist()}
+        record = controller.step(state, 100.0 + episode_t,
+                                 {"status": "seen", "on_blade_m": position.tolist()},
+                                 now=100.0 + episode_t, image_age_s=0.0)
+        assert record["would_command"] is not None, record.get("blocked")
+        chain_position, chain_rotation = chain.pose(torch.tensor(q[None], dtype=torch.float64))
+        blade = np.eye(4)
+        blade[:3, :3], blade[:3, 3] = chain_rotation[0].numpy(), chain_position[0].numpy()
+        orientation = quaternion_wxyz(blade[:3, :3])
+        measured = blade[:3, :3] @ position + blade[:3, 3]
+        runtime.update("ball", None, torch.tensor(blade[None, :3, 3], dtype=torch.float32),
+                       torch.tensor(orientation[None], dtype=torch.float32),
+                       measured_position=torch.tensor(measured[None], dtype=torch.float32))
+        est_window.push(runtime.read("ball", "estimated_on_blade"))
+        obs = observation.PolicyObs({
+            "ball.estimated_on_blade": est_window.buffer,
+            "ball.estimated_velocity_blade": runtime.read("ball", "estimated_velocity_blade"),
+            "piper_x.joint_position": joint_window.buffer,
+            "simulation.time": torch.tensor([[episode_t]], dtype=torch.float32),
+        })
+        with torch.no_grad():
+            features = policy.features(obs)
+            raw = model.net(features)
+            target = joint_target(action_spec, raw, torch.tensor(q[None], dtype=torch.float32), limits,
+                                  center=home_t, previous=previous_target,
+                                  fresh=torch.tensor([fresh]))
+            previous_target = target
+        assert features.shape == (1, 20)
+        assert float(raw.abs().max()) < 1.0  # inside the clip: clip-then-decode equals the training recurrence
+        diff = np.abs(np.asarray(record["features"]) - features[0].numpy())
+        worst["features"] = max(worst["features"], float(diff.max()))
+        for index, (a, b) in enumerate(blocks):
+            block_worst[index] = max(block_worst[index], float(diff[a:b].max()))
+        runner_raw = bundle.forward(np.asarray(record["features"], np.float32))
+        worst["raw"] = max(worst["raw"], float(np.abs(runner_raw - raw[0].numpy()).max()))
+        expected = target[0].numpy()
+        worst["target"] = max(worst["target"],
+                              float(np.abs(np.asarray(record["would_command"]) - expected).max()))
+        worst["action"] = max(worst["action"], float(np.abs(np.asarray(record["action"]) - expected).max()))
+    print("juggle abs parity:", worst, "blocks", block_worst, "bounces", ball.bounces)
+    assert ball.bounces > 0
+    assert worst["features"] < 1e-5 and worst["raw"] < 1e-5 and worst["target"] < 1e-5 and worst["action"] < 1e-5
+
+    # Extreme targets: window/joint-limit clamping, raw clipping and resets; contract and legacy decode equal sim.
+    # A large output gain makes raw actions saturate [-1, 1] and exercises the window and joint-limit clamps.
+    _, extreme_checkpoint, _ = _make_run(tmp_path / "extreme", seed=9, obs_dim=20, out_gain=5.0,
+                                         project=ABS_PROJECT_NAME)
+    extreme = export_checkpoint(extreme_checkpoint, tmp_path / "bundle_extreme")
+    contract_ctrl = _controller(extreme, kinematics)
+    legacy = _controller(extreme, kinematics)
+    legacy.contract = None
+    contract_ctrl.reset()
+    legacy.reset()
+    previous = None
+    rng2 = np.random.default_rng(77)
+    reset_ticks = {0, 40, 41, 80}
+    worst_contract = worst_legacy = 0.0
+    clipped = 0
+    for k in range(100):
+        if k in reset_ticks:
+            contract_ctrl.reset()
+            legacy.reset()
+            previous = None
+        fresh = k in reset_ticks
+        q = home + 0.55 * np.sin(0.31 * k + 0.7 * np.arange(6))
+        q = np.clip(q, lower + 1e-3, upper - 1e-3)
+        obs = rng2.normal(0.0, 0.9, extreme.obs_dim).astype(np.float32)
+        rec = contract_ctrl.decide(obs, q, {})
+        rec_legacy = legacy.decide(obs, q, {})
+        raw = extreme.forward(obs)
+        target = joint_target(action_spec, torch.tensor(raw[None], dtype=torch.float32),
+                              torch.tensor(q[None], dtype=torch.float32), limits, center=home_t,
+                              previous=None if previous is None else previous,
+                              fresh=torch.tensor([fresh]))
+        previous = target
+        expected = target[0].numpy()
+        clipped += int(float(np.abs(raw).max()) > 1.0)
+        worst_contract = max(worst_contract, float(np.abs(np.asarray(rec["would_command"]) - expected).max()))
+        worst_legacy = max(worst_legacy, float(np.abs(np.asarray(rec_legacy["would_command"]) - expected).max()))
+    print("juggle abs extreme:", worst_contract, worst_legacy, "clipped raw ticks", clipped)
+    assert clipped > 0
+    assert worst_contract < 1e-5 and worst_legacy < 1e-5
 
 
 def test_juggle_deploy_config_and_runner_options():

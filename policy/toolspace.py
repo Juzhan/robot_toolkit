@@ -27,11 +27,12 @@ joint target from the state, no FK), ``leaky_integral`` (2), ``joint_offset / jo
 ``(h - ball_radius) / height_scale`` (3), ``ekf_velocity_blade[u, w] / velocity_scale`` and
 ``h / vertical_velocity_scale`` (3), then the same carried joint target, leaky integral, joint offset and
 FD+EMA joint velocity blocks; it runs the shared hybrid EKF (flight, impact and contact).
-With ``observation.target_source: "none"`` and ``action.mode: "absolute_ema"``
-(``my_scene_real_so101_tilt_c_jointact_q_fd_nb_white_edge_abs``) the carried target block is dropped
-and the layout is 18 inputs: ``ekf_on_blade[uw] / blade_radius`` (2),
-``ekf_velocity_blade[uw] / velocity_scale`` (2), ``leaky_integral`` (2),
-``joint_offset / joint_scale`` (6) and ``qd * joint_velocity_scale`` (6), with FD+EMA joint velocity.
+With ``observation.target_source: "none"`` and ``action.mode: "absolute_ema"`` the carried target block is
+dropped: the joint_only layout becomes 18 inputs (``my_scene_real_so101_tilt_c_jointact_q_fd_nb_white_edge_abs``)
+and the joint_only_ball3d layout 20 inputs (``my_scene_real_so101_juggle_nb_abs``):
+``ekf_on_blade[uw] / blade_radius`` (2), ``ekf_velocity_blade[uw] / velocity_scale`` (2) for joint_only or the
+two 3-D ball blocks (6) for joint_only_ball3d, ``leaky_integral`` (2), ``joint_offset / joint_scale`` (6) and
+``qd * joint_velocity_scale`` (6), with FD+EMA joint velocity.
 
 The action decode:
 - ``tool_space_ekf_v1``: 6 joint increments, identical to ``joint_delta_ekf_v1`` (ACTION_STEP,
@@ -221,17 +222,17 @@ class ToolSpaceEkfController(EkfJointDeltaController):
             raise ManifestError("joint_features is only supported for tool_space_ekf_v1")
         self.target_source = str(bundle.observation.get("target_source", "history"))
         if self.ball3d:
-            if self.is_delta or not self.joint_features or self.target_source != "state" \
+            if self.is_delta or not self.joint_features or self.target_source not in ("state", "none") \
                     or not self.require_finite_difference:
                 raise ManifestError("observation.layout 'joint_only_ball3d' requires tool_space_ekf_v1 with "
-                                    "joint_features, target_source 'state' and finite-difference velocity")
+                                    "joint_features, target_source 'state' or 'none' and finite-difference velocity")
             self.vertical_velocity_scale = float(bundle.observation["vertical_velocity_scale"])
             self.height_scale = float(bundle.observation["height_scale_m"])
             self.ball_radius = float(bundle.observation["ball_radius_m"])
         if str(bundle.action.get("mode", "incremental")) == "absolute_ema":
-            if self.is_delta or not self.joint_only or self.target_source != "none":
-                raise ManifestError("action.mode 'absolute_ema' requires the tool_space_ekf_v1 joint_only layout "
-                                    "with target_source 'none'")
+            if self.is_delta or not (self.joint_only or self.ball3d) or self.target_source != "none":
+                raise ManifestError("action.mode 'absolute_ema' requires the tool_space_ekf_v1 joint_only or "
+                                    "joint_only_ball3d layout with target_source 'none'")
             if float(bundle.action["window_rad"]) <= 0:
                 raise ManifestError("action.window_rad must be > 0")
             if not 0.0 < float(bundle.action["alpha"]) <= 1.0:
@@ -353,21 +354,14 @@ class ToolSpaceEkfController(EkfJointDeltaController):
         home_t = q_policy_t.new_tensor(self.home.tolist())
         joint_offset = (q_policy_t - home_t) / self.joint_scale
         joint_velocity = torch.tensor(self.qd[None], dtype=torch.float32) * self.joint_velocity_scale
-        if self.ball3d:
-            target_arm = q_policy if self.target is None else np.asarray(self.target, float).reshape(-1)[: self.n]
-            target_arm_t = torch.tensor(np.asarray(target_arm, dtype=np.float32)[None], dtype=torch.float32)
-            target_joint = (target_arm_t - home_t) / self.joint_scale
-            return torch.cat([ball_position, ball_velocity, target_joint, integral, joint_offset,
-                              joint_velocity], -1)[0].numpy().astype(np.float32)
-        if self.joint_only:
-            if self.target_source == "none":
-                return torch.cat([ball_position, ball_velocity, integral, joint_offset,
-                                  joint_velocity], -1)[0].numpy().astype(np.float32)
-            target_arm = q_policy if self.target is None else np.asarray(self.target, float).reshape(-1)[: self.n]
-            target_arm_t = torch.tensor(np.asarray(target_arm, dtype=np.float32)[None], dtype=torch.float32)
-            target_joint = (target_arm_t - home_t) / self.joint_scale
-            return torch.cat([ball_position, ball_velocity, target_joint, integral, joint_offset,
-                              joint_velocity], -1)[0].numpy().astype(np.float32)
+        if self.ball3d or self.joint_only:
+            parts = [ball_position, ball_velocity]
+            if self.target_source != "none":
+                target_arm = q_policy if self.target is None else np.asarray(self.target, float).reshape(-1)[: self.n]
+                target_arm_t = torch.tensor(np.asarray(target_arm, dtype=np.float32)[None], dtype=torch.float32)
+                parts.append((target_arm_t - home_t) / self.joint_scale)
+            parts.extend([integral, joint_offset, joint_velocity])
+            return torch.cat(parts, -1)[0].numpy().astype(np.float32)
         if self.is_delta:
             pose_offset, twist = self._delta_pose_twist(q_policy, qd)
         else:

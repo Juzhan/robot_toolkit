@@ -194,6 +194,20 @@ short gaps), `max_lost_s: 1.5` for bounces and `max_blade_lift_m: 0.15` for the 
 bundled hybrid EKF against `shared/estimation` directly on synthetic bouncing measurements with a
 glitch and a 3-tick gap.
 
+The two 2026-12-30 juggling variants reuse the same layout:
+- `my_scene_real_so101_juggle_nb_step15` keeps the 26-feature `joint_only_ball3d` layout and changes
+  only `ACTION_STEP` to 0.15 rad/decision; the derived manifest carries `action.step_rad: 0.15`
+  (any positive step is accepted) and the same TargetIntegrator decode.
+- `my_scene_real_so101_juggle_nb_abs` declares `ACTION = JointAction(form="absolute",
+  window_rad=0.35, ema=0.5, joint_names=joint1..joint6, hold=gripper_joint1/2)` in `policy.py` and
+  drops the carried joint-target block: `layout: "joint_only_ball3d"` with `target_source: "none"`
+  and `action.mode: "absolute_ema"` gives 20 inputs (the 3-D ball position/velocity blocks, leaky
+  integral, joint offsets and FD+EMA joint velocity). The bundle carries the generic
+  `action_contract` (form `absolute`, window center/HOME, half-range 0.35, `ema` 0.5, limits,
+  hold gripper targets, `target_lpf_s: 0.12`), and both the contract and the legacy
+  `_decide_absolute_ema` path match `shared.assembly.action.joint_target` (window/limit clamps,
+  resets). The same `configs/policy/piper_juggle_nb_side.json` deploy config applies to all three.
+
 `pose_offset` is FK of the measured joints relative to HOME in HOME blade axes; `twist` is
 `J(q) qd` at the blade expressed in HOME axes; the target feature reconstructs the command target
 from the 300-frame filtered action history (joint targets from the reset pose with the clamped

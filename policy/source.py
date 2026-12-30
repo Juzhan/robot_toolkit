@@ -50,6 +50,11 @@ POLICY_CONSTANTS_TOOL_JOINT_ONLY_BALL3D_FD = (("ACTION_STEP", "MAX_OFFSET", "ACT
                                                "INTEGRAL_TAU", "HORIZONTAL_VELOCITY_SCALE",
                                                "VERTICAL_VELOCITY_SCALE", "HEIGHT_SCALE")
                                               + TOOL_JOINT_STATE_CONSTANTS + ("JOINT_HISTORY", "QD_ALPHA"))
+# 20-feature absolute-EMA joint-only + 3-D ball layout (juggle_nb_abs): no carried target, no ACTION_STEP.
+POLICY_CONSTANTS_TOOL_JOINT_ONLY_BALL3D_ABS = (("ACTION_MODE", "MAX_OFFSET", "EMA_ALPHA", "ACTION_DIM",
+                                                "ESTIMATE_HISTORY", "INTEGRAL_TAU", "HORIZONTAL_VELOCITY_SCALE",
+                                                "VERTICAL_VELOCITY_SCALE", "HEIGHT_SCALE")
+                                               + TOOL_JOINT_STATE_CONSTANTS + ("JOINT_HISTORY", "QD_ALPHA"))
 POLICY_CONSTANTS_TOOL_DELTA = ("STEP", "BOUNDS") + TOOL_SCALE_CONSTANTS
 TOOL_FEATURES = ["ball_position", "ball_velocity", "pose", "twist_scaled", "target", "integral"]
 TOOL_FEATURES_JOINT_STATE = TOOL_FEATURES + ["joint_offset", "joint_velocity"]
@@ -94,6 +99,20 @@ TOOL_FEATURE_ASSIGNMENTS_JOINT_ONLY_BALL3D_FD = {
     "reset": "obs.simulation.time[:, 0] <= DECISION_DT / 2",
     "target_arm": "torch.where(reset[:, None], joints, obs.executor.output[:, :6])",
     "target_joint": "(target_arm - joints.new_tensor(HOME)) / JOINT_POSITION_SCALE",
+    "integral": "leaky_integral(on_blade[:, :, :2] / BLADE_RADIUS, obs.simulation.time)",
+    "joint_offset": "(joints - joints.new_tensor(HOME)) / JOINT_POSITION_SCALE",
+    "joint_velocity": "velocity * JOINT_VELOCITY_SCALE",
+}
+TOOL_FEATURE_ASSIGNMENTS_JOINT_ONLY_BALL3D_ABS_FD = {
+    "on_blade": "ball.estimated_on_blade",
+    "newest": "on_blade[:, -1]",
+    "ball_position": "torch.stack((newest[:, 0] / BLADE_RADIUS, newest[:, 1] / BLADE_RADIUS, "
+                     "(newest[:, 2] - BALL_RADIUS) / HEIGHT_SCALE), -1)",
+    "velocity": "ball.estimated_velocity_blade",
+    "ball_velocity": "torch.stack((velocity[:, 0] / HORIZONTAL_VELOCITY_SCALE, "
+                     "velocity[:, 1] / HORIZONTAL_VELOCITY_SCALE, velocity[:, 2] / VERTICAL_VELOCITY_SCALE), -1)",
+    "joint_history": "arm.joint_position",
+    "joints": "joint_history[:, -1, :6]",
     "integral": "leaky_integral(on_blade[:, :, :2] / BLADE_RADIUS, obs.simulation.time)",
     "joint_offset": "(joints - joints.new_tensor(HOME)) / JOINT_POSITION_SCALE",
     "joint_velocity": "velocity * JOINT_VELOCITY_SCALE",
@@ -764,6 +783,26 @@ def reads_joint_only_ball3d(policy_path: Path) -> bool:
         TOOL_FEATURE_ASSIGNMENTS_JOINT_ONLY_BALL3D_FD["ball_position"]
 
 
+def reads_joint_only_ball3d_abs(policy_path: Path) -> bool:
+    """True for the 20-feature joint-only + 3-D ball layout without the carried target (action absolute)."""
+    if not policy_path.is_file():
+        return False
+    try:
+        functions, flat_call = _policy_functions(policy_path)
+        assignments = _module_assignments(policy_path)
+    except SnapshotError:
+        return False
+    if [ast.unparse(argument) for argument in flat_call.args] != TOOL_FEATURES_JOINT_ONLY_ABS:
+        return False
+    if not all(name in assignments for name in ("HORIZONTAL_VELOCITY_SCALE", "VERTICAL_VELOCITY_SCALE",
+                                                "HEIGHT_SCALE")):
+        return False
+    features = functions.get("features")
+    value = None if features is None else _assignment(features, "ball_position")
+    return value is not None and ast.unparse(value) == \
+        TOOL_FEATURE_ASSIGNMENTS_JOINT_ONLY_BALL3D_FD["ball_position"]
+
+
 def reads_joint_only(policy_path: Path) -> bool:
     """True when the snapshot's tool-space features use the 24-value joint-only layout (no blade-space blocks)."""
     if not policy_path.is_file():
@@ -857,8 +896,8 @@ def reads_tool_space(policy_path: Path) -> str | None:
             return FORMAT_TOOL_JOINT
         if _framework_action(policy_path) is not None:
             return FORMAT_TOOL_JOINT
-        raise SnapshotError(f"{policy_path}: the 18-feature absolute-EMA layout needs MAX_OFFSET, ACTION_MODE and "
-                            "EMA_ALPHA")
+        raise SnapshotError(f"{policy_path}: the absolute-EMA joint-only layout needs MAX_OFFSET, ACTION_MODE "
+                            "and EMA_ALPHA")
     if "ACTION_STEP" in assignments and "MAX_OFFSET" in assignments:
         return FORMAT_TOOL_JOINT
     if _framework_action(policy_path) is not None:
@@ -956,11 +995,18 @@ def _check_fd_joint_velocity(policy_path: Path) -> None:
 
 def _check_features_tool_framework(policy_path: Path, fmt: str, action_spec: dict,
                                    joint_features: bool = False, fd_velocity: bool = False,
-                                   joint_only: bool = False, joint_only_abs: bool = False) -> None:
+                                   joint_only: bool = False, joint_only_abs: bool = False,
+                                   ball3d: bool = False) -> None:
     """Validate a policy.py that declares the framework ``ACTION`` (no project executor/decode layer)."""
     functions, flat_call = _policy_functions(policy_path)
     args = [ast.unparse(argument) for argument in flat_call.args]
-    if joint_only_abs:
+    if ball3d and joint_only_abs:
+        expected_args = TOOL_FEATURES_JOINT_ONLY_ABS
+        expected = dict(TOOL_FEATURE_ASSIGNMENTS_JOINT_ONLY_BALL3D_ABS_FD)
+    elif ball3d:
+        expected_args = TOOL_FEATURES_JOINT_ONLY
+        expected = dict(TOOL_FEATURE_ASSIGNMENTS_JOINT_ONLY_BALL3D_FD)
+    elif joint_only_abs:
         expected_args = TOOL_FEATURES_JOINT_ONLY_ABS
         expected = dict(TOOL_FEATURE_ASSIGNMENTS_JOINT_ONLY_ABS_FD)
     elif joint_only:
@@ -1385,14 +1431,14 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
         if framework_form not in ("incremental", "absolute"):
             raise SnapshotError(f"{policy_path}: ACTION.form must be incremental or absolute, got {framework_form!r}")
         if framework_form == "absolute":
+            ball3d = tool_format == FORMAT_TOOL_JOINT and reads_joint_only_ball3d_abs(policy_path)
             joint_only_abs = tool_format == FORMAT_TOOL_JOINT
             joint_only = False
-            ball3d = False
             target_state = False
         else:
             joint_only_abs = False
-            ball3d = False
-            joint_only = tool_format == FORMAT_TOOL_JOINT and reads_joint_only(policy_path)
+            ball3d = tool_format == FORMAT_TOOL_JOINT and reads_joint_only_ball3d(policy_path)
+            joint_only = tool_format == FORMAT_TOOL_JOINT and not ball3d and reads_joint_only(policy_path)
             target_state = False
             if tool_format == FORMAT_TOOL_JOINT:
                 functions, _ = _policy_functions(policy_path)
@@ -1402,8 +1448,9 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
                     and isinstance(node.value, ast.Attribute) and node.value.attr == "action"
                     for node in ast.walk(features))
             if target_state:
-                joint_only = True
-        fd_velocity = (target_state or joint_only_abs or joint_only) and reads_fd_joint_velocity(policy_path)
+                joint_only = not ball3d
+        fd_velocity = (target_state or joint_only_abs or joint_only or ball3d) \
+            and reads_fd_joint_velocity(policy_path)
     else:
         joint_only_abs = tool_format == FORMAT_TOOL_JOINT and reads_joint_only_abs(policy_path)
         ball3d = (tool_format == FORMAT_TOOL_JOINT and not joint_only_abs and reads_joint_only_ball3d(policy_path))
@@ -1420,13 +1467,16 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
     if joint_only_abs and not (joint_features and fd_velocity):
         raise SnapshotError(f"{policy_path}: the 18-feature absolute-EMA joint-only layout requires the "
                             "finite-difference EMA joint velocity")
-    if ball3d and not (joint_features and target_state and fd_velocity):
-        raise SnapshotError(f"{policy_path}: the 26-feature joint-only + 3-D ball layout requires the carried "
-                            "target state and the finite-difference EMA joint velocity")
+    if ball3d and not (joint_features and fd_velocity and (target_state or joint_only_abs)):
+        raise SnapshotError(f"{policy_path}: the joint-only + 3-D ball layout requires joint features, the "
+                            "finite-difference EMA joint velocity and either the carried target state "
+                            "(incremental) or no carried target (absolute)")
     ekf = reads_estimator(policy_path)
     if tool_format is not None:
         if tool_format == FORMAT_TOOL_DELTA:
             constants = POLICY_CONSTANTS_TOOL_DELTA
+        elif ball3d and joint_only_abs:
+            constants = POLICY_CONSTANTS_TOOL_JOINT_ONLY_BALL3D_ABS
         elif joint_only_abs:
             constants = POLICY_CONSTANTS_TOOL_JOINT_ONLY_ABS
         elif ball3d:
@@ -1477,11 +1527,11 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
     if tool_format is not None:
         if policy["ACTION_DIM"] != 6:
             raise SnapshotError(f"{policy_path}: ACTION_DIM must be 6, got {policy['ACTION_DIM']!r}")
-        if joint_only or joint_only_abs:
-            scale_keys = ["VELOCITY_SCALE"] + list(TOOL_JOINT_STATE_CONSTANTS)
-        elif ball3d:
+        if ball3d:
             scale_keys = ["HORIZONTAL_VELOCITY_SCALE", "VERTICAL_VELOCITY_SCALE", "HEIGHT_SCALE"] \
                 + list(TOOL_JOINT_STATE_CONSTANTS)
+        elif joint_only or joint_only_abs:
+            scale_keys = ["VELOCITY_SCALE"] + list(TOOL_JOINT_STATE_CONSTANTS)
         else:
             scale_keys = ["VELOCITY_SCALE", "POSITION_SCALE", "ROTATION_SCALE", "LINEAR_VELOCITY_SCALE",
                           "ANGULAR_VELOCITY_SCALE"]
@@ -1641,7 +1691,7 @@ def derive_spec(checkpoint: str | Path) -> tuple[dict, Path, Path]:
             if action_spec["form"] == "absolute" and not joint_only_abs:
                 raise SnapshotError(f"{policy_path}: ACTION.form 'absolute' requires the joint_only layout")
             _check_features_tool_framework(policy_path, tool_format, action_spec, joint_features, fd_velocity,
-                                           joint_only, joint_only_abs)
+                                           joint_only, joint_only_abs, ball3d)
         else:
             _check_features_tool(policy_path, tool_format, joint_features, target_state, fd_velocity, joint_only,
                                  joint_only_abs, robot_name, ball3d)
