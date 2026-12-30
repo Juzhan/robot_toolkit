@@ -17,7 +17,7 @@
     },
     {
       "name": "juggle",
-      "bundle": "../StrangeLoop/data/real-robot/pingpong/policies/piper_juggle_nb_300",
+      "bundle": "../StrangeLoop/data/real-robot/pingpong/policies/piper_juggle_nb_1000",
       "seconds": 15.0,
       "switch_when": "ball_low",
       "max_wait_s": 1.0,
