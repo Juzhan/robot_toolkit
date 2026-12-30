@@ -1252,7 +1252,12 @@ def _derive_l3(roots: list[Path], chain_key: str, blade_tool, home) -> dict:
 
     candidates = []
     for root in roots:
-        for path in sorted((root / "projects").glob("*/kinematics.py")):
+        projects_dir = root / "projects"
+        if not projects_dir.is_dir():
+            continue
+        found = sorted(projects_dir.rglob("kinematics.py"),
+                       key=lambda path: ("experiments" in path.parts, str(path)))
+        for path in found:
             try:
                 assignments = _module_assignments(path)
                 resolver = _Resolver(assignments, path)
@@ -2128,6 +2133,19 @@ def _network(layers: list[tuple[np.ndarray, np.ndarray]], spec: dict, source: st
     return shapes
 
 
+def _experiment_provenance(run_dir: Path) -> dict | None:
+    """The resolved experiment block a run's snapshot manifest recorded, or None for legacy projects."""
+    manifest_path = Path(run_dir) / "snapshot" / "manifest.json"
+    if not manifest_path.is_file():
+        return None
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    provenance = manifest.get("experiment")
+    return provenance if isinstance(provenance, dict) else None
+
+
 def policy_from_checkpoint(checkpoint: str | Path, estimation_source: str | Path | None = None,
                            allow_estimation_change: bool = False) -> PolicyBundle:
     """Load an RLinf checkpoint directly: weights unchanged, spec derived from the run's snapshot.
@@ -2137,13 +2155,14 @@ def policy_from_checkpoint(checkpoint: str | Path, estimation_source: str | Path
     ``allow_estimation_change`` (the snapshot does not freeze them).
     """
     spec, weights_path, experiment_dir = derive_spec(checkpoint)
+    run_dir, _ = find_snapshot(weights_path)
     state = _load_state_dict(weights_path)
     if not isinstance(state, dict):
         raise ValueError(f"{weights_path}: expected an RLinf state dict")
     layers = _linear_layers(state, "model.net.", str(weights_path))
     spec = dict(spec)
     spec["network"] = {"activation": "tanh", "layers": _network(layers, spec, str(weights_path))}
-    spec["source"] = {
+    source = {
         "kind": "rlinf_checkpoint",
         "checkpoint": str(Path(checkpoint).expanduser().resolve()),
         "weights": str(weights_path),
@@ -2151,12 +2170,18 @@ def policy_from_checkpoint(checkpoint: str | Path, estimation_source: str | Path
         "experiment": experiment_dir.name,
         "snapshot": str(experiment_dir),
     }
+    provenance = _experiment_provenance(run_dir)
+    if provenance:
+        source["scene"] = provenance.get("scene")
+        source["experiment_name"] = provenance.get("name")
+        source["parent_chain"] = provenance.get("parent_chain")
+        source["source_project"] = provenance.get("source_project")
+    spec["source"] = source
     validate_manifest(spec)
     if not is_ekf(spec):
         return PolicyBundle(spec, layers)
     from .estimator import validate_estimator_spec
 
-    run_dir, _ = find_snapshot(weights_path)
     directory = (Path(estimation_source).expanduser().resolve() if estimation_source
                  else locate_estimation(run_dir, experiment_dir))
     estimator = derive_estimator(experiment_dir, spec)

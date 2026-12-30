@@ -61,9 +61,16 @@ def export_checkpoint(checkpoint: str | Path, out: str | Path, estimation_source
     if digest != bundle.manifest["source"]["weights_sha256"]:
         raise RuntimeError(f"{weights} changed while exporting")
     (out / "checkpoint" / "full_weights.sha256").write_text(f"{digest}  full_weights.pt\n", encoding="utf-8")
+    source = bundle.manifest["source"]
+    experiment_lines = ""
+    if source.get("scene") and source.get("experiment_name"):
+        chain = " -> ".join(source.get("parent_chain") or [])
+        experiment_lines = (f"scene/experiment: {source['scene']}/{source['experiment_name']}\n"
+                            f"parent chain: {chain}\n"
+                            f"source project: {source.get('source_project', '')}\n")
     (out / "SOURCE.txt").write_text(
-        f"checkpoint: {bundle.manifest['source']['checkpoint']}\nweights sha256: {digest}\n"
-        f"run: {run_dir}\nestimation source: {estimator['code']['source']}\n"
+        f"checkpoint: {source['checkpoint']}\nweights sha256: {digest}\n"
+        f"run: {run_dir}\n{experiment_lines}estimation source: {estimator['code']['source']}\n"
         f"estimation files modified after the run started: {estimator['code']['modified_after_training_start']}\n",
         encoding="utf-8")
     return PolicyBundle.load(out)  # re-reads estimator.json and checks the estimation source hashes

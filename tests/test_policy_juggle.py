@@ -684,3 +684,53 @@ def test_qd_finite_difference_uses_training_decision_dt(tmp_path):
     # Handover seeding replays the same fixed-dt recurrence.
     seeded = seed_joint_velocity(controller, [(10.0, q0), (10.045, q1)], max_age_s=1.0)
     assert np.allclose(seeded, expected, atol=1e-6)
+
+
+def test_export_records_experiment_provenance_and_l3_searches_recursively(tmp_path):
+    """The three experiment-provenance changes: source fields, SOURCE.txt lines and recursive L3 lookup."""
+    from robot_toolkit.policy.source import (_Resolver, _derive_l3, _module_assignments,
+                                             policy_from_checkpoint)
+
+    run, checkpoint, _ = _make_run(tmp_path, seed=7)
+    manifest_path = run / "snapshot" / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    provenance = {"scene": "piper_pingpong", "name": "juggle_nb", "parent_chain": ["juggle_tc", "juggle_nb"],
+                  "source_project": str(PROJECT.parent / "piper_pingpong")}
+    manifest["experiment"] = provenance
+    manifest_path.write_text(json.dumps(manifest))
+
+    bundle = policy_from_checkpoint(checkpoint)
+    source = bundle.manifest["source"]
+    assert source["experiment"] == "_experiment_test"  # legacy package key stays
+    assert source["scene"] == "piper_pingpong"
+    assert source["experiment_name"] == "juggle_nb"
+    assert source["parent_chain"] == ["juggle_tc", "juggle_nb"]
+    assert source["source_project"] == provenance["source_project"]
+
+    out = tmp_path / "bundle_provenance"
+    exported = export_checkpoint(checkpoint, out, allow_estimation_change=True)
+    assert exported.manifest["source"]["experiment_name"] == "juggle_nb"
+    text = (out / "SOURCE.txt").read_text()
+    assert "scene/experiment: piper_pingpong/juggle_nb" in text
+    assert "parent chain: juggle_tc -> juggle_nb" in text
+    assert f"source project: {provenance['source_project']}" in text
+
+    manifest.pop("experiment")
+    manifest_path.write_text(json.dumps(manifest))
+    plain = policy_from_checkpoint(checkpoint)
+    for key in ("scene", "experiment_name", "parent_chain", "source_project"):
+        assert key not in plain.manifest["source"]
+    legacy_text = tmp_path / "bundle_legacy"
+    export_checkpoint(checkpoint, legacy_text, allow_estimation_change=True)
+    assert "scene/experiment:" not in (legacy_text / "SOURCE.txt").read_text()
+
+    nested = tmp_path / "ws" / "projects" / "group" / "nested"
+    nested.mkdir(parents=True)
+    shutil.copy2(PROJECT / "kinematics.py", nested / "kinematics.py")
+    shutil.copy2(PROJECT / "paddle.py", nested / "paddle.py")
+    kinematics = _module_assignments(nested / "kinematics.py")
+    blade_tool = _Resolver(kinematics, nested / "kinematics.py").value("BLADE_TOOL")
+    paddle = _module_assignments(nested / "paddle.py")
+    home = _Resolver(paddle, nested / "paddle.py").value("HOME")
+    l3 = _derive_l3([tmp_path / "ws"], "piper_x", blade_tool, home)
+    assert l3 is not None and l3["max_joint_step"] == 0.18
